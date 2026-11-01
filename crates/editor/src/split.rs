@@ -1168,8 +1168,12 @@ impl SplittableEditor {
         // Converting an anchor set by the other side relies on split state that the teardown below removes.
         Self::unshare_scroll_anchors(&lhs.editor, &self.rhs_editor, cx);
 
-        lhs.editor.update(cx, |editor, _| {
+        // Other views can retain the old left editor after the split closes.
+        lhs.editor.update(cx, |editor, cx| {
             editor.set_on_local_selections_changed(None);
+            editor.display_map.update(cx, |display_map, cx| {
+                display_map.set_companion(None, cx);
+            });
         });
 
         self.rhs_editor.update(cx, |rhs, cx| {
