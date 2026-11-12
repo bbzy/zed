@@ -2918,7 +2918,11 @@ impl Pane {
         let has_file_icon = icon.is_some();
 
         let capability = item.capability(cx);
-        let can_toggle_read_only = item.read_only_toggle_buffer(cx).is_some();
+        let has_toggle_buffer = item.read_only_toggle_buffer(cx).is_some();
+        let can_toggle_item = item.can_toggle_read_only(cx);
+        let can_toggle_read_only = has_toggle_buffer || can_toggle_item;
+        let can_unlock = (has_toggle_buffer && capability == Capability::Read)
+            || (can_toggle_item && !capability.editable());
         let tab = Tab::new(ix)
             .position(if is_first_item {
                 TabPosition::First
@@ -3071,7 +3075,7 @@ impl Pane {
                     .children(if let Some(icon) = icon {
                         Some(icon)
                     } else if can_toggle_read_only && !capability.editable() {
-                        Some(read_only_toggle(capability == Capability::Read).into_any_element())
+                        Some(read_only_toggle(can_unlock).into_any_element())
                     } else {
                         None
                     })
@@ -3092,10 +3096,9 @@ impl Pane {
                         }
                         None => this,
                     })
-                    .when(
-                        can_toggle_read_only && capability == Capability::Read && has_file_icon,
-                        |this| this.child(read_only_toggle(true)),
-                    ),
+                    .when(has_file_icon && can_unlock, |this| {
+                        this.child(read_only_toggle(true))
+                    }),
             );
 
         let single_entry_to_resolve = (self.items[ix].buffer_kind(cx) == ItemBufferKind::Singleton)
