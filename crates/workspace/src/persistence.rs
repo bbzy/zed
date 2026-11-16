@@ -2142,8 +2142,7 @@ impl WorkspaceDb {
             }
 
             if Self::all_paths_exist_with_a_directory(paths.paths(), fs).await {
-                let identity_paths =
-                    local_workspace_identity(fs, &paths, identity_paths_hint).await;
+                let identity_paths = identity_paths_hint.unwrap_or_else(|| paths.clone());
                 result.push(RecentWorkspace {
                     workspace_id: id,
                     location: SerializedWorkspaceLocation::Local,
@@ -2159,7 +2158,7 @@ impl WorkspaceDb {
     }
 
     // Returns the recent project workspaces suitable for recent-project UIs.
-    // Entries are deduplicated by git worktree identity, but preserve the original
+    // Entries are deduplicated by saved project identity, but preserve the original
     // serialized paths for reopening.
     pub async fn recent_project_workspaces(&self, fs: &dyn Fs) -> Result<Vec<RecentWorkspace>> {
         Ok(dedupe_recent_workspaces(
@@ -2914,57 +2913,6 @@ impl RecentWorkspace {
             SerializedWorkspaceLocation::Remote(_) => self.path_style.unwrap_or(PathStyle::local()),
         }
     }
-}
-
-async fn local_workspace_identity(
-    fs: &dyn Fs,
-    paths: &PathList,
-    identity_paths_hint: Option<PathList>,
-) -> PathList {
-    let resolved_identity_paths = if contains_wsl_path(paths) {
-        None
-    } else {
-        resolve_local_workspace_identity(fs, paths, identity_paths_hint.as_ref()).await
-    };
-    resolved_identity_paths
-        .or(identity_paths_hint)
-        .unwrap_or_else(|| paths.clone())
-}
-
-async fn resolve_local_workspace_identity(
-    fs: &dyn Fs,
-    paths: &PathList,
-    identity_paths_hint: Option<&PathList>,
-) -> Option<PathList> {
-    let root_paths = paths.ordered_paths().collect::<Vec<_>>();
-    let discovered_paths =
-        futures::future::join_all(root_paths.iter().map(|root_path| {
-            project::git_store::discover_root_repository_group_path(root_path, fs)
-        }))
-        .await;
-
-    if discovered_paths
-        .iter()
-        .all(|discovered| discovered.is_none())
-    {
-        return None;
-    }
-
-    let hinted_paths = identity_paths_hint
-        .filter(|hint| hint.paths().len() == root_paths.len())
-        .map(|hint| hint.ordered_paths().collect::<Vec<_>>())
-        .unwrap_or_default();
-    let identity_paths = root_paths
-        .into_iter()
-        .zip(discovered_paths)
-        .enumerate()
-        .map(|(root_index, (root_path, discovered_path))| {
-            discovered_path
-                .or_else(|| hinted_paths.get(root_index).copied().cloned())
-                .unwrap_or_else(|| root_path.clone())
-        })
-        .collect::<Vec<_>>();
-    Some(PathList::new(&identity_paths))
 }
 
 pub fn dedupe_recent_workspaces(
@@ -4630,11 +4578,9 @@ mod tests {
         workspace_id: WorkspaceId,
         paths: PathList,
         timestamp: DateTime<Utc>,
-        fs: &dyn Fs,
+        _fs: &dyn Fs,
     ) -> RecentWorkspace {
-        let identity_paths = resolve_local_workspace_identity(fs, &paths, None)
-            .await
-            .unwrap_or_else(|| paths.clone());
+        let identity_paths = paths.clone();
         RecentWorkspace {
             workspace_id,
             location: SerializedWorkspaceLocation::Local,
@@ -4643,174 +4589,6 @@ mod tests {
             path_style: Some(PathStyle::local()),
             timestamp,
         }
-    }
-
-    #[gpui::test]
-    async fn test_resolve_local_workspace_identity_for_delta_checkout(
-        cx: &mut gpui::TestAppContext,
-    ) {
-        let fs = fs::FakeFs::new(cx.executor());
-        fs.insert_tree(
-            path!("/root"),
-            json!({
-                "repo": {
-                    ".git": { "HEAD": "ref: refs/heads/main\n" },
-                    ".delta": {
-                        "clones": {
-                            "abc": {
-                                "repo.git": {
-                                    "HEAD": "ref: refs/heads/feature\n",
-                                    "worktrees": { "linked": { "commondir": "../.." } },
-                                    "delta": { "copy-baseline": "" },
-                                    "objects": {
-                                        "info": {
-                                            "alternates": format!(
-                                                "{}\n",
-                                                path!("/root/repo/.git/objects")
-                                            ),
-                                        },
-                                    },
-                                },
-                            },
-                            "unmarked": {
-                                "repo.git": {
-                                    "HEAD": "ref: refs/heads/feature\n",
-                                    "objects": {
-                                        "info": {
-                                            "alternates": format!(
-                                                "{}\n",
-                                                path!("/root/repo/.git/objects")
-                                            ),
-                                        },
-                                    },
-                                },
-                            },
-                            "unreadable": {
-                                "repo.git": {
-                                    "HEAD": "ref: refs/heads/feature\n",
-                                    "delta": { "copy-baseline": "" },
-                                    "objects": { "info": { "alternates": {} } },
-                                },
-                            },
-                        },
-                        "worktrees": {
-                            "abc": {
-                                "repo": {
-                                    ".git": "gitdir: ../../../clones/abc/repo.git\n",
-                                },
-                            },
-                            "unmarked": {
-                                "repo": {
-                                    ".git": "gitdir: ../../../clones/unmarked/repo.git\n",
-                                },
-                            },
-                            "unreadable": {
-                                "repo": {
-                                    ".git": "gitdir: ../../../clones/unreadable/repo.git\n",
-                                },
-                            },
-                        },
-                    },
-                },
-                "independent": {
-                    ".git": format!("gitdir: {}\n", path!("/root/independent.git")),
-                },
-                "independent.git": { "HEAD": "ref: refs/heads/main\n" },
-                "dangling": {
-                    ".git": format!("gitdir: {}\n", path!("/root/missing.git")),
-                },
-                "detached": {
-                    ".git": format!(
-                        "gitdir: {}\n",
-                        path!("/root/other/.git/worktrees/detached")
-                    ),
-                },
-                "other": {
-                    ".git": {
-                        "HEAD": "ref: refs/heads/main\n",
-                        "worktrees": {
-                            "linked": { "commondir": "../.." },
-                            "detached": { "commondir": "../../../missing" },
-                        },
-                    },
-                    "linked": {
-                        ".git": format!(
-                            "gitdir: {}\n",
-                            path!("/root/other/.git/worktrees/linked")
-                        ),
-                        "src": {},
-                    },
-                },
-                "checkout-linked": {
-                    ".git": format!(
-                        "gitdir: {}\n",
-                        path!("/root/repo/.delta/clones/abc/repo.git/worktrees/linked")
-                    ),
-                },
-            }),
-        )
-        .await;
-        let checkout_path = Path::new(path!("/root/repo/.delta/worktrees/abc/repo"));
-        let linked_path = Path::new(path!("/root/other/linked"));
-        let linked_subfolder_path = Path::new(path!("/root/other/linked/src"));
-        let checkout_linked_path = Path::new(path!("/root/checkout-linked"));
-        let unmarked_checkout_path = Path::new(path!("/root/repo/.delta/worktrees/unmarked/repo"));
-        let unmarked_clone_path = Path::new(path!("/root/repo/.delta/clones/unmarked/repo.git"));
-        let unreadable_checkout_path =
-            Path::new(path!("/root/repo/.delta/worktrees/unreadable/repo"));
-        let independent_path = Path::new(path!("/root/independent"));
-        let independent_git_path = Path::new(path!("/root/independent.git"));
-        let dangling_path = Path::new(path!("/root/dangling"));
-        let detached_path = Path::new(path!("/root/detached"));
-        let source_path = Path::new(path!("/root/repo"));
-        let other_path = Path::new(path!("/root/other"));
-        let unrelated_path = Path::new(path!("/root/unrelated"));
-
-        let cases = [
-            (vec![checkout_path], None),
-            (vec![checkout_linked_path], None),
-            (vec![checkout_path, linked_path], None),
-            (
-                vec![checkout_linked_path, linked_subfolder_path],
-                Some(vec![source_path, other_path]),
-            ),
-            (
-                vec![linked_subfolder_path, checkout_path],
-                Some(vec![unrelated_path]),
-            ),
-            (vec![checkout_path, independent_path], None),
-            (vec![unmarked_checkout_path], Some(vec![source_path])),
-            (vec![unreadable_checkout_path], Some(vec![source_path])),
-            (vec![dangling_path], Some(vec![other_path])),
-            (vec![detached_path], Some(vec![other_path])),
-        ];
-        let mut identities = Vec::new();
-        for (root_paths, saved_identity_paths) in cases {
-            let identity_paths = local_workspace_identity(
-                fs.as_ref(),
-                &PathList::new(&root_paths),
-                saved_identity_paths.map(|paths| PathList::new(&paths)),
-            )
-            .await;
-            identities.push(identity_paths.ordered_paths().cloned().collect::<Vec<_>>());
-        }
-
-        assert_eq!(
-            identities,
-            [
-                vec![source_path],
-                vec![source_path],
-                vec![source_path, other_path],
-                vec![source_path, other_path],
-                vec![linked_subfolder_path, source_path],
-                vec![source_path, independent_git_path],
-                vec![unmarked_clone_path],
-                vec![source_path],
-                vec![other_path],
-                vec![other_path],
-            ]
-            .map(|paths| paths.into_iter().map(Path::to_path_buf).collect::<Vec<_>>())
-        );
     }
 
     #[gpui::test]
@@ -6863,32 +6641,23 @@ mod tests {
                 fs.as_ref(),
             )
             .await,
+            local_recent_workspace(WorkspaceId(5), PathList::new(&["/repo"]), t3, fs.as_ref())
+                .await,
         ];
 
         let result = dedupe_recent_workspaces(workspaces);
 
-        // Should have 3 entries: #1 and #2 deduped into one, plus #3 and #4.
-        assert_eq!(result.len(), 3);
-
-        // First entry: /repo — deduplicated from #1 and #2.
-        // Keeps the position of #1 (first seen), but with #2's later timestamp.
-        assert_eq!(result[0].identity_paths.paths(), &[PathBuf::from("/repo")]);
-        assert_eq!(result[0].timestamp, t1);
-
-        // Second entry: mixed-path workspace with worktree resolved.
-        // /worktree → /repo, so paths become [/other-repo, /repo] (sorted).
-        assert_eq!(
-            result[1].identity_paths.paths(),
-            &[PathBuf::from("/other-repo"), PathBuf::from("/repo")]
-        );
-        assert_eq!(result[1].workspace_id, WorkspaceId(3));
-
-        // Third entry: non-git project, unchanged.
-        assert_eq!(
-            result[2].identity_paths.paths(),
-            &[PathBuf::from("/plain-project")]
-        );
-        assert_eq!(result[2].workspace_id, WorkspaceId(4));
+        assert_eq!(result.len(), 4);
+        assert_eq!(result[0].workspace_id, WorkspaceId(5));
+        for (workspace, expected, timestamp) in [
+            (&result[0], vec!["/repo"], t3),
+            (&result[1], vec!["/worktree"], t1),
+            (&result[2], vec!["/other-repo", "/worktree"], t2),
+            (&result[3], vec!["/plain-project"], t3),
+        ] {
+            assert_eq!(workspace.identity_paths, PathList::new(&expected));
+            assert_eq!(workspace.timestamp, timestamp);
+        }
     }
 
     #[gpui::test]
@@ -6929,9 +6698,10 @@ mod tests {
         )
         .await;
 
-        // Bare-backed worktrees should resolve to the repo identity path, which
-        // is the parent directory users think of as the project root.
-        assert_eq!(result.identity_paths.paths(), &[PathBuf::from("/foo")]);
+        assert_eq!(
+            result.identity_paths.paths(),
+            &[PathBuf::from("/foo/my-feature")]
+        );
     }
 
     #[gpui::test]
@@ -6976,7 +6746,7 @@ mod tests {
     }
 
     #[gpui::test]
-    async fn test_recent_workspace_identity_deduplicates_main_and_linked_worktree(
+    async fn test_recent_workspace_identity_keeps_metadata_related_directories_separate(
         cx: &mut gpui::TestAppContext,
     ) {
         let fs = fs::FakeFs::new(cx.executor());
@@ -7028,13 +6798,19 @@ mod tests {
 
         let result = dedupe_recent_workspaces(workspaces);
 
-        assert_eq!(result.len(), 1);
+        assert_eq!(result.len(), 2);
         assert_eq!(
             result[0].identity_paths.paths(),
             &[PathBuf::from("/the-project")]
         );
-        assert_eq!(result[0].workspace_id, WorkspaceId(2));
-        assert_eq!(result[0].timestamp, t1);
+        assert_eq!(result[0].workspace_id, WorkspaceId(1));
+        assert_eq!(result[0].timestamp, t0);
+        assert_eq!(
+            result[1].identity_paths.paths(),
+            &[PathBuf::from("/the-project/feature-a")]
+        );
+        assert_eq!(result[1].workspace_id, WorkspaceId(2));
+        assert_eq!(result[1].timestamp, t1);
     }
 
     #[gpui::test]
@@ -7092,7 +6868,7 @@ mod tests {
 
         let recents = db.recent_project_workspaces(fs.as_ref()).await.unwrap();
 
-        assert_eq!(recents.len(), 1);
+        assert_eq!(recents.len(), 2);
         assert_eq!(recents[0].workspace_id, WorkspaceId(2));
         assert_eq!(
             recents[0].paths.paths(),
@@ -7100,7 +6876,7 @@ mod tests {
         );
         assert_eq!(
             recents[0].identity_paths.paths(),
-            &[PathBuf::from("/the-project")]
+            &[PathBuf::from("/the-project/feature-a")]
         );
     }
 
@@ -7433,7 +7209,6 @@ mod tests {
         let project_1_linked_worktree =
             Project::test(fs.clone(), ["/worktree-feature".as_ref()], cx).await;
 
-        // Wait for git discovery to finish.
         cx.run_until_parked();
 
         // Create a second, unrelated project so we have two distinct project groups.
@@ -7508,7 +7283,7 @@ mod tests {
             serialized.active_workspace.workspace_id,
             active_db_id.unwrap(),
         );
-        assert_eq!(serialized.state.project_groups.len(), 2,);
+        assert_eq!(serialized.state.project_groups.len(), 3);
 
         // Verify the serialized project group keys round-trip back to the
         // originals.
@@ -7520,6 +7295,7 @@ mod tests {
             .map(Into::into)
             .collect();
         let expected_keys = vec![
+            ProjectGroupKey::new(None, PathList::new(&["/worktree-feature"])),
             ProjectGroupKey::new(None, PathList::new(&["/repo"])),
             ProjectGroupKey::new(None, PathList::new(&["/other-project"])),
         ];

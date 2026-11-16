@@ -32,7 +32,6 @@ use futures::{
     channel::{mpsc, oneshot},
     future::{self, FusedFuture},
 };
-use git::GitHostingProviderRegistry;
 use gpui::{
     App, AppContext, Application, AsyncApp, EntityId, QuitMode, Task, TaskExt, UpdateGlobal as _,
     WindowHandle, block_on,
@@ -68,13 +67,10 @@ use std::{
 };
 use theme::{ActiveTheme, GlobalTheme, ThemeRegistry};
 use theme_settings::load_user_theme;
-use util::{
-    ResultExt, maybe,
-    paths::{PathStyle, SanitizedPath},
-};
+use util::{ResultExt, maybe, paths::SanitizedPath};
 use uuid::Uuid;
 use workspace::{
-    AppState, MultiWorkspace, PathList, SerializedWorkspaceLocation, SessionWorkspace, Toast,
+    AppState, MultiWorkspace, SerializedWorkspaceLocation, SessionWorkspace, Toast,
     WorkspaceSettings, WorkspaceStore,
     notifications::{NotificationId, NotifyResultExt},
     restore_multiworkspace,
@@ -431,20 +427,7 @@ fn main() {
         None
     };
 
-    let git_hosting_provider_registry = Arc::new(GitHostingProviderRegistry::new());
-    let git_binary_path =
-        if cfg!(target_os = "macos") && option_env!("ZED_BUNDLE").as_deref() == Some("true") {
-            app.path_for_auxiliary_executable("git")
-                .context("could not find git binary path")
-                .log_err()
-        } else {
-            None
-        };
-    if let Some(git_binary_path) = &git_binary_path {
-        log::info!("Using git binary path: {:?}", git_binary_path);
-    }
-
-    let fs = RealFs::new(git_binary_path, app.background_executor());
+    let fs = RealFs::new(app.background_executor());
     let (user_keymap_file_rx, user_keymap_watcher) = watch_config_file(
         &app.background_executor(),
         fs.clone(),
@@ -526,9 +509,6 @@ fn main() {
         cx.set_http_client(Arc::new(http));
 
         <dyn Fs>::set_global(fs.clone(), cx);
-
-        GitHostingProviderRegistry::set_global(git_hosting_provider_registry, cx);
-        git_hosting_providers::init(cx);
 
         OpenListener::set_global(cx, open_listener.clone());
 
@@ -785,7 +765,7 @@ fn main() {
         call::init(app_state.client.clone(), app_state.user_store.clone(), cx);
         notifications::init(app_state.client.clone(), app_state.user_store.clone(), cx);
         collab_ui::init(&app_state, cx);
-        git_ui_core::init(cx);
+        diff_ui::init(cx);
         kk_ui::init(cx);
         feedback::init(cx);
         markdown_preview::init(cx);
@@ -1236,7 +1216,6 @@ impl RequestedPaths {
 struct RequestedProject {
     paths: Vec<PathBuf>,
     roots: Vec<PathBuf>,
-    repositories: PathList,
     joins_restored_windows: bool,
 }
 
@@ -1256,11 +1235,9 @@ impl RequestedProject {
         }
         let paths = resolved_paths(fs, &paths).await;
         let roots = outermost_paths(&paths);
-        let repositories = PathList::new(&repository_paths(fs, &roots).await);
         Self {
             paths,
             roots,
-            repositories,
             joins_restored_windows,
         }
     }
@@ -1271,12 +1248,8 @@ impl RequestedProject {
         }
         let roots = resolved_paths(fs, roots).await;
         let outermost_roots = outermost_paths(&roots);
-        if outermost_roots.iter().all(|root| self.paths.contains(root))
+        outermost_roots.iter().all(|root| self.paths.contains(root))
             && self.roots.iter().all(|path| outermost_roots.contains(path))
-        {
-            return true;
-        }
-        PathList::new(&repository_paths(fs, &roots).await) == self.repositories
     }
 
     async fn window_to_restore(
@@ -1451,21 +1424,6 @@ fn outermost_paths(paths: &[PathBuf]) -> Vec<PathBuf> {
         })
         .cloned()
         .collect()
-}
-
-async fn repository_paths(fs: &dyn Fs, paths: &[PathBuf]) -> Vec<PathBuf> {
-    let mut repositories = Vec::with_capacity(paths.len());
-    for path in paths {
-        repositories.push(
-            match project::discover_root_repo_common_dir(path, fs).await {
-                Some(common_dir) if !project::is_submodule_git_dir(&common_dir) => {
-                    project::repo_identity_path(&common_dir, PathStyle::local()).to_path_buf()
-                }
-                _ => path.clone(),
-            },
-        );
-    }
-    repositories
 }
 
 fn restore_errors_message(error_count: usize) -> String {

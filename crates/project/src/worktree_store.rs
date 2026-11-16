@@ -14,7 +14,7 @@ use fs::{Fs, copy_recursive};
 use futures::{FutureExt, future::Shared};
 use gpui::{
     App, AppContext as _, AsyncApp, BorrowAppContext, Context, Entity, EntityId, EventEmitter,
-    Global, Task, TaskExt, WeakEntity,
+    Global, SharedString, Task, TaskExt, WeakEntity,
 };
 use itertools::Either;
 use postage::{prelude::Stream as _, watch};
@@ -31,10 +31,7 @@ use util::{
     paths::{PathStyle, RemotePathBuf, SanitizedPath},
     rel_path::RelPath,
 };
-use worktree::{
-    CreatedEntry, Entry, ProjectEntryId, UpdatedEntriesSet, UpdatedGitRepositoriesSet, Worktree,
-    WorktreeId,
-};
+use worktree::{CreatedEntry, Entry, ProjectEntryId, UpdatedEntriesSet, Worktree, WorktreeId};
 
 use crate::{ProjectPath, trusted_worktrees::TrustedWorktrees};
 
@@ -298,9 +295,7 @@ pub enum WorktreeStoreEvent {
     WorktreeOrderChanged,
     WorktreeUpdateSent(Entity<Worktree>),
     WorktreeUpdatedEntries(WorktreeId, UpdatedEntriesSet),
-    WorktreeUpdatedGitRepositories(WorktreeId, UpdatedGitRepositoriesSet),
     WorktreeDeletedEntry(WorktreeId, ProjectEntryId),
-    WorktreeUpdatedRootRepoCommonDir(WorktreeId),
 }
 
 impl EventEmitter<WorktreeStoreEvent> for WorktreeStore {}
@@ -983,8 +978,6 @@ impl WorktreeStore {
                         root_name,
                         visible,
                         abs_path: response.canonicalized_path,
-                        root_repo_common_dir: response.root_repo_common_dir,
-                        root_repo_is_linked_worktree: response.root_repo_is_linked_worktree,
                     },
                     client,
                     path_style,
@@ -1061,23 +1054,13 @@ impl WorktreeStore {
                         changes.clone(),
                     ));
                 }
-                worktree::Event::UpdatedGitRepositories(set) => {
-                    cx.emit(WorktreeStoreEvent::WorktreeUpdatedGitRepositories(
-                        worktree_id,
-                        set.clone(),
-                    ));
-                }
+
                 worktree::Event::DeletedEntry(id) => {
                     cx.emit(WorktreeStoreEvent::WorktreeDeletedEntry(worktree_id, *id))
                 }
                 worktree::Event::Deleted => {
                     // The worktree root itself has been deleted (for single-file worktrees)
                     // The worktree will be removed via the observe_release callback
-                }
-                worktree::Event::UpdatedRootRepoCommonDir { .. } => {
-                    cx.emit(WorktreeStoreEvent::WorktreeUpdatedRootRepoCommonDir(
-                        worktree_id,
-                    ));
                 }
             }
         })
@@ -1124,6 +1107,15 @@ impl WorktreeStore {
         }
         self.update_initial_scan_state(cx);
         self.send_project_updates(cx);
+    }
+
+    pub fn worktree_for_main_worktree_path(
+        &self,
+        path: &Path,
+        cx: &App,
+    ) -> Option<Entity<Worktree>> {
+        self.visible_worktrees(cx)
+            .find(|worktree| worktree.read(cx).abs_path().as_ref() == path)
     }
 
     fn upstream_client(&self) -> Option<(AnyProtoClient, u64)> {
@@ -1305,10 +1297,6 @@ impl WorktreeStore {
                     root_name: worktree.root_name_str().to_owned(),
                     visible: worktree.is_visible(),
                     abs_path: worktree.abs_path().to_string_lossy().into_owned(),
-                    root_repo_common_dir: worktree
-                        .root_repo_common_dir()
-                        .map(|p| p.to_string_lossy().into_owned()),
-                    root_repo_is_linked_worktree: worktree.root_repo_is_linked_worktree(),
                 }
             })
             .collect()
@@ -1552,66 +1540,12 @@ impl WorktreeStore {
         }
     }
 
-    pub(crate) fn paths(&self, cx: &App) -> WorktreePaths {
-        self.worktree_paths(true, cx)
-    }
-
-    pub(crate) fn git_paths(&self, cx: &App) -> WorktreePaths {
-        self.worktree_paths(false, cx)
-    }
-
-    fn worktree_paths(&self, group_by_source: bool, cx: &App) -> WorktreePaths {
-        let mut delta_clones = BTreeMap::new();
-        let (mains, folders): (Vec<PathBuf>, Vec<PathBuf>) = self
+    pub fn paths(&self, cx: &App) -> WorktreePaths {
+        let paths = self
             .visible_worktrees(cx)
-            .map(|worktree| {
-                let snapshot = worktree.read(cx).snapshot();
-                let folder_path = snapshot.abs_path().to_path_buf();
-                let main_path =
-                    snapshot
-                        .root_repo_common_dir()
-                        .map_or(folder_path.as_path(), |common_dir| {
-                            crate::git_store::root_repository_group_path(
-                                &folder_path,
-                                common_dir,
-                                snapshot.root_repo_is_linked_worktree(),
-                                snapshot
-                                    .root_repo_source_common_dir()
-                                    .filter(|_| group_by_source)
-                                    .map(|source_common_dir| source_common_dir.as_ref()),
-                                snapshot.path_style(),
-                            )
-                        });
-                if let Some(common_dir) = snapshot.root_repo_common_dir()
-                    && main_path
-                        != crate::git_store::root_repository_group_path(
-                            &folder_path,
-                            common_dir,
-                            snapshot.root_repo_is_linked_worktree(),
-                            None,
-                            snapshot.path_style(),
-                        )
-                {
-                    delta_clones.insert(
-                        folder_path.clone(),
-                        DeltaClone {
-                            path: common_dir.to_path_buf(),
-                            is_linked_worktree: snapshot.root_repo_is_linked_worktree(),
-                            checkout_path: snapshot
-                                .root_repo_work_directory()
-                                .map(|work_directory| work_directory.to_path_buf()),
-                        },
-                    );
-                }
-                (main_path.to_path_buf(), folder_path)
-            })
-            .unzip();
-
-        WorktreePaths {
-            paths: PathList::new(&folders),
-            main_paths: PathList::new(&mains),
-            delta_clones,
-        }
+            .map(|worktree| worktree.read(cx).abs_path().to_path_buf())
+            .collect::<Vec<_>>();
+        WorktreePaths::from_folder_paths(&PathList::new(&paths))
     }
 }
 
@@ -1628,4 +1562,95 @@ impl WorktreeHandle {
             WorktreeHandle::Weak(handle) => handle.upgrade(),
         }
     }
+}
+
+pub fn repo_identity_path(common_dir: &Path, path_style: PathStyle) -> &Path {
+    let is_dot_entry = path_style
+        .file_name(common_dir)
+        .is_some_and(|n| n.to_string_lossy().starts_with('.'));
+    if is_dot_entry {
+        path_style.parent(common_dir).unwrap_or(common_dir)
+    } else {
+        common_dir
+    }
+}
+
+fn is_numbered_mount_name(name: &str) -> bool {
+    name.rsplit_once('-').is_some_and(|(_, number)| {
+        !number.is_empty() && number.bytes().all(|byte| byte.is_ascii_digit())
+    })
+}
+
+pub fn delta_checkout_short_name(
+    clone: &DeltaClone,
+    folder_path: &Path,
+    path_style: PathStyle,
+) -> Option<SharedString> {
+    let folder_path = clone.checkout_path.as_deref().unwrap_or(folder_path);
+    let namespace = path_style
+        .parent(&clone.path)
+        .and_then(|clone_parent| path_style.file_name(clone_parent))
+        .and_then(|namespace| namespace.to_str());
+    let clone_directory_name = path_style.file_name(&clone.path)?.to_str()?;
+    let clone_name = Some(clone_directory_name.strip_suffix(".git").unwrap_or(clone_directory_name))
+        .filter(|clone_name| !clone_name.is_empty());
+    let is_primary_checkout = !clone.is_linked_worktree && clone.checkout_path.is_some();
+    let linked_name = if !is_primary_checkout {
+        let folder_name = path_style.file_name(folder_path)?.to_str()?;
+        let repository_names = [
+            clone_name,
+            path_style
+                .file_name(repo_identity_path(&clone.path, path_style))
+                .and_then(|name| name.to_str()),
+        ];
+        let parent_name = path_style
+            .parent(folder_path)
+            .and_then(|folder_parent| path_style.file_name(folder_parent))
+            .and_then(|parent_name| parent_name.to_str())
+            .filter(|_| repository_names.contains(&Some(folder_name)));
+        Some(match parent_name {
+            Some(parent_name) => format!("{parent_name}/{folder_name}"),
+            None => folder_name.to_string(),
+        })
+    } else {
+        None
+    };
+    let is_in_namespace_folder = is_primary_checkout
+        && namespace.is_some_and(|namespace| {
+            std::iter::successors(Some(folder_path), |path| path_style.parent(path)).any(|path| {
+                path_style.file_name(path).and_then(|name| name.to_str()) == Some(namespace)
+            })
+        });
+    let name = [
+        namespace,
+        // Delta appends `-2`, `-3`, … to a mount path that is taken, so that suffix tells two checkouts of one namespace apart.
+        clone_name
+            .filter(|clone_name| !is_in_namespace_folder || is_numbered_mount_name(clone_name)),
+        linked_name.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    .collect::<Vec<_>>()
+    .join("/");
+    (!name.is_empty()).then(|| name.into())
+}
+
+pub fn linked_worktree_short_name(
+    main_worktree_path: &Path,
+    linked_worktree_path: &Path,
+    path_style: PathStyle,
+) -> Option<SharedString> {
+    if main_worktree_path == linked_worktree_path {
+        return None;
+    }
+
+    let project_name = path_style.file_name(main_worktree_path)?.to_str()?;
+    let directory_name = path_style.file_name(linked_worktree_path)?.to_str()?;
+    let name = if directory_name != project_name {
+        directory_name.to_string()
+    } else {
+        let parent = path_style.parent(linked_worktree_path)?;
+        path_style.file_name(parent)?.to_str()?.to_string()
+    };
+    Some(name.into())
 }
