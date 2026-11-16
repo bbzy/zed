@@ -446,7 +446,9 @@ message Envelope {
     ResolveGlobalSkillPathResponse resolve_global_skill_path_response = 503;
     ApplyGlobalSkillFileOperation apply_global_skill_file_operation = 504;
     KkWorkbenchRequest kk_workbench_request = 505;
-    KkWorkbenchResponse kk_workbench_response = 506; // current max
+    KkWorkbenchResponse kk_workbench_response = 506;
+    GetSyntaxSymbols get_syntax_symbols = 507;
+    GetSyntaxSymbolsResponse get_syntax_symbols_response = 508; // current max
   }
 
   reserved 87 to 88;
