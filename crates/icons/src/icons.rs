@@ -240,6 +240,7 @@ pub enum IconName {
     Slash,
     Sourcehut,
     Space,
+    SpaceBold,
     Sparkle,
     Split,
     SplitAlt,
