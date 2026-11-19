@@ -311,3 +311,76 @@ async fn syntax_symbols_remote_cancellation_reaches_server(
             .is_some()
     );
 }
+
+#[gpui::test]
+async fn syntax_symbols_remote_prebuild_keeps_heartbeat_and_file_requests_responsive(
+    cx: &mut TestAppContext,
+    server_cx: &mut TestAppContext,
+) {
+    let fs = FakeFs::new(server_cx.executor());
+    let root = "/remote-index-eager";
+    fs.insert_tree(root, json!({ "main.cpp": "void example() {}" }))
+        .await;
+    let (project, headless) = init_test_with_fs(fs, cx, server_cx).await;
+    let build_lock = headless.read_with(server_cx, |headless, cx| {
+        headless
+            .lsp_store
+            .read(cx)
+            .syntax_index_build_lock_for_test()
+    });
+    let guard = build_lock.lock().await;
+    let worktree = project
+        .update(cx, |project, cx| {
+            project.find_or_create_worktree(root, true, cx)
+        })
+        .await
+        .unwrap()
+        .0;
+    let worktree_id = worktree.read_with(cx, |worktree, _| worktree.id());
+    cx.run_until_parked();
+    server_cx
+        .executor()
+        .advance_clock(std::time::Duration::from_millis(250));
+    cx.run_until_parked();
+    assert!(project.read_with(cx, |project, cx| {
+        project
+            .lsp_store()
+            .read(cx)
+            .syntax_index_progress()
+            .is_some()
+    }));
+
+    let client = project.read_with(cx, |project, cx| {
+        project.remote_client().unwrap().read(cx).proto_client()
+    });
+    for _ in 0..3 {
+        client.request(rpc::proto::Ping {}).await.unwrap();
+    }
+    let buffer = project
+        .update(cx, |project, cx| {
+            project.open_buffer((worktree_id, rel_path("main.cpp")), cx)
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        buffer.read_with(cx, |buffer, _| buffer.text()),
+        "void example() {}"
+    );
+    assert!(project.read_with(cx, |project, cx| {
+        project
+            .lsp_store()
+            .read(cx)
+            .syntax_index_progress()
+            .is_some()
+    }));
+
+    drop(guard);
+    cx.run_until_parked();
+    assert!(project.read_with(cx, |project, cx| {
+        project
+            .lsp_store()
+            .read(cx)
+            .syntax_index_progress()
+            .is_none()
+    }));
+}

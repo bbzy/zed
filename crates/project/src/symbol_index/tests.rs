@@ -44,7 +44,7 @@ async fn setup(cx: &mut TestAppContext) -> (Arc<FakeFs>, Entity<Project>, Entity
 }
 
 #[gpui::test]
-async fn syntax_index_is_demand_driven_and_rejects_invalid_positions(cx: &mut TestAppContext) {
+async fn syntax_index_rejects_invalid_positions_without_building_a_query(cx: &mut TestAppContext) {
     let (fs, project, buffer) = setup(cx).await;
     fs.insert_file(
         std::path::Path::new("/symbols/other.hpp"),
@@ -551,8 +551,10 @@ async fn syntax_index_retries_files_after_a_failed_read(cx: &mut TestAppContext)
         generation,
         None,
         &async_channel::unbounded().0,
+        &AtomicBool::new(false),
     )
-    .await;
+    .await
+    .unwrap();
     let path = ProjectPath {
         worktree_id: worktree_ids[0],
         path: rel_path("marked.data").into(),
@@ -577,8 +579,10 @@ async fn syntax_index_retries_files_after_a_failed_read(cx: &mut TestAppContext)
             generation,
             None,
             &async_channel::unbounded().0,
+            &AtomicBool::new(false),
         )
-        .await;
+        .await
+        .unwrap();
         assert!(disk.retry_after.is_some());
         assert_eq!(disk.failed_files.get(&path), Some(&SymbolLanguage::Cpp));
         assert!(!disk.entries.contains_key(&path));
@@ -594,8 +598,10 @@ async fn syntax_index_retries_files_after_a_failed_read(cx: &mut TestAppContext)
         generation,
         None,
         &async_channel::unbounded().0,
+        &AtomicBool::new(false),
     )
-    .await;
+    .await
+    .unwrap();
     assert!(recovered.retry_after.is_none());
     assert!(recovered.failed_files.is_empty());
     assert!(recovered.entries.get(&path).unwrap().document.is_some());
@@ -658,6 +664,8 @@ async fn syntax_index_keeps_clean_overlays_and_avoids_navigation_from_an_incompl
                 .into_iter()
                 .collect(),
             failed_grammars: HashSet::default(),
+            source_reads: 0,
+            build_thread: disk.build_thread,
         }));
     });
     drop(prepared);
@@ -922,6 +930,24 @@ fn syntax_index_archives_more_than_sixty_four_mib_and_repairs_corruption() {
     assert!(!archive.needs_repair());
 }
 
+fn scheduled_prebuild(project: &Entity<Project>, cx: &mut TestAppContext) -> Shared<DiskTask> {
+    cx.run_until_parked();
+    cx.executor().advance_clock(Duration::from_millis(250));
+    cx.run_until_parked();
+    project.read_with(cx, |project, cx| {
+        project
+            .lsp_store
+            .read(cx)
+            .symbol_index
+            .disk_build
+            .lock()
+            .as_ref()
+            .expect("project opening schedules an index")
+            .task
+            .clone()
+    })
+}
+
 #[gpui::test]
 async fn syntax_index_uses_rkyv_postings_for_definitions_and_references(cx: &mut TestAppContext) {
     cx.executor().allow_parking();
@@ -946,6 +972,16 @@ async fn syntax_index_uses_rkyv_postings_for_definitions_and_references(cx: &mut
     }
     let project = Project::test(fs::RealFs::new(cx.executor()), [root.as_path()], cx).await;
     project.read_with(cx, |project, _| project.languages().add(cpp_language()));
+    let archive = ArchiveDirectory::open(&root).unwrap();
+    let writer = archive.lock().unwrap();
+    let mut prebuild = scheduled_prebuild(&project, cx);
+    assert!(futures::poll!(&mut prebuild).is_pending());
+    assert!(cx.spawn(|_| async { true }).await);
+    drop(writer);
+    drop(archive);
+    let cold = prebuild.await.unwrap();
+    assert!(cold.source_reads >= 35);
+    assert_ne!(cold.build_thread, std::thread::current().id());
     let buffer = project
         .update(cx, |project, cx| {
             project.open_local_buffer(root.join("main.cpp"), cx)
@@ -986,6 +1022,14 @@ async fn syntax_index_uses_rkyv_postings_for_definitions_and_references(cx: &mut
                 })
         );
     });
+    drop((definitions, references, buffer, project, cold));
+    cx.run_until_parked();
+
+    let reopened = Project::test(fs::RealFs::new(cx.executor()), [root.as_path()], cx).await;
+    reopened.read_with(cx, |project, _| project.languages().add(cpp_language()));
+    let warm = scheduled_prebuild(&reopened, cx).await.unwrap();
+    assert_eq!(warm.source_reads, 0);
+    assert!(!warm.archives.is_empty());
 }
 
 #[test]

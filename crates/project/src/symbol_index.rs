@@ -15,7 +15,7 @@ use futures::{
     FutureExt as _,
     future::{AbortHandle, Abortable, BoxFuture, Shared, WeakShared},
 };
-use gpui::{App, AppContext as _, Context, Entity, FutureExt as _, Task};
+use gpui::{App, AppContext as _, Context, Entity, FutureExt as _, Global, Priority, Task};
 use language::{
     Buffer, BufferSnapshot, CodeLabel, Language, LanguageRegistry, Location, ToPointUtf16,
     language_settings::AllLanguageSettings,
@@ -130,9 +130,20 @@ type DiskTask = BoxFuture<'static, Result<Arc<DiskIndex>, Arc<anyhow::Error>>>;
 
 struct DiskBuild {
     generation: DiskGeneration,
-    task: WeakShared<DiskTask>,
-    _driver: Task<()>,
+    task: Shared<DiskTask>,
+    obsolete: Arc<AtomicBool>,
 }
+
+impl Drop for DiskBuild {
+    fn drop(&mut self) {
+        self.obsolete.store(true, Ordering::Relaxed);
+    }
+}
+
+#[derive(Default)]
+struct SymbolIndexBuildQueue(Arc<futures::lock::Mutex<()>>);
+
+impl Global for SymbolIndexBuildQueue {}
 
 #[derive(Default)]
 pub(super) struct SymbolIndexStore {
@@ -141,10 +152,20 @@ pub(super) struct SymbolIndexStore {
     build_lock: Arc<futures::lock::Mutex<()>>,
     disk_build: Mutex<Option<DiskBuild>>,
     remote_queries: Arc<Mutex<RemoteQueries>>,
-    scans: Mutex<HashMap<worktree::WorktreeId, (PathBuf, ScanTask)>>,
+    scans: Mutex<HashMap<worktree::WorktreeId, (Arc<std::path::Path>, ScanTask)>>,
     progress: Mutex<Option<(u64, Option<u64>)>>,
     progress_build: Mutex<Option<u64>>,
     refresh: Mutex<Option<Task<()>>>,
+    refresh_pending: Arc<AtomicBool>,
+}
+
+impl SymbolIndexStore {
+    pub(super) fn local(cx: &mut App) -> Self {
+        Self {
+            build_lock: cx.default_global::<SymbolIndexBuildQueue>().0.clone(),
+            ..Self::default()
+        }
+    }
 }
 
 #[derive(Default)]
@@ -496,6 +517,10 @@ struct DiskIndex {
     retry_after: Option<Instant>,
     failed_files: HashMap<ProjectPath, SymbolLanguage>,
     failed_grammars: HashSet<SymbolLanguage>,
+    #[cfg(test)]
+    source_reads: usize,
+    #[cfg(test)]
+    build_thread: std::thread::ThreadId,
 }
 
 #[derive(Clone)]
@@ -1064,18 +1089,52 @@ impl LspStore {
     }
 
     pub(super) fn refresh_symbol_index(&self, cx: &mut Context<Self>) {
-        if self.symbol_index.jobs.lock().settings.is_none() {
+        if self.as_local().is_none() {
+            return;
+        }
+
+        let worktree_store = self.worktree_store();
+        let worktree_store = worktree_store.read(cx);
+        if !worktree_store.scanning_enabled() {
+            return;
+        }
+
+        let opened_directory = worktree_store.worktrees().any(|worktree| {
+            let worktree = worktree.read(cx);
+            worktree.is_local() && worktree.is_visible() && !worktree.is_single_file()
+        });
+        if !opened_directory && self.symbol_index.jobs.lock().settings.is_none() {
+            return;
+        }
+
+        let pending = self.symbol_index.refresh_pending.clone();
+        if pending.swap(true, Ordering::Relaxed) {
             return;
         }
         *self.symbol_index.refresh.lock() = Some(cx.spawn(async move |this, cx| {
             cx.background_executor()
                 .timer(Duration::from_millis(250))
                 .await;
-            let task = this.update(cx, |store, cx| {
-                let fs = store.symbol_index_fs()?;
+            pending.store(false, Ordering::Relaxed);
+            this.update(cx, |store, cx| {
+                let Some(fs) = store.symbol_index_fs() else {
+                    return;
+                };
                 let worktrees = store.symbol_worktrees(cx);
                 let scans = store.symbol_scan_tasks(&worktrees, &fs, cx);
                 let mut state = store.symbol_index.jobs.lock();
+                if worktrees.is_empty() {
+                    let disk = state.disk.take();
+                    drop(state);
+                    let build = store.symbol_index.disk_build.lock().take();
+                    cx.background_executor()
+                        .spawn(async move {
+                            drop((disk, build));
+                        })
+                        .detach();
+                    return;
+                }
+
                 let worktree_ids = worktrees
                     .iter()
                     .map(|(tree, _)| tree.id())
@@ -1086,7 +1145,7 @@ impl LspStore {
                     settings: state.settings_generation,
                     languages: store.languages.language_configuration_version(),
                 };
-                Some(store.prepare_disk_index(
+                drop(store.prepare_disk_index(
                     generation,
                     &state,
                     fs,
@@ -1096,11 +1155,9 @@ impl LspStore {
                     scans,
                     None,
                     cx,
-                ))
-            });
-            if let Ok(Some(task)) = task {
-                task.await.log_err();
-            }
+                ));
+            })
+            .ok();
         }));
     }
 
@@ -1111,20 +1168,22 @@ impl LspStore {
         cx: &mut Context<Self>,
     ) -> Vec<ScanTask> {
         let mut scans = self.symbol_index.scans.lock();
-        scans.retain(|id, (path, _)| {
-            worktrees
-                .iter()
-                .any(|(tree, root)| tree.id() == *id && root == path)
+        scans.retain(|id, (path, task)| {
+            !task.peek().is_some_and(Result::is_err)
+                && worktrees
+                    .iter()
+                    .any(|(tree, _)| tree.id() == *id && tree.abs_path() == path)
         });
 
         worktrees
             .iter()
             .filter(|(tree, _)| tree.root_entry().is_some_and(|entry| entry.is_dir()))
-            .map(|(tree, root)| {
+            .map(|(tree, _)| {
                 let id = tree.id();
                 let (.., task) = scans.entry(id).or_insert_with(|| {
                     let path = tree.abs_path().clone();
                     let fs = fs.clone();
+                    let scan_path = path.clone();
                     let task = cx
                         .spawn(async move |this, cx| {
                             let tree = worktree::Worktree::local_for_symbol_index(path, fs, id, cx)
@@ -1156,7 +1215,7 @@ impl LspStore {
                         })
                         .boxed()
                         .shared();
-                    (root.clone(), task)
+                    (scan_path, task)
                 });
                 task.clone()
             })
@@ -1384,7 +1443,7 @@ impl LspStore {
         cx.background_spawn(async move { task.await.map_err(|error| anyhow::anyhow!("{error:#}")) })
     }
 
-    pub(super) fn update_symbol_index_settings(&self, cx: &App) {
+    pub(super) fn update_symbol_index_settings(&self, cx: &mut Context<Self>) {
         let jobs = &self.symbol_index.jobs;
         if jobs.lock().settings.is_none() {
             return;
@@ -1399,7 +1458,20 @@ impl LspStore {
             })
             .collect();
         let settings = DiskLanguageSettings::new(cx, &worktrees);
-        jobs.lock().update_settings(settings);
+        let changed = {
+            let mut jobs = jobs.lock();
+            let previous = jobs.settings_generation;
+            jobs.update_settings(settings);
+            jobs.settings_generation != previous
+        };
+        if changed {
+            self.refresh_symbol_index(cx);
+        }
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn syntax_index_build_lock_for_test(&self) -> Arc<futures::lock::Mutex<()>> {
+        self.symbol_index.build_lock.clone()
     }
 
     pub fn syntax_index_progress(&self) -> Option<(u64, Option<u64>)> {
@@ -1479,7 +1551,7 @@ impl LspStore {
         if let Some(task) = pending
             .as_ref()
             .filter(|build| build.generation == generation)
-            .and_then(|build| build.task.upgrade())
+            .map(|build| build.task.clone())
             .filter(|task| task.peek().is_none())
         {
             return task;
@@ -1487,6 +1559,7 @@ impl LspStore {
 
         let jobs = self.symbol_index.jobs.clone();
         let build_lock = self.symbol_index.build_lock.clone();
+        let use_blocking_worker = !fs.is_fake();
         let (progress_tx, progress_rx) = async_channel::unbounded();
         let build_id = rand::random::<u64>();
         *self.symbol_index.progress_build.lock() = Some(build_id);
@@ -1529,47 +1602,82 @@ impl LspStore {
             }
             Ok::<_, Arc<anyhow::Error>>(worktrees)
         });
-        let task: Shared<DiskTask> = async move {
-            let worktrees = snapshots.await?;
-            let _guard = build_lock.lock().await;
-            let disk = Arc::new(
-                build_disk_index(
-                    &*fs,
-                    &languages,
-                    &settings,
-                    &worktrees,
-                    previous.as_deref(),
-                    generation,
-                    trace.as_ref(),
-                    &progress_tx,
-                )
-                .await,
-            );
-            let mut jobs = jobs.lock();
-            if jobs.generation != generation.worktree
-                || jobs.settings_generation != generation.settings
-                || languages.language_configuration_version() != generation.languages
-            {
-                return Err(Arc::new(anyhow::anyhow!(
-                    "Syntax index inputs changed during the scan"
-                )));
-            }
-            jobs.disk = Some(disk.clone());
-            Ok(disk)
-        }
-        .boxed()
-        .shared();
-        if let Some(weak) = task.downgrade() {
-            let driver = task.clone();
-            // Keep the scan alive when the queries waiting on it are cancelled.
-            *pending = Some(DiskBuild {
-                generation,
-                task: weak,
-                _driver: cx.background_executor().spawn(async move {
-                    drop(driver.await);
-                }),
-            });
-        }
+        // Only the spawned worker can poll the build. Shared wraps its result
+        // handle so that a foreground waiter cannot run the inner future.
+        let obsolete = Arc::new(AtomicBool::new(false));
+        let obsolete_for_worker = obsolete.clone();
+        let task = cx
+            .background_executor()
+            .spawn_with_priority(
+                Priority::Low,
+                async move {
+                    let worktrees = snapshots.await.inspect_err(|error| {
+                        log::warn!("Scanning Tree-sitter project directories: {error:#}");
+                    })?;
+                    let guard = build_lock.lock_owned().await;
+                    let current = || {
+                        let jobs = jobs.lock();
+                        !obsolete_for_worker.load(Ordering::Relaxed)
+                            && jobs.generation == generation.worktree
+                            && jobs.settings_generation == generation.settings
+                            && languages.language_configuration_version() == generation.languages
+                    };
+                    if !current() {
+                        return Err(Arc::new(anyhow::anyhow!(
+                            "Syntax index inputs changed during the scan"
+                        )));
+                    }
+
+                    let build = {
+                        let languages = languages.clone();
+                        async move {
+                            let _guard = guard;
+                            build_disk_index(
+                                &*fs,
+                                &languages,
+                                &settings,
+                                &worktrees,
+                                previous.as_deref(),
+                                generation,
+                                trace.as_ref(),
+                                &progress_tx,
+                                &obsolete_for_worker,
+                            )
+                            .await
+                        }
+                    };
+                    let disk = if use_blocking_worker {
+                        smol::unblock(move || smol::block_on(build)).await
+                    } else {
+                        build.await
+                    };
+                    let disk = Arc::new(
+                        disk.context("Syntax index inputs changed during the scan")
+                            .map_err(Arc::new)?,
+                    );
+                    let mut jobs = jobs.lock();
+                    if jobs.generation != generation.worktree
+                        || jobs.settings_generation != generation.settings
+                        || languages.language_configuration_version() != generation.languages
+                    {
+                        return Err(Arc::new(anyhow::anyhow!(
+                            "Syntax index inputs changed during the scan"
+                        )));
+                    }
+                    let replaced = jobs.disk.replace(disk.clone());
+                    drop(jobs);
+                    drop(replaced);
+                    Ok(disk)
+                }
+                .boxed(),
+            )
+            .boxed()
+            .shared();
+        *pending = Some(DiskBuild {
+            generation,
+            task: task.clone(),
+            obsolete,
+        });
         task
     }
 
@@ -2225,7 +2333,8 @@ async fn build_disk_index(
     generation: DiskGeneration,
     trace: Option<&SymbolQueryTrace>,
     progress: &async_channel::Sender<(u64, Option<u64>)>,
-) -> DiskIndex {
+    obsolete: &AtomicBool,
+) -> Option<DiskIndex> {
     let mut supported = HashMap::default();
     let mut failed_grammars = HashSet::default();
     for kind in [
@@ -2278,7 +2387,12 @@ async fn build_disk_index(
         .sum();
     let mut scanned = 0u64;
     let mut reads = 0;
+    let mut last_progress = Instant::now();
     for (worktree, full_root) in worktrees {
+        if obsolete.load(Ordering::Relaxed) {
+            return None;
+        }
+
         let archive = if !fs.is_fake() && worktree.root_entry().is_some_and(|entry| entry.is_dir())
         {
             ArchiveDirectory::open(worktree.abs_path().as_ref())
@@ -2288,12 +2402,7 @@ async fn build_disk_index(
             None
         };
         let archive = if let Some(archive) = archive {
-            let guard = smol::unblock({
-                let archive = archive.clone();
-                move || archive.lock()
-            })
-            .await;
-            match guard {
+            match archive.lock() {
                 Ok(guard) => {
                     if let Some((old, _)) =
                         previous.and_then(|index| index.archives.get(&worktree.id()))
@@ -2322,10 +2431,14 @@ async fn build_disk_index(
         let storage = archive.as_ref().map(|(archive, _, _)| archive);
         let mut manifest = Manifest::new(archive_key);
         for entry in worktree.files(false, 0) {
+            if obsolete.load(Ordering::Relaxed) {
+                return None;
+            }
             scanned += 1;
             if scanned.is_multiple_of(64) {
-                if reads > 0 {
+                if reads > 0 && last_progress.elapsed() >= Duration::from_millis(100) {
                     progress.try_send((scanned - 1, Some(total))).ok();
+                    last_progress = Instant::now();
                 }
                 smol::future::yield_now().await;
             }
@@ -2459,6 +2572,9 @@ async fn build_disk_index(
             );
         }
         if let Some((archive, _guard, _)) = &archive {
+            if obsolete.load(Ordering::Relaxed) {
+                return None;
+            }
             let published = archive.store_manifest(manifest, old_manifest);
             if let Some(mut manifest) = published.log_err() {
                 manifest.files.clear();
@@ -2468,20 +2584,28 @@ async fn build_disk_index(
             }
         }
     }
+    log::debug!(
+        "Tree-sitter index ready: scanned={scanned} reads={reads} retained={}",
+        entries.len()
+    );
     if let Some(trace) = trace {
         trace.record(
             "disk_index_ready",
             format_args!("scanned={scanned} reads={reads} retained={}", entries.len()),
         );
     }
-    DiskIndex {
+    Some(DiskIndex {
         generation,
         entries,
         archives,
         retry_after: retry_needed.then(|| Instant::now() + DISK_RETRY_DELAY),
         failed_files,
         failed_grammars,
-    }
+        #[cfg(test)]
+        source_reads: reads,
+        #[cfg(test)]
+        build_thread: std::thread::current().id(),
+    })
 }
 
 fn disk_paths(

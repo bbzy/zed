@@ -382,6 +382,10 @@ impl WorktreeStore {
         }
     }
 
+    pub(super) fn scanning_enabled(&self) -> bool {
+        self.scanning_enabled
+    }
+
     pub fn disable_scanner(&mut self) {
         self.scanning_enabled = false;
         *self.initial_scan_complete.0.borrow_mut() = true;

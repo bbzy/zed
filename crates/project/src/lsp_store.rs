@@ -4984,7 +4984,7 @@ impl LspStore {
         };
 
         Self {
-            symbol_index: Default::default(),
+            symbol_index: crate::symbol_index::SymbolIndexStore::local(cx),
             mode: LspStoreMode::Local(LocalLspStore {
                 weak: cx.weak_entity(),
                 worktree_store: worktree_store.clone(),
@@ -5519,9 +5519,16 @@ impl LspStore {
     ) -> Task<()> {
         let mut subscription = languages.subscribe();
         let mut prev_reload_count = languages.reload_count();
+        let mut prev_index_configuration = languages.language_configuration_version();
         cx.spawn(async move |this, cx| {
             while let Some(()) = subscription.next().await {
                 if let Some(this) = this.upgrade() {
+                    let configuration = languages.language_configuration_version();
+                    if configuration != prev_index_configuration {
+                        prev_index_configuration = configuration;
+                        this.update(cx, |store, cx| store.refresh_symbol_index(cx));
+                    }
+
                     // If the language registry has been reloaded, then remove and
                     // re-assign the languages on all open buffers.
                     let reload_count = languages.reload_count();

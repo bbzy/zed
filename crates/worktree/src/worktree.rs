@@ -149,6 +149,7 @@ pub struct LocalWorktree {
     share_private_files: bool,
     scanning_enabled: bool,
     force_defer_watch: bool,
+    symbol_index_scan: bool,
 }
 
 pub struct PathPrefixScanRequest {
@@ -537,6 +538,7 @@ impl Worktree {
                 settings,
                 scanning_enabled,
                 force_defer_watch: false,
+                symbol_index_scan: scan_all_depths,
             };
             worktree.start_background_scanner(scan_requests_rx, path_prefixes_to_scan_rx, cx);
             Worktree::Local(worktree)
@@ -1258,6 +1260,7 @@ impl LocalWorktree {
         let fs = self.fs.clone();
         let scanning_enabled = self.scanning_enabled;
         let force_defer_watch = self.force_defer_watch;
+        let symbol_index_scan = self.symbol_index_scan;
         let settings = self.settings.clone();
         let (scan_states_tx, mut scan_states_rx) = mpsc::unbounded();
         let background_scanner = cx.background_spawn({
@@ -1301,6 +1304,7 @@ impl LocalWorktree {
                     watcher,
                     is_single_file,
                     defer_watch,
+                    symbol_index_scan,
                 };
 
                 scanner.run(events).await;
@@ -3823,6 +3827,7 @@ struct BackgroundScanner {
     /// Used to determine if we should give up after repeated canonicalization failures.
     is_single_file: bool,
     defer_watch: bool,
+    symbol_index_scan: bool,
 }
 
 #[derive(Copy, Clone, PartialEq)]
@@ -4511,6 +4516,15 @@ impl BackgroundScanner {
         !mem::take(&mut self.state.lock().await.paths_to_scan).is_empty()
     }
 
+    fn scan_workers(&self) -> usize {
+        let workers = self.executor.num_cpus();
+        if self.symbol_index_scan {
+            workers.min(2)
+        } else {
+            workers
+        }
+    }
+
     async fn scan_dirs(
         &self,
         enable_progress_updates: bool,
@@ -4527,7 +4541,7 @@ impl BackgroundScanner {
         let progress_update_count = AtomicUsize::new(0);
         self.executor
             .scoped_priority(Priority::Low, |scope| {
-                for _ in 0..self.executor.num_cpus() {
+                for _ in 0..self.scan_workers() {
                     scope.spawn(async {
                         let mut last_progress_update_count = 0;
                         let progress_update_timer = self.progress_timer(enable_progress_updates).fuse();
@@ -5147,9 +5161,14 @@ impl BackgroundScanner {
         }
         drop(ignore_queue_tx);
 
+        let priority = if self.symbol_index_scan {
+            Priority::Low
+        } else {
+            Priority::default()
+        };
         self.executor
-            .scoped(|scope| {
-                for _ in 0..self.executor.num_cpus() {
+            .scoped_priority(priority, |scope| {
+                for _ in 0..self.scan_workers() {
                     scope.spawn(async {
                         loop {
                             select_biased! {
@@ -6723,6 +6742,7 @@ mod tests {
                     share_private_files: tree.share_private_files,
                     is_single_file: false,
                     defer_watch: false,
+                    symbol_index_scan: false,
                 }
             });
             fs.insert_file(
