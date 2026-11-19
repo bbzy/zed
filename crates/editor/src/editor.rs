@@ -157,7 +157,9 @@ use edit_prediction_types::{
     EditPredictionDelegate, EditPredictionDelegateHandle, EditPredictionDiscardReason,
     EditPredictionGranularity, SuggestionDisplayType,
 };
-use editor_settings::{GoToDefinitionFallback, Minimap as MinimapSettings};
+use editor_settings::{
+    DoubleClickInMultibuffer, GoToDefinitionFallback, Minimap as MinimapSettings,
+};
 use element::{LineWithInvisibles, PositionMap, layout_line};
 use futures::{
     FutureExt,
@@ -1054,6 +1056,7 @@ pub struct Editor {
     offset_content: bool,
     disable_expand_excerpt_buttons: bool,
     delegate_expand_excerpts: bool,
+    double_click_in_multibuffer_override: Option<DoubleClickInMultibuffer>,
     delegate_open_excerpts: bool,
     enable_lsp_data: bool,
     needs_initial_data_update: bool,
@@ -1938,6 +1941,7 @@ impl Editor {
         clone.searchable = self.searchable;
         clone.read_only = self.read_only;
         clone.notify_read_only_edits = self.notify_read_only_edits;
+        clone.double_click_in_multibuffer_override = self.double_click_in_multibuffer_override;
         clone.enable_mouse_wheel_zoom = self.enable_mouse_wheel_zoom;
         clone.enable_lsp_data = self.enable_lsp_data;
         clone.needs_initial_data_update = self.enable_lsp_data;
@@ -2404,6 +2408,7 @@ impl Editor {
             use_relative_line_numbers: None,
             disable_expand_excerpt_buttons: !full_mode,
             delegate_expand_excerpts: false,
+            double_click_in_multibuffer_override: None,
             delegate_open_excerpts: false,
             enable_lsp_data: full_mode,
             needs_initial_data_update: full_mode,

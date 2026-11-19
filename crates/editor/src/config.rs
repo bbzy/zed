@@ -362,6 +362,15 @@ impl Editor {
         cx.notify();
     }
 
+    pub fn set_double_click_in_multibuffer(&mut self, behavior: DoubleClickInMultibuffer) {
+        self.double_click_in_multibuffer_override = Some(behavior);
+    }
+
+    pub(super) fn double_click_in_multibuffer(&self, cx: &App) -> DoubleClickInMultibuffer {
+        self.double_click_in_multibuffer_override
+            .unwrap_or_else(|| EditorSettings::get_global(cx).double_click_in_multibuffer)
+    }
+
     pub fn set_delegate_open_excerpts(&mut self, delegate: bool) {
         self.delegate_open_excerpts = delegate;
     }

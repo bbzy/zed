@@ -520,6 +520,7 @@ impl KkMultiDiff {
                 cx,
             );
             editor.rhs_editor().update(cx, |editor, cx| {
+                editor.set_double_click_in_multibuffer(settings::DoubleClickInMultibuffer::Select);
                 editor.set_read_only(!working_copy);
                 editor.set_show_diff_review_button(true, cx);
                 editor.set_allow_diff_scrollbar_markers(showing_full_file, cx);
@@ -1716,6 +1717,210 @@ pub(crate) mod tests {
         })
         .await
         .expect("prepare nested repository")
+    }
+
+    #[gpui::test]
+    async fn kk_diff_double_click_selects_with_multibuffer_open(cx: &mut TestAppContext) {
+        let directory = local_fixture(cx).await;
+        let root = directory.path().join("repo");
+        cx.update(|cx| {
+            cx.update_global::<settings::SettingsStore, _>(|store, cx| {
+                store.update_user_settings(cx, |settings| {
+                    settings.editor.diff_view_style = Some(settings::DiffViewStyle::Unified);
+                    settings.editor.double_click_in_multibuffer =
+                        Some(settings::DoubleClickInMultibuffer::Open);
+                });
+            });
+        });
+        let repository = kk_workbench::Repository::open(&root, Path::new("kk"))
+            .await
+            .expect("repository");
+        let snapshot = repository.snapshot(true).await.expect("snapshot");
+        let target = DiffTarget::change(&snapshot.exact_revision("@").await.expect("revision"));
+        let files = snapshot.changed_files(&target.scope).await.expect("files");
+        let file = files
+            .iter()
+            .find(|file| file.path == "a.txt")
+            .expect("modified file")
+            .clone();
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(
+            &root,
+            json!({"a.txt": "new a\n", "repo": {}, "mixed.bin": "new\0binary"}),
+        )
+        .await;
+        let project = Project::test(fs, [root.as_path()], cx).await;
+        let (multi_workspace, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        cx.simulate_resize(gpui::size(gpui::px(1200.), gpui::px(800.)));
+        let workspace = multi_workspace.read_with(cx, |view, _| view.workspace().clone());
+        let single = cx
+            .update(|window, cx| {
+                KkDiff::open(
+                    snapshot.clone(),
+                    target.clone(),
+                    file,
+                    false,
+                    workspace.downgrade(),
+                    DiffOpenMode::Open,
+                    window,
+                    cx,
+                )
+            })
+            .await
+            .expect("single diff");
+        let single_editor = single.read_with(cx, |view, cx| {
+            view.act_as_type(TypeId::of::<SplittableEditor>(), &single, cx)
+                .expect("single diff editor")
+                .downcast::<SplittableEditor>()
+                .expect("splittable editor")
+        });
+        let aggregate = cx
+            .update(|window, cx| {
+                KkMultiDiff::open(
+                    snapshot,
+                    target,
+                    files,
+                    true,
+                    workspace.downgrade(),
+                    DiffOpenMode::Open,
+                    window,
+                    cx,
+                )
+            })
+            .await
+            .expect("multi-file diff");
+        cx.condition(&aggregate, |view, _| !view.loading).await;
+        let aggregate_editor = aggregate.read_with(cx, |view, _| view.editor.clone());
+
+        for (item_id, split_editor) in [
+            (single.entity_id(), single_editor),
+            (aggregate.entity_id(), aggregate_editor),
+        ] {
+            let pane = workspace.read_with(cx, |workspace, _| workspace.active_pane().clone());
+            pane.update_in(cx, |pane, window, cx| {
+                let index = pane
+                    .items()
+                    .position(|item| item.item_id() == item_id)
+                    .expect("diff tab");
+                pane.activate_item(index, true, true, window, cx);
+            });
+            let tab_count = pane.read_with(cx, |pane, _| pane.items().count());
+            let right = split_editor.read_with(cx, |editor, _| editor.rhs_editor().clone());
+            assert_double_click_selects(right.clone(), "new", cx).await;
+
+            split_editor.update_in(cx, |editor, window, cx| {
+                editor.toggle_split(&editor::ToggleSplitDiff, window, cx);
+            });
+            cx.run_until_parked();
+            let left = split_editor.read_with(cx, |editor, _| {
+                editor.lhs_editor().expect("split left editor").clone()
+            });
+            assert_double_click_selects(left, "old", cx).await;
+            assert_double_click_selects(right, "new", cx).await;
+            pane.read_with(cx, |pane, _| {
+                assert_eq!(pane.items().count(), tab_count);
+                assert_eq!(pane.active_item().expect("active diff").item_id(), item_id);
+            });
+        }
+
+        let buffer = project
+            .update(cx, |project, cx| {
+                project.open_local_buffer(root.join("a.txt"), cx)
+            })
+            .await
+            .expect("open fixture buffer");
+        let plain_editor = cx.new_window_entity(|window, cx| {
+            let multibuffer = cx.new(|cx| {
+                let mut multibuffer = MultiBuffer::new(Capability::ReadOnly);
+                multibuffer.set_excerpts_for_buffer(
+                    buffer.clone(),
+                    std::iter::once(Default::default()..buffer.read(cx).max_point()),
+                    0,
+                    cx,
+                );
+                multibuffer
+            });
+            Editor::for_multibuffer(multibuffer, Some(project), window, cx)
+        });
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.add_item_to_active_pane(
+                Box::new(plain_editor.clone()),
+                None,
+                true,
+                window,
+                cx,
+            );
+        });
+        double_click_word(plain_editor.clone(), "new", cx).await;
+        workspace.read_with(cx, |workspace, cx| {
+            let pane = workspace.active_pane().read(cx);
+            let active = pane.active_item().expect("opened buffer");
+            assert_ne!(active.item_id(), plain_editor.entity_id());
+            let active = active.downcast::<Editor>().expect("opened editor");
+            assert_eq!(
+                active.read(cx).buffer().read(cx).as_singleton(),
+                Some(buffer)
+            );
+        });
+    }
+
+    async fn assert_double_click_selects(
+        editor: Entity<Editor>,
+        word: &str,
+        cx: &mut gpui::VisualTestContext,
+    ) {
+        double_click_word(editor.clone(), word, cx).await;
+        editor.update_in(cx, |editor, window, cx| {
+            assert!(editor.focus_handle(cx).is_focused(window));
+            let snapshot = editor.snapshot(window, cx);
+            let selection = editor
+                .selections
+                .newest::<editor::MultiBufferOffset>(&snapshot);
+            let selected = snapshot
+                .buffer_snapshot()
+                .text_for_range(selection.range())
+                .collect::<String>();
+            assert_eq!(selected, word);
+        });
+    }
+
+    async fn double_click_word(
+        editor: Entity<Editor>,
+        word: &str,
+        cx: &mut gpui::VisualTestContext,
+    ) {
+        use editor::{
+            display_map::{DisplayPoint, DisplayRow},
+            test::editor_test_context::EditorTestContext,
+        };
+        use gpui::{Modifiers, MouseButton, MouseDownEvent, MouseUpEvent};
+
+        let mut test = EditorTestContext::for_editor_in(editor, cx).await;
+        test.run_until_parked();
+        let display_text = test.display_text();
+        let line = format!("{word} a");
+        let row = display_text
+            .lines()
+            .position(|text| text == line)
+            .expect("word visible in the editor");
+        let position = test.pixel_position_for(DisplayPoint::new(DisplayRow(row as u32), 1));
+        test.simulate_mouse_move(position, None, Modifiers::none());
+        test.simulate_click(position, Modifiers::none());
+        test.simulate_event(MouseDownEvent {
+            position,
+            modifiers: Modifiers::none(),
+            button: MouseButton::Left,
+            click_count: 2,
+            first_mouse: false,
+        });
+        test.simulate_event(MouseUpEvent {
+            position,
+            modifiers: Modifiers::none(),
+            button: MouseButton::Left,
+            click_count: 2,
+        });
+        test.run_until_parked();
     }
 
     #[gpui::test(iterations = 3)]

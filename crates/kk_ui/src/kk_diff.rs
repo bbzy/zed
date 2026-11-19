@@ -1519,6 +1519,7 @@ impl KkDiff {
                 cx,
             );
             editor.rhs_editor().update(cx, |editor, cx| {
+                editor.set_double_click_in_multibuffer(settings::DoubleClickInMultibuffer::Select);
                 editor.set_allow_diff_scrollbar_markers(showing_full_file, cx);
                 editor.set_show_diff_review_button(true, cx);
             });

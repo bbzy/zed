@@ -593,9 +593,9 @@ impl EditorElement {
         }
 
         let is_singleton = editor.buffer().read(cx).is_singleton();
-        let double_click_selects = is_singleton
-            || EditorSettings::get_global(cx).double_click_in_multibuffer
-                == DoubleClickInMultibuffer::Select;
+        let double_click_behavior = editor.double_click_in_multibuffer(cx);
+        let double_click_selects =
+            is_singleton || double_click_behavior == DoubleClickInMultibuffer::Select;
 
         if click_count == 2
             && double_click_selects
@@ -646,7 +646,7 @@ impl EditorElement {
         }
 
         if click_count == 2 && !is_singleton {
-            match EditorSettings::get_global(cx).double_click_in_multibuffer {
+            match double_click_behavior {
                 DoubleClickInMultibuffer::Select => {
                     // do nothing special on double click, all selection logic is below
                 }

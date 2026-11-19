@@ -734,11 +734,14 @@ impl SplittableEditor {
         });
 
         let splittable = cx.weak_entity();
-        let enable_mouse_wheel_zoom = self.rhs_editor.read(cx).enable_mouse_wheel_zoom;
+        let rhs = self.rhs_editor.read(cx);
+        let enable_mouse_wheel_zoom = rhs.enable_mouse_wheel_zoom;
+        let double_click_in_multibuffer_override = rhs.double_click_in_multibuffer_override;
         let rhs_editor = self.rhs_editor.downgrade();
         let lhs_editor = cx.new(|cx| {
             let mut editor =
                 Editor::for_multibuffer(lhs_multibuffer.clone(), Some(project.clone()), window, cx);
+            editor.double_click_in_multibuffer_override = double_click_in_multibuffer_override;
             editor.set_number_deleted_lines(true, cx);
             editor.set_delegate_expand_excerpts(true);
             editor.set_diff_hunk_renderer(
