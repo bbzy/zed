@@ -6093,6 +6093,14 @@ Run the {#action theme_selector::Toggle} action in the command palette to see a 
 
 Run the {#action theme_selector::Toggle} action in the command palette to see a current list of valid theme names.
 
+## Tree-sitter
+
+- Description: Controls Tree-sitter parsing for editor buffers across all projects and languages. Disabling it removes Tree-sitter syntax highlighting and syntax-based editor features such as structural selection. Language servers and their semantic highlighting follow their own settings.
+- Setting: `enable_tree_sitter`
+- Default: `true`
+
+Set this at the top level of your global settings. Changes apply immediately to open buffers.
+
 ## Title Bar
 
 - Description: Whether or not to show various elements in the title bar

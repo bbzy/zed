@@ -5433,6 +5433,81 @@ fn init_settings(cx: &mut App, f: fn(&mut AllLanguageSettingsContent)) {
 }
 
 #[gpui::test]
+async fn test_global_tree_sitter_setting(cx: &mut TestAppContext) {
+    cx.update(|cx| init_settings(cx, |_| {}));
+    let rust = cx.new(|cx| Buffer::local("fn original() {}", cx).with_language(rust_lang(), cx));
+    let json = cx.new(|cx| Buffer::local("{}", cx).with_language(crate::json_lang(), cx));
+    cx.run_until_parked();
+    for buffer in [&rust, &json] {
+        buffer.read_with(cx, |buffer, _| {
+            assert!(!buffer.snapshot().syntax.is_empty())
+        });
+    }
+
+    let edited = rust
+        .update(cx, |buffer, cx| {
+            buffer.snapshot_with_edits([(0..buffer.len(), "fn edited() {}")], cx)
+        })
+        .await;
+    assert!(!edited.snapshot().syntax.is_empty());
+
+    cx.update(|cx| {
+        rust.update(cx, |buffer, cx| {
+            buffer.set_sync_parse_timeout(None);
+            buffer.reparse(cx, false);
+            assert!(buffer.is_parsing());
+        });
+        cx.update_global::<SettingsStore, _>(|settings, cx| {
+            settings.update_user_settings(cx, |content| content.enable_tree_sitter = Some(false));
+        });
+    });
+    for buffer in [&rust, &json] {
+        buffer.read_with(cx, |buffer, _| {
+            assert!(buffer.snapshot().syntax.is_empty());
+            assert!(!buffer.is_parsing());
+            assert!(buffer.language().is_some());
+        });
+    }
+
+    rust.update(cx, |buffer, cx| buffer.fast_forward(edited, cx));
+    let branch = rust.update(cx, |buffer, cx| buffer.branch(cx));
+    cx.run_until_parked();
+    for buffer in [&rust, &branch] {
+        buffer.read_with(cx, |buffer, _| {
+            assert_eq!(buffer.text(), "fn edited() {}");
+            assert!(buffer.snapshot().syntax.is_empty());
+            assert!(!buffer.is_parsing());
+        });
+    }
+
+    let opened = cx.new(|cx| Buffer::local("fn opened() {}", cx).with_language(rust_lang(), cx));
+    let edited_while_disabled = opened
+        .update(cx, |buffer, cx| {
+            assert!(buffer.snapshot().syntax.is_empty());
+            buffer.snapshot_with_edits([(0..buffer.len(), "struct Current;")], cx)
+        })
+        .await;
+    assert!(edited_while_disabled.snapshot().syntax.is_empty());
+
+    cx.update(|cx| {
+        cx.update_global::<SettingsStore, _>(|settings, cx| {
+            settings.update_user_settings(cx, |content| content.enable_tree_sitter = None);
+        });
+    });
+    opened.update(cx, |buffer, cx| {
+        buffer.fast_forward(edited_while_disabled, cx)
+    });
+    cx.run_until_parked();
+    for buffer in [&rust, &json, &branch, &opened] {
+        buffer.read_with(cx, |buffer, _| {
+            assert!(!buffer.snapshot().syntax.is_empty());
+            assert!(!buffer.is_parsing());
+        });
+    }
+    assert!(get_tree_sexp(&opened, cx).contains("struct_item"));
+}
+
+#[gpui::test]
 fn test_settings_changed_event(cx: &mut TestAppContext) {
     cx.update(|cx| init_settings(cx, |_| {}));
 

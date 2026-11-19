@@ -190,6 +190,9 @@ pub struct SettingsContent {
     #[serde(flatten)]
     pub remote: RemoteSettingsContent,
 
+    /// Whether to parse editor buffers with Tree-sitter.
+    pub enable_tree_sitter: Option<bool>,
+
     /// Settings related to the command palette.
     pub command_palette: Option<CommandPaletteSettingsContent>,
 
@@ -416,7 +419,7 @@ fallible_options::flattened_deserialize!(SettingsContent {
         journal, log, line_indicator_format, language_models, copilot, outline_panel, project_panel,
         node, proxy, reduce_motion, server_url, credentials_url, session, telemetry, terminal,
         title_bar, vim_mode, calls, which_key, vim, modeline_lines, feature_flags,
-        instrumentation,
+        enable_tree_sitter, instrumentation,
     },
     defaults: {},
     aliases: { "git" => "diff", "git_panel" => "legacy_git_panel" },

@@ -198,6 +198,7 @@ impl VsCodeSettings {
             debugger: None,
             diagnostics: None,
             editor: self.editor_settings_content(),
+            enable_tree_sitter: None,
             extension: ExtensionSettingsContent::default(),
             call_hierarchy: None,
             file_finder: None,

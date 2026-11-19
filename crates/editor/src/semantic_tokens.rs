@@ -2506,6 +2506,19 @@ mod tests {
             "Semantic tokens should be present before disabling the setting"
         );
 
+        cx.update(|_, cx| {
+            SettingsStore::update_global(cx, |store, cx| {
+                store
+                    .update_user_settings(cx, |settings| settings.enable_tree_sitter = Some(false));
+            });
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            extract_semantic_highlights(&cx.editor, &cx),
+            vec![MultiBufferOffset(3)..MultiBufferOffset(7)],
+            "Disabling Tree-sitter should preserve LSP semantic highlights"
+        );
+
         update_test_language_settings(&mut cx, &|language_settings| {
             language_settings.languages.0.insert(
                 "Rust".into(),

@@ -27,6 +27,25 @@ use shellexpand;
 use std::{num::NonZeroU32, path::Path, sync::Arc, time::Duration};
 use text::ToOffset;
 
+#[derive(RegisterSetting)]
+pub(crate) struct TreeSitterSettings {
+    enabled: bool,
+}
+
+impl TreeSitterSettings {
+    pub(crate) fn enabled(cx: &App) -> bool {
+        Self::try_get(cx).is_none_or(|settings| settings.enabled)
+    }
+}
+
+impl Settings for TreeSitterSettings {
+    fn from_settings(content: &settings::SettingsContent) -> Self {
+        Self {
+            enabled: content.enable_tree_sitter.unwrap_or(true),
+        }
+    }
+}
+
 /// Returns the settings for all languages from the provided file.
 pub fn all_language_settings<'a>(
     file: Option<&'a Arc<dyn File>>,

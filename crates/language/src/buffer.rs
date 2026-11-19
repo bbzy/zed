@@ -11,7 +11,7 @@ use crate::{
     DebuggerTextObject, LanguageScope, ModelineSettings, Outline, OutlineConfig, PLAIN_TEXT,
     RunnableTag, TextObject, TreeSitterOptions,
     diagnostic_set::{DiagnosticEntry, DiagnosticEntryRef, DiagnosticGroup},
-    language_settings::{AutoIndentMode, LanguageSettings},
+    language_settings::{AutoIndentMode, LanguageSettings, TreeSitterSettings},
     outline::OutlineItem,
     row_chunk::{RowChunkId, RowChunks},
     runnable::{self, RunnableRange},
@@ -122,6 +122,7 @@ pub struct Buffer {
     wait_for_autoindent_txs: Vec<oneshot::Sender<Option<clock::Lamport>>>,
     pending_autoindent: Option<Task<()>>,
     sync_parse_timeout: Option<Duration>,
+    tree_sitter_enabled: bool,
     syntax_map: Mutex<SyntaxMap>,
     reparse: Option<Task<()>>,
     parse_status: (watch::Sender<ParseStatus>, watch::Receiver<ParseStatus>),
@@ -1156,6 +1157,7 @@ impl Buffer {
             syntax_map,
             reparse: None,
             non_text_state_update_count: 0,
+            tree_sitter_enabled: TreeSitterSettings::enabled(cx),
             sync_parse_timeout: if cfg!(any(test, feature = "test-support")) {
                 Some(Duration::from_millis(10))
             } else {
@@ -1181,6 +1183,7 @@ impl Buffer {
             resolved_settings: None,
             _settings_observer: Some(cx.observe_global::<SettingsStore>(|this, cx| {
                 this.refresh_resolved_settings(cx);
+                this.refresh_tree_sitter_setting(cx);
             })),
             encoding: encoding_rs::UTF_8,
             has_bom: false,
@@ -1210,6 +1213,32 @@ impl Buffer {
         self.resolved_settings.as_ref()
     }
 
+    fn refresh_tree_sitter_setting(&mut self, cx: &mut Context<Self>) {
+        let enabled = TreeSitterSettings::enabled(cx);
+        if self.tree_sitter_enabled == enabled {
+            return;
+        }
+
+        self.tree_sitter_enabled = enabled;
+        if enabled {
+            self.reparse(cx, false);
+        } else {
+            self.reparse = None;
+            self.pending_autoindent = None;
+            self.syntax_map.lock().clear(&self.text);
+            Self::invalidate_tree_sitter_data(&mut self.tree_sitter_data, self.text.snapshot());
+            self.request_autoindent(cx, None);
+            if let Err(error) = self.parse_status.0.send(ParseStatus::Idle) {
+                zlog::error!("Failed to update buffer parse status: {error:?}");
+            }
+
+            self.non_text_state_update_count += 1;
+            self.was_changed();
+            cx.emit(BufferEvent::Reparsed);
+            cx.notify();
+        }
+    }
+
     #[ztracing::instrument(skip_all)]
     pub fn build_snapshot(
         text: Rope,
@@ -1220,12 +1249,13 @@ impl Buffer {
     ) -> impl Future<Output = BufferSnapshot> + use<> {
         let entity_id = cx.reserve_entity::<Self>().entity_id();
         let buffer_id = entity_id.as_non_zero_u64().into();
+        let tree_sitter_enabled = TreeSitterSettings::enabled(cx);
         async move {
             let text =
                 TextBuffer::new_normalized(ReplicaId::LOCAL, buffer_id, Default::default(), text);
             let text = text.into_snapshot();
             let mut syntax = SyntaxMap::new(&text).snapshot();
-            if let Some(language) = language.clone() {
+            if tree_sitter_enabled && let Some(language) = language.clone() {
                 let language_registry = language_registry.clone();
                 syntax.reparse(&text, None, language_registry, language);
             }
@@ -1311,7 +1341,10 @@ impl Buffer {
         cx: &App,
     ) -> Task<EditPreview> {
         let registry = self.language_registry();
-        let language = self.language().cloned();
+        let language = self
+            .language()
+            .filter(|_| self.tree_sitter_enabled)
+            .cloned();
         let old_snapshot = self.text.snapshot().clone();
         let mut branch_buffer = self.text.branch();
         let mut syntax_snapshot = self.syntax_map.lock().snapshot();
@@ -1891,6 +1924,12 @@ impl Buffer {
         if self.text.version() != *self.tree_sitter_data.version() {
             Self::invalidate_tree_sitter_data(&mut self.tree_sitter_data, self.text.snapshot());
         }
+
+        if !self.tree_sitter_enabled {
+            self.request_autoindent(cx, None);
+            return;
+        }
+
         if self.reparse.is_some() {
             return;
         }
@@ -2081,8 +2120,12 @@ impl Buffer {
         &self,
     ) -> Option<impl Future<Output = BTreeMap<u32, IndentSize>> + use<>> {
         let max_rows_between_yields = 100;
+        if !self.tree_sitter_enabled || self.autoindent_requests.is_empty() {
+            return None;
+        }
+
         let snapshot = self.snapshot();
-        if snapshot.syntax.is_empty() || self.autoindent_requests.is_empty() {
+        if snapshot.syntax.is_empty() {
             return None;
         }
 
@@ -3518,7 +3561,8 @@ impl Buffer {
         let mut snapshot = self.snapshot();
         let text = snapshot.text.clone();
         let mut syntax = snapshot.syntax.clone();
-        let language = self.language().cloned();
+        let tree_sitter_enabled = self.tree_sitter_enabled;
+        let language = self.language().filter(|_| tree_sitter_enabled).cloned();
         let registry = self.language_registry();
         let new_text = self.text.snapshot_with_edits(edits);
         cx.background_spawn(async move {
@@ -3544,6 +3588,7 @@ impl Buffer {
             EditedBufferSnapshot {
                 text: new_text,
                 snapshot,
+                tree_sitter_enabled,
             }
         })
     }
@@ -3552,7 +3597,10 @@ impl Buffer {
         let base_version = edited.text.base_version.clone();
         let did_edit = edited.text.did_edit;
         self.text.fast_forward(edited.text);
-        if edited.snapshot.language == self.language {
+        if self.tree_sitter_enabled
+            && edited.tree_sitter_enabled
+            && edited.snapshot.language == self.language
+        {
             self.reparse = None;
             self.did_finish_parsing(edited.snapshot.syntax, None, false, cx);
             if did_edit {
@@ -3569,6 +3617,7 @@ impl Buffer {
 pub struct EditedBufferSnapshot {
     text: text::EditedBufferSnapshot,
     snapshot: BufferSnapshot,
+    tree_sitter_enabled: bool,
 }
 
 impl EditedBufferSnapshot {
