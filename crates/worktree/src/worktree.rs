@@ -385,7 +385,48 @@ impl Worktree {
         worktree_id: WorktreeId,
         cx: &mut AsyncApp,
     ) -> Result<Entity<Self>> {
-        let abs_path = path.into();
+        Self::local_with_scan_depth(
+            path.into(),
+            visible,
+            fs,
+            next_entry_id,
+            scanning_enabled,
+            worktree_id,
+            false,
+            cx,
+        )
+        .await
+    }
+
+    pub async fn local_for_symbol_index(
+        abs_path: Arc<Path>,
+        fs: Arc<dyn Fs>,
+        worktree_id: WorktreeId,
+        cx: &mut AsyncApp,
+    ) -> Result<Entity<Self>> {
+        Self::local_with_scan_depth(
+            abs_path,
+            false,
+            fs,
+            Arc::new(AtomicUsize::new(0)),
+            true,
+            worktree_id,
+            true,
+            cx,
+        )
+        .await
+    }
+
+    async fn local_with_scan_depth(
+        abs_path: Arc<Path>,
+        visible: bool,
+        fs: Arc<dyn Fs>,
+        next_entry_id: Arc<AtomicUsize>,
+        scanning_enabled: bool,
+        worktree_id: WorktreeId,
+        scan_all_depths: bool,
+        cx: &mut AsyncApp,
+    ) -> Result<Entity<Self>> {
         let metadata = fs
             .metadata(&abs_path)
             .await
@@ -434,10 +475,16 @@ impl Worktree {
                 path: RelPath::empty(),
             });
 
-            let settings = WorktreeSettings::get(settings_location, cx).clone();
+            let mut settings = WorktreeSettings::get(settings_location, cx).clone();
+            if scan_all_depths {
+                settings.file_scan_depth = None;
+            }
             cx.observe_global::<SettingsStore>(move |this, cx| {
                 if let Self::Local(this) = this {
-                    let settings = WorktreeSettings::get(settings_location, cx).clone();
+                    let mut settings = WorktreeSettings::get(settings_location, cx).clone();
+                    if scan_all_depths {
+                        settings.file_scan_depth = None;
+                    }
                     if this.settings != settings {
                         this.settings = settings;
                         this.restart_background_scanners(cx);

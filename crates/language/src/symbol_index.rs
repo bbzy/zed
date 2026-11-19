@@ -10,7 +10,9 @@ use std::{
 #[cfg(test)]
 mod tests;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, Hash, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize,
+)]
 pub enum SymbolLanguage {
     Cpp,
     Java,
@@ -36,7 +38,7 @@ impl SymbolLanguage {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
 pub enum Kind {
     Namespace,
     Class,
@@ -76,7 +78,7 @@ impl Kind {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
 pub struct Symbol {
     pub name: String,
     pub kind: Kind,
@@ -94,7 +96,7 @@ pub struct Symbol {
     pub file_local: bool,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
 pub struct Occurrence {
     pub name: String,
     pub range: Range<usize>,
@@ -105,7 +107,7 @@ pub struct Occurrence {
     pub type_position: bool,
 }
 
-#[derive(Debug)]
+#[derive(Debug, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
 pub struct Scope {
     pub range: Range<usize>,
     pub parent: Option<usize>,
@@ -113,14 +115,14 @@ pub struct Scope {
     pub callable: bool,
 }
 
-#[derive(Debug)]
+#[derive(Debug, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
 pub struct Import {
     pub path: String,
     pub alias: String,
     pub wildcard: bool,
 }
 
-#[derive(Debug)]
+#[derive(Debug, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
 pub struct Document {
     pub language: SymbolLanguage,
     pub symbols: Vec<Symbol>,
@@ -128,12 +130,15 @@ pub struct Document {
     pub scopes: Vec<Scope>,
     pub imports: Vec<Import>,
     pub package: String,
+    #[rkyv(with = rkyv::with::Skip)]
     pub path: Option<String>,
     pub includes: Vec<String>,
     pub bases: Vec<(String, String)>,
     pub excluded: Vec<Range<usize>>,
     pub text: Arc<str>,
+    #[rkyv(with = rkyv::with::Skip)]
     declaration_ranges: BTreeSet<(usize, usize)>,
+    #[rkyv(with = rkyv::with::Skip)]
     type_owners: BTreeSet<String>,
 }
 
@@ -186,6 +191,30 @@ impl Document {
         document.declaration_ranges.clear();
         document.type_owners.clear();
         document
+    }
+
+    pub fn valid_archive(&self) -> bool {
+        let valid_range = |range: &Range<usize>| {
+            range.start <= range.end
+                && self.text.is_char_boundary(range.start)
+                && self.text.is_char_boundary(range.end)
+        };
+        !self.scopes.is_empty()
+            && self.scopes.iter().enumerate().all(|(index, scope)| {
+                valid_range(&scope.range) && scope.parent.is_none_or(|parent| parent < index)
+            })
+            && self
+                .symbols
+                .iter()
+                .all(|symbol| valid_range(&symbol.range) && symbol.scope < self.scopes.len())
+            && self.occurrences.iter().all(|occurrence| {
+                valid_range(&occurrence.range)
+                    && occurrence.scope < self.scopes.len()
+                    && occurrence
+                        .declaration
+                        .is_none_or(|symbol| symbol < self.symbols.len())
+            })
+            && self.excluded.iter().all(valid_range)
     }
 
     pub fn memory_cost(&self) -> usize {
@@ -1102,8 +1131,45 @@ pub struct SymbolLocation {
     pub symbol: usize,
 }
 
+pub trait IndexSource {
+    fn document(&self, index: usize) -> Option<&Document>;
+    fn declaration_files(&self, name: &str, prefix: bool) -> Vec<usize>;
+}
+
+pub struct IndexFile<'a> {
+    pub path: Option<&'a str>,
+    pub includes: &'a [String],
+    pub language: SymbolLanguage,
+    pub package: &'a str,
+    pub bases: &'a [(String, String)],
+}
+
+enum IndexDocuments<'a> {
+    Memory(&'a [Arc<Document>]),
+    Disk(&'a dyn IndexSource),
+}
+
+impl IndexDocuments<'_> {
+    fn get(&self, index: usize) -> Option<&Document> {
+        match self {
+            Self::Memory(documents) => documents.get(index).map(Arc::as_ref),
+            Self::Disk(source) => source.document(index),
+        }
+    }
+}
+
+impl std::ops::Index<usize> for IndexDocuments<'_> {
+    type Output = Document;
+
+    fn index(&self, index: usize) -> &Self::Output {
+        self.get(index)
+            .expect("symbol locations refer to loaded documents")
+    }
+}
+
 pub struct Index<'a> {
-    pub documents: &'a [Arc<Document>],
+    documents: IndexDocuments<'a>,
+    files: Vec<IndexFile<'a>>,
     symbols_by_name: BTreeMap<&'a str, Vec<SymbolLocation>>,
     dependencies: Vec<Vec<usize>>,
     dependency_sets: Vec<OnceCell<BTreeSet<usize>>>,
@@ -1127,11 +1193,33 @@ impl<'a> Index<'a> {
                     .push(SymbolLocation { document, symbol });
             }
         }
-        let mut dependencies = vec![Vec::new(); documents.len()];
-        let paths: BTreeMap<_, _> = documents
+        let files = documents
+            .iter()
+            .map(|document| IndexFile {
+                path: document.path.as_deref(),
+                language: document.language,
+                includes: &document.includes,
+                package: &document.package,
+                bases: &document.bases,
+            })
+            .collect();
+        Self::with_files(IndexDocuments::Memory(documents), files, symbols_by_name)
+    }
+
+    pub fn from_source(source: &'a dyn IndexSource, files: Vec<IndexFile<'a>>) -> Self {
+        Self::with_files(IndexDocuments::Disk(source), files, BTreeMap::new())
+    }
+
+    fn with_files(
+        documents: IndexDocuments<'a>,
+        files: Vec<IndexFile<'a>>,
+        symbols_by_name: BTreeMap<&'a str, Vec<SymbolLocation>>,
+    ) -> Self {
+        let mut dependencies = vec![Vec::new(); files.len()];
+        let paths: BTreeMap<_, _> = files
             .iter()
             .enumerate()
-            .filter_map(|(index, document)| Some((document.path.as_deref()?, index)))
+            .filter_map(|(index, document)| Some((document.path?, index)))
             .collect();
         let mut file_names = BTreeMap::<std::ffi::OsString, Vec<usize>>::new();
         for (path, document) in &paths {
@@ -1142,12 +1230,12 @@ impl<'a> Index<'a> {
                     .push(*document);
             }
         }
-        for (source, document) in documents.iter().enumerate() {
-            let Some(path) = document.path.as_deref() else {
+        for (source, document) in files.iter().enumerate() {
+            let Some(path) = document.path else {
                 continue;
             };
             let path = Path::new(path);
-            for include in &document.includes {
+            for include in document.includes {
                 let relative_path =
                     normalize_path(&path.parent().unwrap_or_else(|| Path::new("")).join(include));
                 if let Some(target) = paths
@@ -1161,7 +1249,7 @@ impl<'a> Index<'a> {
                     .file_name()
                     .and_then(|name| file_names.get(name));
                 for target in candidates.into_iter().flatten() {
-                    let Some(candidate) = documents[*target].path.as_deref() else {
+                    let Some(candidate) = files[*target].path else {
                         continue;
                     };
                     let candidate = Path::new(candidate);
@@ -1177,7 +1265,43 @@ impl<'a> Index<'a> {
             documents,
             symbols_by_name,
             dependencies,
-            dependency_sets: (0..documents.len()).map(|_| OnceCell::new()).collect(),
+            dependency_sets: (0..files.len()).map(|_| OnceCell::new()).collect(),
+            files,
+        }
+    }
+
+    fn symbol_locations(&self, name: &str, prefix: bool) -> Vec<SymbolLocation> {
+        let matches = |candidate: &str| {
+            if prefix {
+                candidate.starts_with(name)
+            } else {
+                candidate == name
+            }
+        };
+        match &self.documents {
+            IndexDocuments::Memory(_) if prefix => self
+                .symbols_by_name
+                .range(name..)
+                .take_while(|(candidate, _)| matches(candidate))
+                .flat_map(|(_, locations)| locations.iter().copied())
+                .collect(),
+            IndexDocuments::Memory(_) => {
+                self.symbols_by_name.get(name).cloned().unwrap_or_default()
+            }
+            IndexDocuments::Disk(source) => {
+                let mut locations = Vec::new();
+                for document in source.declaration_files(name, prefix) {
+                    if let Some(file) = source.document(document) {
+                        locations.extend(file.symbols.iter().enumerate().filter_map(
+                            |(symbol, declaration)| {
+                                matches(&declaration.name)
+                                    .then_some(SymbolLocation { document, symbol })
+                            },
+                        ));
+                    }
+                }
+                locations
+            }
         }
     }
 
@@ -1209,19 +1333,14 @@ impl<'a> Index<'a> {
             .map(|(_, location)| *location)
             .collect();
         if let Some(first) = locations.first().copied() {
-            if let Some(declarations) = self.symbols_by_name.get(
-                self.documents[first.document].symbols[first.symbol]
-                    .name
-                    .as_str(),
-            ) {
-                for declaration in declarations {
-                    if !locations.contains(declaration)
-                        && locations
-                            .iter()
-                            .any(|candidate| self.same_symbol(*candidate, *declaration))
-                    {
-                        locations.push(*declaration);
-                    }
+            let symbol = &self.documents[first.document].symbols[first.symbol];
+            for declaration in self.symbol_locations(&symbol.name, false) {
+                if !locations.contains(&declaration)
+                    && locations
+                        .iter()
+                        .any(|candidate| self.same_symbol(*candidate, declaration))
+                {
+                    locations.push(declaration);
                 }
             }
         }
@@ -1358,10 +1477,7 @@ impl<'a> Index<'a> {
         });
         if let Some(diagnostics) = diagnostics.as_deref_mut() {
             diagnostics.receiver_type = receiver.clone();
-            diagnostics.declarations_named = self
-                .symbols_by_name
-                .get(occurrence.name.as_str())
-                .map_or(0, Vec::len);
+            diagnostics.declarations_named = self.symbol_locations(&occurrence.name, false).len();
         }
         if occurrence.receiver.is_some() && receiver.is_none() {
             if let Some(diagnostics) = diagnostics.as_deref_mut() {
@@ -1372,27 +1488,16 @@ impl<'a> Index<'a> {
             }
             return Vec::new();
         }
-        let mut matching = Vec::new();
-        if completion {
-            for (name, symbols) in self.symbols_by_name.range(occurrence.name.as_str()..) {
-                if !name.starts_with(&occurrence.name) {
-                    break;
-                }
-                matching.extend(symbols.iter().copied());
-            }
-        } else if let Some(symbols) = self.symbols_by_name.get(occurrence.name.as_str()) {
-            matching.extend(symbols.iter().copied());
-        }
+        let mut matching = self.symbol_locations(&occurrence.name, completion);
         for import in &document.imports {
             if !import.wildcard
                 && ((completion && import.alias.starts_with(&occurrence.name))
                     || (!completion && import.alias == occurrence.name))
             {
-                if let Some(symbols) = self.symbols_by_name.get(terminal(&import.path)) {
-                    matching.extend(symbols.iter().copied());
-                }
+                matching.extend(self.symbol_locations(terminal(&import.path), false));
             }
         }
+
         matching.sort_unstable();
         matching.dedup();
         if let Some(diagnostics) = diagnostics.as_deref_mut() {
@@ -1564,11 +1669,8 @@ impl<'a> Index<'a> {
                 ..occurrence.clone()
             };
             let resolved = if type_name.contains("::") {
-                self.symbols_by_name
-                    .get(reference.name.as_str())
+                self.symbol_locations(&reference.name, false)
                     .into_iter()
-                    .flatten()
-                    .copied()
                     .filter(|location| {
                         let document = &self.documents[location.document];
                         let symbol = &document.symbols[location.symbol];
@@ -1627,14 +1729,14 @@ impl<'a> Index<'a> {
             if seen.len() >= 32 || !seen.insert(receiver.clone()) {
                 continue;
             }
-            for (document_index, document) in self
-                .documents
-                .iter()
-                .enumerate()
-                .filter(|(_, document)| document.language == self.documents[source].language)
-            {
-                for (derived, base) in &document.bases {
-                    if qualify(&normalize(&document.package), derived) != receiver {
+            for (document_index, document) in self.files.iter().enumerate() {
+                if document.language != self.documents[source].language {
+                    continue;
+                }
+                for (derived, base) in document.bases {
+                    if qualify(&normalize(document.package), derived) != receiver
+                        || self.documents.get(document_index).is_none()
+                    {
                         continue;
                     }
                     let occurrence = Occurrence {

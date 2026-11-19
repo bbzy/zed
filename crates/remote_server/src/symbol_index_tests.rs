@@ -76,12 +76,38 @@ async fn syntax_symbols_remote_navigation_references_and_completions(
     server_cx: &mut TestAppContext,
 ) {
     let (project, buffer, _) = setup(cx, server_cx).await;
+    let progress = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let _subscription = cx.update({
+        let progress = progress.clone();
+        |cx| {
+            cx.subscribe(&project, move |project, event, cx| {
+                if matches!(event, project::Event::SyntaxIndexProgressChanged) {
+                    let value = project
+                        .read(cx)
+                        .lsp_store()
+                        .read(cx)
+                        .syntax_index_progress();
+                    progress.lock().unwrap().push(value);
+                }
+            })
+        }
+    });
     let offset = buffer.read_with(cx, |buffer, _| buffer.text().rfind("reset").unwrap());
     let definitions = project
         .update(cx, |project, cx| project.definitions(&buffer, offset, cx))
         .await
         .unwrap()
         .unwrap();
+    cx.run_until_parked();
+    {
+        let progress = progress.lock().unwrap();
+        assert!(
+            progress
+                .iter()
+                .any(|progress| matches!(progress, Some((_, Some(total))) if *total > 0))
+        );
+        assert_eq!(progress.last(), Some(&None));
+    }
     assert_eq!(definitions.len(), 1);
     definitions[0].target.buffer.read_with(cx, |buffer, _| {
         assert!(buffer.text().contains("Widget::reset"));

@@ -4,6 +4,13 @@ package zed.messages;
 import "buffer.proto";
 import "core.proto";
 
+message UpdateSyntaxIndexProgress {
+  uint64 project_id = 1;
+  bool active = 2;
+  uint64 processed = 3;
+  optional uint64 total = 4;
+}
+
 message CancelSyntaxSymbols {
   uint64 project_id = 1;
   string trace_id = 2;

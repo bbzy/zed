@@ -213,6 +213,7 @@ impl ActivityIndicator {
                     | project::Event::WorktreeUpdatedEntries(..) => {
                         this.update_deferred_scan_status(cx);
                     }
+                    project::Event::SyntaxIndexProgressChanged => cx.notify(),
                     _ => {}
                 },
             )
@@ -390,6 +391,24 @@ impl ActivityIndicator {
                     });
                     window.dispatch_action(Box::new(workspace::OpenLog), cx);
                 })),
+                tooltip_message: None,
+            });
+        }
+        if let Some((processed, total)) = self
+            .project
+            .read(cx)
+            .lsp_store()
+            .read(cx)
+            .syntax_index_progress()
+        {
+            let message = match total {
+                Some(total) => format!("Tree-sitter indexing… {processed}/{total}"),
+                None => "Tree-sitter indexing…".to_owned(),
+            };
+            return Some(Content {
+                icon: ActivityIcon::LoadingSpinner,
+                message,
+                on_click: None,
                 tooltip_message: None,
             });
         }

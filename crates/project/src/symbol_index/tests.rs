@@ -391,8 +391,8 @@ async fn syntax_index_reuses_disk_documents_and_refreshes_changed_files(cx: &mut
         .unwrap();
     let after = next.entries.get(before.0).unwrap();
     assert!(Arc::ptr_eq(
-        before.1.document.as_ref().unwrap(),
-        after.document.as_ref().unwrap()
+        &before.1.document.as_ref().unwrap().load(before.0).unwrap(),
+        &after.document.as_ref().unwrap().load(before.0).unwrap()
     ));
     cx.update(|cx| {
         SettingsStore::update_global(cx, |store, cx| {
@@ -550,6 +550,7 @@ async fn syntax_index_retries_files_after_a_failed_read(cx: &mut TestAppContext)
         None,
         generation,
         None,
+        &async_channel::unbounded().0,
     )
     .await;
     let path = ProjectPath {
@@ -558,7 +559,7 @@ async fn syntax_index_retries_files_after_a_failed_read(cx: &mut TestAppContext)
     };
     let entry = disk.entries.get_mut(&path).unwrap();
     assert_eq!(
-        entry.document.as_ref().unwrap().language,
+        entry.document.as_ref().unwrap().language(),
         SymbolLanguage::Cpp
     );
     entry.modified = None;
@@ -575,6 +576,7 @@ async fn syntax_index_retries_files_after_a_failed_read(cx: &mut TestAppContext)
             Some(&disk),
             generation,
             None,
+            &async_channel::unbounded().0,
         )
         .await;
         assert!(disk.retry_after.is_some());
@@ -591,6 +593,7 @@ async fn syntax_index_retries_files_after_a_failed_read(cx: &mut TestAppContext)
         Some(&disk),
         generation,
         None,
+        &async_channel::unbounded().0,
     )
     .await;
     assert!(recovered.retry_after.is_none());
@@ -599,7 +602,7 @@ async fn syntax_index_retries_files_after_a_failed_read(cx: &mut TestAppContext)
 }
 
 #[gpui::test]
-async fn syntax_index_keeps_clean_overlays_and_avoids_navigation_from_a_truncated_index(
+async fn syntax_index_keeps_clean_overlays_and_avoids_navigation_from_an_incomplete_index(
     cx: &mut TestAppContext,
 ) {
     let (_, project, buffer) = setup(cx).await;
@@ -633,15 +636,27 @@ async fn syntax_index_keeps_clean_overlays_and_avoids_navigation_from_a_truncate
             .get(header_document.path.as_ref().unwrap())
             .unwrap();
         assert!(Arc::ptr_eq(
-            cached.document.as_ref().unwrap(),
-            &header_document.document
+            &cached
+                .document
+                .as_ref()
+                .unwrap()
+                .load(header_document.path.as_ref().unwrap())
+                .unwrap(),
+            &match &header_document.document {
+                FileDocument::Disk(document) => document
+                    .load(header_document.path.as_ref().unwrap())
+                    .unwrap(),
+                FileDocument::Memory(document) => document.clone(),
+            }
         ));
         jobs.disk = Some(Arc::new(DiskIndex {
             generation: disk.generation,
             entries: disk.entries.clone(),
-            limit_reached: true,
+            archives: HashMap::default(),
             retry_after: None,
-            failed_files: HashMap::default(),
+            failed_files: [(header_document.path.clone().unwrap(), SymbolLanguage::Cpp)]
+                .into_iter()
+                .collect(),
             failed_grammars: HashSet::default(),
         }));
     });
@@ -773,4 +788,273 @@ async fn syntax_index_rejects_a_scan_after_relevant_settings_change(cx: &mut Tes
     store.read_with(cx, |store, _| {
         assert!(store.symbol_index.jobs.lock().disk.is_none());
     });
+}
+
+#[gpui::test]
+async fn syntax_index_finds_symbols_past_two_mib_in_deferred_directories(cx: &mut TestAppContext) {
+    let (fs, project, buffer) = setup(cx).await;
+    cx.update(|cx| {
+        SettingsStore::update_global(cx, |settings, cx| {
+            settings
+                .set_user_settings(r#"{"file_scan_depth": 1}"#, cx)
+                .unwrap();
+        });
+    });
+    let path = std::path::Path::new("/symbols/deep/generated/widget.hpp");
+    let padding = " ".repeat(2 * 1024 * 1024 + 1);
+    fs.insert_tree(
+        "/symbols/deep",
+        json!({
+            "generated": {"widget.hpp": format!("{padding}void nested_symbol() {{}}")}
+        }),
+    )
+    .await;
+    cx.run_until_parked();
+    project.read_with(cx, |project, cx| {
+        let worktree_store = project.worktree_store().read(cx);
+        let worktree = worktree_store.worktrees().next().unwrap().read(cx);
+        assert!(
+            worktree
+                .entry_for_path(rel_path("deep/generated/widget.hpp"))
+                .is_none()
+        );
+    });
+
+    let source = "void run() { nested_symbol(); }";
+    buffer.update(cx, |buffer, cx| buffer.set_text(source, cx));
+    let offset = source.find("nested_symbol").unwrap();
+    let links = project
+        .update(cx, |project, cx| project.definitions(&buffer, offset, cx))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(links.len(), 1);
+    links[0].target.buffer.read_with(cx, |buffer, cx| {
+        assert_eq!(
+            buffer.file().unwrap().file_system_abs_path(cx).unwrap(),
+            path
+        );
+        assert!(buffer.text().len() > 2 * 1024 * 1024);
+    });
+
+    let source = format!(
+        "{padding}void unsaved_symbol() {{}}
+void run() {{ unsaved_symbol(); }}"
+    );
+    let offset = source.rfind("unsaved_symbol").unwrap();
+    buffer.update(cx, |buffer, cx| buffer.set_text(source, cx));
+    let links = project
+        .update(cx, |project, cx| project.definitions(&buffer, offset, cx))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(links.len(), 1);
+    assert_eq!(links[0].target.buffer, buffer);
+}
+
+#[test]
+fn syntax_index_archives_more_than_sixty_four_mib_and_repairs_corruption() {
+    let project = tempfile::tempdir().unwrap();
+    let archive = ArchiveDirectory::open(project.path()).unwrap();
+    let guard = archive.lock().unwrap();
+    archive.reuse_or_collect(None).unwrap();
+    let language = cpp_language();
+    let mut manifest = Manifest::new("test".to_owned());
+    let padding = " ".repeat(2 * 1024 * 1024 + 1);
+    let mut path = String::new();
+    for index in 0..33 {
+        path = format!("deep/nested/source_{index}.cpp");
+        let source = format!("{padding}void archived_{index}() {{}}");
+        let document = index_text(&source, &language, None).unwrap();
+        let record = archive.store_document(&document).unwrap();
+        manifest.files.insert(
+            path.clone(),
+            FileRecord {
+                stamp: FileStamp::from_metadata(
+                    fs::MTime::from_seconds_and_nanos(1, 0),
+                    source.len() as u64,
+                    index,
+                )
+                .unwrap(),
+                document: Some(record),
+            },
+        );
+    }
+    archive.store_manifest(manifest, None).unwrap();
+    drop((guard, archive));
+
+    let archive = ArchiveDirectory::open(project.path()).unwrap();
+    let _guard = archive.lock().unwrap();
+    let manifest = archive.manifest().unwrap();
+    archive.reuse_or_collect(Some(&manifest)).unwrap();
+    assert_eq!(manifest.files.len(), 33);
+    assert_eq!(
+        archive
+            .postings(&manifest, "archived_32", false, false)
+            .unwrap(),
+        [path.clone()]
+    );
+    assert_eq!(
+        archive
+            .postings(&manifest, "archived_3", true, false)
+            .unwrap()
+            .len(),
+        4
+    );
+    let record = manifest.files[&path].document.as_ref().unwrap();
+    let loaded = archive.document(record, Some(path.clone())).unwrap();
+    assert!(loaded.symbols[0].range.start > 2 * 1024 * 1024);
+    assert!(project.path().join(".tree-sitter/.gitignore").is_file());
+
+    archive.corrupt_for_test(record).unwrap();
+    assert!(archive.document(record, None).is_err());
+    assert!(archive.needs_repair());
+    assert!(!archive.contains_document(record));
+    archive.store_document(&loaded).unwrap();
+    let manifest = archive
+        .store_manifest(manifest.clone(), Some(&manifest))
+        .unwrap();
+    assert!(
+        archive
+            .document(manifest.files[&path].document.as_ref().unwrap(), None)
+            .is_ok()
+    );
+    assert!(!archive.needs_repair());
+}
+
+#[gpui::test]
+async fn syntax_index_uses_rkyv_postings_for_definitions_and_references(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    cx.update(|cx| {
+        let settings = SettingsStore::test(cx);
+        cx.set_global(settings);
+        release_channel::init(semver::Version::new(0, 0, 0), cx);
+    });
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().canonicalize().unwrap();
+    let source = "void call() { archived_target(); }";
+    let offset = source.find("archived_target").unwrap();
+    std::fs::write(root.join("main.cpp"), source).unwrap();
+    std::fs::write(root.join("zz_target.cpp"), "void archived_target() {}").unwrap();
+    let padding = " ".repeat(2 * 1024 * 1024 + 1);
+    for file in 0..33 {
+        std::fs::write(
+            root.join(format!("padding_{file:02}.cpp")),
+            format!("{padding}void padding_{file}() {{}}"),
+        )
+        .unwrap();
+    }
+    let project = Project::test(fs::RealFs::new(cx.executor()), [root.as_path()], cx).await;
+    project.read_with(cx, |project, _| project.languages().add(cpp_language()));
+    let buffer = project
+        .update(cx, |project, cx| {
+            project.open_local_buffer(root.join("main.cpp"), cx)
+        })
+        .await
+        .unwrap();
+    let definitions = project
+        .update(cx, |project, cx| project.definitions(&buffer, offset, cx))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(definitions.len(), 1);
+    definitions[0].target.buffer.read_with(cx, |buffer, _| {
+        assert_eq!(buffer.text(), "void archived_target() {}");
+    });
+    let references = project
+        .update(cx, |project, cx| project.references(&buffer, offset, cx))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(references.len(), 2);
+    assert!(
+        root.join(".tree-sitter/zed-symbols/manifest.rkyv")
+            .is_file()
+    );
+    project.read_with(cx, |project, cx| {
+        let store = project.lsp_store.read(cx);
+        let jobs = store.symbol_index.jobs.lock();
+        assert!(
+            jobs.disk
+                .as_ref()
+                .unwrap()
+                .entries
+                .iter()
+                .any(|(path, entry)| {
+                    path.path.as_unix_str() == "zz_target.cpp"
+                        && matches!(entry.document, Some(DiskDocument::Archived(..)))
+                })
+        );
+    });
+}
+
+#[test]
+fn syntax_index_keeps_previous_generations_readable_while_in_use() {
+    let project = tempfile::tempdir().unwrap();
+    let language = cpp_language();
+    let original = ArchiveDirectory::open(project.path()).unwrap();
+    let writer = original.lock().unwrap();
+    original.reuse_or_collect(None).unwrap();
+    let mut manifest = Manifest::new("test".to_owned());
+    let document = index_text("void original_symbol() {}", &language, None).unwrap();
+    let record = original.store_document(&document).unwrap();
+    let stamp = FileStamp::from_metadata(fs::MTime::from_seconds_and_nanos(1, 0), 1, 1).unwrap();
+    manifest.files.insert(
+        "first.cpp".to_owned(),
+        FileRecord {
+            stamp,
+            document: Some(record.clone()),
+        },
+    );
+    let first = original.store_manifest(manifest, None).unwrap();
+    drop(writer);
+
+    let updated = ArchiveDirectory::open(project.path()).unwrap();
+    let writer = updated.lock().unwrap();
+    updated.reuse_or_collect(Some(&first)).unwrap();
+    let second = updated
+        .store_manifest(Manifest::new("test".to_owned()), Some(&first))
+        .unwrap();
+    drop(writer);
+    assert!(
+        updated
+            .postings(&second, "original_symbol", false, false)
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        original
+            .postings(&first, "original_symbol", false, false)
+            .unwrap(),
+        ["first.cpp"]
+    );
+    assert!(original.document(&record, None).is_ok());
+    drop((updated, original));
+
+    let reloaded = ArchiveDirectory::open(project.path()).unwrap();
+    let _writer = reloaded.lock().unwrap();
+    let manifest = reloaded.manifest().unwrap();
+    reloaded.reuse_or_collect(Some(&manifest)).unwrap();
+    assert!(!reloaded.contains_document(&record));
+}
+
+#[test]
+fn syntax_index_falls_back_when_project_storage_is_unavailable() {
+    let project = tempfile::tempdir().unwrap();
+    std::fs::write(project.path().join(".tree-sitter"), "existing file").unwrap();
+    let archive = ArchiveDirectory::open(project.path()).unwrap();
+    let path = archive.path_for_test().to_owned();
+    assert!(path.starts_with(paths::temp_dir()));
+    let writer = archive.lock().unwrap();
+    archive.reuse_or_collect(None).unwrap();
+    archive
+        .store_manifest(Manifest::new("test".to_owned()), None)
+        .unwrap();
+    assert!(path.join("manifest.rkyv").is_file());
+    drop((writer, archive));
+    std::fs::remove_dir_all(path).unwrap();
+    assert_eq!(
+        std::fs::read_to_string(project.path().join(".tree-sitter")).unwrap(),
+        "existing file"
+    );
 }

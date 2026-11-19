@@ -29,8 +29,11 @@ impl WorktreeSettings {
     }
 
     pub fn is_path_excluded(&self, path: &RelPath) -> bool {
-        path.ancestors()
-            .any(|ancestor| self.file_scan_exclusions.is_match(ancestor))
+        path.components()
+            .any(|component| component == ".tree-sitter")
+            || path
+                .ancestors()
+                .any(|ancestor| self.file_scan_exclusions.is_match(ancestor))
     }
 
     pub fn is_path_always_included(&self, path: &RelPath, is_dir: bool) -> bool {

@@ -4717,6 +4717,7 @@ impl BufferLspData {
 
 #[derive(Debug)]
 pub enum LspStoreEvent {
+    SyntaxIndexProgressChanged,
     LanguageServerAdded(LanguageServerId, LanguageServerName, Option<WorktreeId>),
     SupplementaryLanguageServerAdded(LanguageServerId, LanguageServerName),
     LanguageServerRemoved(LanguageServerId),
@@ -4846,6 +4847,7 @@ impl LspStore {
         client.add_entity_request_handler(Self::handle_lsp_query);
         client.add_entity_request_handler(Self::handle_get_syntax_symbols);
         client.add_entity_message_handler(Self::handle_cancel_syntax_symbols);
+        client.add_entity_message_handler(Self::handle_syntax_index_progress);
         client.add_entity_message_handler(Self::handle_lsp_query_response);
         client.add_entity_request_handler(Self::handle_restart_language_servers);
         client.add_entity_request_handler(Self::handle_stop_language_servers);
@@ -5176,6 +5178,8 @@ impl LspStore {
         ) {
             let mut jobs = self.symbol_index.jobs.lock();
             jobs.generation = jobs.generation.wrapping_add(1);
+            drop(jobs);
+            self.refresh_symbol_index(cx);
         }
         match event {
             WorktreeStoreEvent::WorktreeAdded(worktree) => {
@@ -10151,7 +10155,8 @@ impl LspStore {
         self.downstream_client.take();
     }
 
-    pub fn disconnected_from_ssh_remote(&mut self) {
+    pub fn disconnected_from_ssh_remote(&mut self, cx: &mut Context<Self>) {
+        self.update_syntax_index_progress(None, true, cx);
         if let LspStoreMode::Remote(RemoteLspStore {
             upstream_client, ..
         }) = &mut self.mode

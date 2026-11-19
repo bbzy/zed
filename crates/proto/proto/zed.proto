@@ -449,7 +449,8 @@ message Envelope {
     KkWorkbenchResponse kk_workbench_response = 506;
     GetSyntaxSymbols get_syntax_symbols = 507;
     GetSyntaxSymbolsResponse get_syntax_symbols_response = 508;
-    CancelSyntaxSymbols cancel_syntax_symbols = 509; // current max
+    CancelSyntaxSymbols cancel_syntax_symbols = 509;
+    UpdateSyntaxIndexProgress update_syntax_index_progress = 510; // current max
   }
 
   reserved 87 to 88;

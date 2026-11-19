@@ -360,6 +360,7 @@ pub enum Event {
     WorktreeOrderChanged,
     WorktreeRemoved(WorktreeId),
     WorktreeUpdatedEntries(WorktreeId, UpdatedEntriesSet),
+    SyntaxIndexProgressChanged,
     WorktreePathsChanged {
         old_worktree_paths: WorktreePaths,
     },
@@ -3628,6 +3629,9 @@ impl Project {
         cx: &mut Context<Self>,
     ) {
         match event {
+            LspStoreEvent::SyntaxIndexProgressChanged => {
+                cx.emit(Event::SyntaxIndexProgressChanged);
+            }
             LspStoreEvent::DiagnosticsUpdated { server_id, paths } => {
                 cx.emit(Event::DiagnosticsUpdated {
                     paths: paths.clone(),
@@ -3831,8 +3835,8 @@ impl Project {
                 self.buffer_store.update(cx, |buffer_store, cx| {
                     buffer_store.disconnected_from_host(cx)
                 });
-                self.lsp_store.update(cx, |lsp_store, _cx| {
-                    lsp_store.disconnected_from_ssh_remote()
+                self.lsp_store.update(cx, |lsp_store, cx| {
+                    lsp_store.disconnected_from_ssh_remote(cx)
                 });
                 cx.emit(Event::DisconnectedFromRemote { server_not_running });
             }

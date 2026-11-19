@@ -630,6 +630,17 @@ impl LanguageRegistry {
         self.state.read().language_configuration_version
     }
 
+    pub fn grammar_file_for_language(&self, language: &str) -> Option<PathBuf> {
+        let state = self.state.read();
+        let language = state.available_languages.find_by_exact_name(language)?;
+        match state.grammars.get(language.grammar.as_ref()?)? {
+            AvailableGrammar::Loaded(path, _)
+            | AvailableGrammar::Loading(path, _)
+            | AvailableGrammar::Unloaded(path) => Some(path.clone()),
+            AvailableGrammar::Native(_) | AvailableGrammar::LoadFailed(_) => None,
+        }
+    }
+
     pub fn has_loaded_grammar(&self, name: &str) -> bool {
         self.state
             .read()
