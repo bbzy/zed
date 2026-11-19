@@ -136,6 +136,7 @@ impl fmt::Debug for LoadedBinaryFile {
 pub struct LocalWorktree {
     snapshot: LocalSnapshot,
     scan_requests_tx: async_channel::Sender<ScanRequest>,
+    symbol_index_changes_tx: Option<async_channel::Sender<ScanRequest>>,
     path_prefixes_to_scan_tx: async_channel::Sender<PathPrefixScanRequest>,
     is_scanning: (watch::Sender<bool>, watch::Receiver<bool>),
     snapshot_subscriptions: VecDeque<(usize, oneshot::Sender<()>)>,
@@ -530,6 +531,7 @@ impl Worktree {
                 snapshot_subscriptions: Default::default(),
                 update_observer: None,
                 scan_requests_tx,
+                symbol_index_changes_tx: None,
                 path_prefixes_to_scan_tx,
                 _background_scanner_tasks: Vec::new(),
                 fs,
@@ -1261,16 +1263,25 @@ impl LocalWorktree {
         let scanning_enabled = self.scanning_enabled;
         let force_defer_watch = self.force_defer_watch;
         let symbol_index_scan = self.symbol_index_scan;
+        let mut symbol_index_changes: Pin<Box<dyn Send + Stream<Item = ScanRequest>>> =
+            if symbol_index_scan {
+                let (sender, receiver) = async_channel::unbounded();
+                self.symbol_index_changes_tx = Some(sender);
+                Box::pin(receiver)
+            } else {
+                Box::pin(stream::pending())
+            };
         let settings = self.settings.clone();
         let (scan_states_tx, mut scan_states_rx) = mpsc::unbounded();
         let background_scanner = cx.background_spawn({
             let abs_path = snapshot.abs_path.as_path().to_path_buf();
             let background = cx.background_executor().clone();
             async move {
-                let defer_watch =
-                    force_defer_watch || (scanning_enabled && fs.requires_poll_watcher(&abs_path));
+                let defer_watch = !symbol_index_scan
+                    && (force_defer_watch
+                        || (scanning_enabled && fs.requires_poll_watcher(&abs_path)));
 
-                let (events, watcher) = if scanning_enabled && !defer_watch {
+                let (events, watcher) = if scanning_enabled && !defer_watch && !symbol_index_scan {
                     fs.watch(&abs_path, FS_WATCH_LATENCY).await
                 } else {
                     (Box::pin(stream::pending()) as _, Arc::new(NullWatcher) as _)
@@ -1307,7 +1318,7 @@ impl LocalWorktree {
                     symbol_index_scan,
                 };
 
-                scanner.run(events).await;
+                scanner.run(events, &mut symbol_index_changes).await;
             }
         });
         let scan_state_updater = cx.spawn(async move |this, cx| {
@@ -1891,6 +1902,24 @@ impl LocalWorktree {
             })
             .ok();
         rx
+    }
+
+    pub fn refresh_symbol_index_paths(
+        &self,
+        paths: Vec<Arc<RelPath>>,
+    ) -> impl Future<Output = ()> + use<> {
+        let (sender, mut receiver) = barrier::channel();
+        if let Some(changes) = &self.symbol_index_changes_tx {
+            changes
+                .try_send(ScanRequest {
+                    relative_paths: paths,
+                    done: smallvec![sender],
+                })
+                .ok();
+        }
+        async move {
+            receiver.recv().await;
+        }
     }
 
     #[cfg(feature = "test-support")]
@@ -3838,7 +3867,11 @@ enum BackgroundScannerPhase {
 }
 
 impl BackgroundScanner {
-    async fn run(&mut self, mut fs_events_rx: Pin<Box<dyn Send + Stream<Item = Vec<PathEvent>>>>) {
+    async fn run(
+        &mut self,
+        mut fs_events_rx: Pin<Box<dyn Send + Stream<Item = Vec<PathEvent>>>>,
+        symbol_index_changes: &mut Pin<Box<dyn Send + Stream<Item = ScanRequest>>>,
+    ) {
         let root_abs_path;
         let scanning_enabled;
         {
@@ -3885,7 +3918,7 @@ impl BackgroundScanner {
             } else {
                 None
             };
-            if is_file {
+            if is_file && !self.symbol_index_scan {
                 self.fs
                     .watch(global_gitignore_path, FS_WATCH_LATENCY)
                     .await
@@ -3989,6 +4022,7 @@ impl BackgroundScanner {
                     .into_iter()
                     .filter(|event| event.kind.is_some())
                     .collect(),
+                SmallVec::new(),
             )
             .await;
         }
@@ -4040,7 +4074,7 @@ impl BackgroundScanner {
                             self.process_events(vec![PathEvent {
                                 path: abs_path,
                                 kind: Some(fs::PathEventKind::Changed),
-                            }])
+                            }], SmallVec::new())
                             .await;
                         }
                     }
@@ -4052,7 +4086,26 @@ impl BackgroundScanner {
                     while let Poll::Ready(Some(more_paths)) = futures::poll!(fs_events_rx.next()) {
                         paths.extend(more_paths);
                     }
-                    self.process_events(paths.into_iter().filter(|event| event.kind.is_some()).collect()).await;
+                    self.process_events(
+                        paths.into_iter().filter(|event| event.kind.is_some()).collect(),
+                        SmallVec::new(),
+                    ).await;
+                }
+
+                changes = symbol_index_changes.next().fuse() => {
+                    let Some(mut changes) = changes else { break };
+                    while let Poll::Ready(Some(more)) = futures::poll!(symbol_index_changes.next()) {
+                        changes.relative_paths.extend(more.relative_paths);
+                        changes.done.extend(more.done);
+                    }
+                    let root = self.state.lock().await.snapshot.abs_path.clone();
+                    self.process_events(
+                        changes.relative_paths.into_iter().map(|path| PathEvent {
+                            path: root.join(path.as_std_path()),
+                            kind: Some(fs::PathEventKind::Changed),
+                        }).collect(),
+                        changes.done,
+                    ).await;
                 }
 
                 _ = global_gitignore_events.next().fuse() => {
@@ -4259,7 +4312,11 @@ impl BackgroundScanner {
         }
     }
 
-    async fn process_events(&self, mut events: Vec<PathEvent>) {
+    async fn process_events(
+        &self,
+        mut events: Vec<PathEvent>,
+        barrier: SmallVec<[barrier::Sender; 1]>,
+    ) {
         let root_path = self.state.lock().await.snapshot.abs_path.clone();
         let root_canonical_path = match self.fs.canonicalize(root_path.as_path()).await {
             Ok(path) => path,
@@ -4445,7 +4502,7 @@ impl BackgroundScanner {
                 state.scanned_dirs.remove(&entry.id);
             }
         }
-        self.send_status_update(false, SmallVec::new(), &relative_paths)
+        self.send_status_update(false, barrier, &relative_paths)
             .await;
     }
 

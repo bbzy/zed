@@ -124,6 +124,12 @@ const REMOTE_QUERY_TIMEOUT: Duration = Duration::from_secs(10);
 
 type ScanTask = Shared<BoxFuture<'static, Result<Entity<worktree::Worktree>, Arc<anyhow::Error>>>>;
 
+struct SymbolScan {
+    root: Arc<std::path::Path>,
+    task: ScanTask,
+    changed_paths: HashSet<Arc<RelPath>>,
+}
+
 type IndexTask = BoxFuture<'static, Result<Arc<ProjectIndex>, Arc<anyhow::Error>>>;
 type SharedIndex = Shared<IndexTask>;
 type DiskTask = BoxFuture<'static, Result<Arc<DiskIndex>, Arc<anyhow::Error>>>;
@@ -152,7 +158,7 @@ pub(super) struct SymbolIndexStore {
     build_lock: Arc<futures::lock::Mutex<()>>,
     disk_build: Mutex<Option<DiskBuild>>,
     remote_queries: Arc<Mutex<RemoteQueries>>,
-    scans: Mutex<HashMap<worktree::WorktreeId, (Arc<std::path::Path>, ScanTask)>>,
+    scans: Mutex<HashMap<worktree::WorktreeId, SymbolScan>>,
     progress: Mutex<Option<(u64, Option<u64>)>>,
     progress_build: Mutex<Option<u64>>,
     refresh: Mutex<Option<Task<()>>>,
@@ -1161,6 +1167,19 @@ impl LspStore {
         }));
     }
 
+    pub(super) fn record_symbol_index_changes(
+        &self,
+        id: worktree::WorktreeId,
+        entries: &worktree::UpdatedEntriesSet,
+    ) {
+        if let Some(scan) = self.symbol_index.scans.lock().get_mut(&id) {
+            scan.changed_paths
+                .extend(entries.iter().filter_map(|(path, _, change)| {
+                    (*change != worktree::PathChange::Loaded).then(|| path.clone())
+                }));
+        }
+    }
+
     fn symbol_scan_tasks(
         &self,
         worktrees: &[(worktree::Snapshot, PathBuf)],
@@ -1168,11 +1187,11 @@ impl LspStore {
         cx: &mut Context<Self>,
     ) -> Vec<ScanTask> {
         let mut scans = self.symbol_index.scans.lock();
-        scans.retain(|id, (path, task)| {
-            !task.peek().is_some_and(Result::is_err)
+        scans.retain(|id, scan| {
+            !scan.task.peek().is_some_and(Result::is_err)
                 && worktrees
                     .iter()
-                    .any(|(tree, _)| tree.id() == *id && tree.abs_path() == path)
+                    .any(|(tree, _)| tree.id() == *id && tree.abs_path() == &scan.root)
         });
 
         worktrees
@@ -1180,44 +1199,82 @@ impl LspStore {
             .filter(|(tree, _)| tree.root_entry().is_some_and(|entry| entry.is_dir()))
             .map(|(tree, _)| {
                 let id = tree.id();
-                let (.., task) = scans.entry(id).or_insert_with(|| {
-                    let path = tree.abs_path().clone();
+                let scan = scans.entry(id).or_insert_with(|| {
+                    let root = tree.abs_path().clone();
+                    let scan_root = root.clone();
                     let fs = fs.clone();
-                    let scan_path = path.clone();
                     let task = cx
-                        .spawn(async move |this, cx| {
-                            let tree = worktree::Worktree::local_for_symbol_index(path, fs, id, cx)
-                                .await
-                                .map_err(Arc::new)?;
-                            let initial_scan = tree.read_with(cx, |tree, _| {
+                        .spawn(async move |_, cx| {
+                            let tree =
+                                worktree::Worktree::local_for_symbol_index(scan_root, fs, id, cx)
+                                    .await
+                                    .map_err(Arc::new)?;
+                            if let Some(initial_scan) = tree.read_with(cx, |tree, _| {
                                 tree.as_local().map(|tree| tree.scan_complete())
-                            });
-                            if let Some(initial_scan) = initial_scan {
+                            }) {
                                 initial_scan.await;
                             }
-                            this.update(cx, |_, cx| {
-                                cx.subscribe(&tree, |store, _, event, cx| {
-                                    if matches!(
-                                        event,
-                                        worktree::Event::UpdatedEntries(_)
-                                            | worktree::Event::Deleted
-                                    ) {
-                                        let mut jobs = store.symbol_index.jobs.lock();
-                                        jobs.generation = jobs.generation.wrapping_add(1);
-                                        drop(jobs);
-                                        store.refresh_symbol_index(cx);
-                                    }
-                                })
-                                .detach();
-                            })
-                            .map_err(Arc::new)?;
                             Ok(tree)
                         })
                         .boxed()
                         .shared();
-                    (scan_path, task)
+                    SymbolScan {
+                        root,
+                        task,
+                        changed_paths: HashSet::default(),
+                    }
                 });
-                task.clone()
+
+                if !scan.changed_paths.is_empty() {
+                    let paths = std::mem::take(&mut scan.changed_paths);
+                    let ordinary = tree.clone();
+                    let previous = scan.task.clone();
+                    scan.task = cx
+                        .spawn(async move |_, cx| {
+                            let tree = previous.await?;
+                            let indexed = tree.read_with(cx, |tree, _| tree.snapshot());
+                            let paths = cx
+                                .background_executor()
+                                .spawn_with_priority(Priority::Low, async move {
+                                    paths
+                                        .into_iter()
+                                        .filter(|path| {
+                                            // The ordinary worktree also reports child changes.
+                                            // Rescanning a retained parent would walk its whole subtree.
+                                            !indexed.entry_for_path(path).is_some_and(|before| {
+                                                before.is_dir()
+                                                    && ordinary.entry_for_path(path).is_some_and(
+                                                        |after| {
+                                                            after.is_dir()
+                                                                && before.inode == after.inode
+                                                                && before.canonical_path
+                                                                    == after.canonical_path
+                                                                && before.is_ignored
+                                                                    == after.is_ignored
+                                                        },
+                                                    )
+                                            })
+                                        })
+                                        .collect::<Vec<_>>()
+                                })
+                                .await;
+                            if paths.is_empty() {
+                                return Ok(tree);
+                            }
+                            let refresh = tree.read_with(cx, |tree, _| {
+                                tree.as_local()
+                                    .map(|tree| tree.refresh_symbol_index_paths(paths))
+                            });
+                            if let Some(refresh) = refresh {
+                                refresh.await;
+                            }
+                            Ok(tree)
+                        })
+                        .boxed()
+                        .shared();
+                }
+
+                scan.task.clone()
             })
             .collect()
     }

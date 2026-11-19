@@ -5168,6 +5168,9 @@ impl LspStore {
         event: &WorktreeStoreEvent,
         cx: &mut Context<Self>,
     ) {
+        if let WorktreeStoreEvent::WorktreeUpdatedEntries(id, entries) = event {
+            self.record_symbol_index_changes(*id, entries);
+        }
         if matches!(
             event,
             WorktreeStoreEvent::WorktreeAdded(..)

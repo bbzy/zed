@@ -828,6 +828,44 @@ async fn syntax_index_finds_symbols_past_two_mib_in_deferred_directories(cx: &mu
         );
     });
 
+    let watch_calls = fs.watch_calls();
+    assert_eq!(
+        fs.watched_paths()
+            .iter()
+            .filter(|path| path.as_path() == std::path::Path::new("/symbols"))
+            .count(),
+        1
+    );
+    let cold = scheduled_prebuild(&project, cx).await.unwrap();
+    assert!(
+        cold.entries
+            .keys()
+            .any(|path| { path.path.as_ref() == rel_path("deep/generated/widget.hpp") })
+    );
+    assert_eq!(fs.watch_calls(), watch_calls);
+    assert_eq!(
+        fs.watched_paths()
+            .iter()
+            .filter(|path| path.as_path() == std::path::Path::new("/symbols"))
+            .count(),
+        1
+    );
+
+    let rescanned_deep_directory = Arc::new(AtomicBool::new(false));
+    fs.before_read_dir("/symbols/deep/generated", {
+        let rescanned_deep_directory = rescanned_deep_directory.clone();
+        async move { rescanned_deep_directory.store(true, Ordering::Relaxed) }.boxed()
+    });
+    fs.simulate_watcher_overflow("/symbols");
+    let refreshed = scheduled_prebuild(&project, cx).await.unwrap();
+    assert!(!rescanned_deep_directory.load(Ordering::Relaxed));
+    assert!(
+        refreshed
+            .entries
+            .keys()
+            .any(|path| { path.path.as_ref() == rel_path("deep/generated/widget.hpp") })
+    );
+
     let source = "void run() { nested_symbol(); }";
     buffer.update(cx, |buffer, cx| buffer.set_text(source, cx));
     let offset = source.find("nested_symbol").unwrap();
