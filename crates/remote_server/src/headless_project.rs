@@ -310,6 +310,7 @@ impl HeadlessProject {
         session.add_request_handler(cx.weak_entity(), Self::handle_get_path_metadata);
         session.add_request_handler(cx.weak_entity(), Self::handle_kk_workbench);
         session.add_request_handler(cx.weak_entity(), Self::handle_shutdown_remote_server);
+        session.add_request_handler(cx.weak_entity(), Self::handle_get_remote_server_version);
         session.add_request_handler(cx.weak_entity(), Self::handle_ping);
         session.add_request_handler(cx.weak_entity(), Self::handle_get_processes);
         session.add_request_handler(cx.weak_entity(), Self::handle_get_remote_profiling_data);
@@ -1371,6 +1372,24 @@ impl HeadlessProject {
             exists: metadata.is_some(),
             is_dir,
             path,
+        })
+    }
+
+    async fn handle_get_remote_server_version(
+        _this: Entity<Self>,
+        _envelope: TypedEnvelope<proto::GetRemoteServerVersion>,
+        _cx: AsyncApp,
+    ) -> Result<proto::GetRemoteServerVersionResponse> {
+        let build = match *release_channel::RELEASE_CHANNEL {
+            release_channel::ReleaseChannel::Dev | release_channel::ReleaseChannel::Nightly => {
+                Some(crate::VERSION.clone())
+            }
+            _ => None,
+        };
+
+        Ok(proto::GetRemoteServerVersionResponse {
+            version: env!("ZED_PKG_VERSION").to_owned(),
+            build,
         })
     }
 

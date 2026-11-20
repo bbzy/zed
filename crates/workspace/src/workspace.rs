@@ -7792,6 +7792,17 @@ impl Workspace {
     /// to the DB immediately. Returns a task the caller can await to ensure the
     /// writes complete before the process exits.
     pub fn flush_serialization(&mut self, window: &mut Window, cx: &mut App) -> Task<()> {
+        let serialization = self.flush_serialization_checked(window, cx);
+        cx.background_spawn(async move {
+            serialization.await.log_err();
+        })
+    }
+
+    pub fn flush_serialization_checked(
+        &mut self,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Task<Result<()>> {
         self._schedule_serialize_workspace.take();
         self._serialize_workspace_task.take();
         self.bounds_save_task_queued.take();
@@ -7817,13 +7828,13 @@ impl Workspace {
             })
             .collect::<Vec<_>>();
         let bounds_task = self.save_window_bounds(window, cx);
-        let serialize_task = self.serialize_workspace_internal(window, cx);
+        let serialize_task = self.serialize_workspace_checked(window, cx);
         cx.background_spawn(async move {
             bounds_task.await;
-            serialize_task.await;
-            for result in futures::future::join_all(item_tasks).await {
-                result.log_err();
-            }
+            let serialized = serialize_task.await;
+            let item_results = futures::future::join_all(item_tasks).await;
+            serialized?;
+            item_results.into_iter().collect::<Result<()>>()
         })
     }
 
@@ -7922,8 +7933,15 @@ impl Workspace {
     }
 
     fn serialize_workspace_internal(&self, window: &mut Window, cx: &mut App) -> Task<()> {
+        let serialization = self.serialize_workspace_checked(window, cx);
+        cx.background_spawn(async move {
+            serialization.await.log_err();
+        })
+    }
+
+    fn serialize_workspace_checked(&self, window: &mut Window, cx: &mut App) -> Task<Result<()>> {
         let Some(database_id) = self.database_id() else {
-            return Task::ready(());
+            return Task::ready(Ok(()));
         };
         fn build_serialized_pane_group(
             pane_group: &Member,
@@ -8030,7 +8048,7 @@ impl Workspace {
                             .await
                             .log_err();
                     }
-                    db.save_workspace(serialized_workspace).await;
+                    db.save_workspace_checked(serialized_workspace).await
                 })
             }
             WorkspaceLocation::None => {
@@ -8038,9 +8056,7 @@ impl Workspace {
                 let docks = build_serialized_docks(self, window, cx);
                 let kvp = db::kvp::KeyValueStore::global(cx);
                 cx.background_spawn(async move {
-                    persistence::write_default_dock_state(&kvp, docks)
-                        .await
-                        .log_err();
+                    persistence::write_default_dock_state(&kvp, docks).await
                 })
             }
         }
@@ -12001,15 +12017,46 @@ pub fn open_remote_project_with_new_connection(
     delegate: Arc<dyn RemoteClientDelegate>,
     app_state: Arc<AppState>,
     paths: Vec<PathBuf>,
+    restart_source: Option<Entity<Workspace>>,
     cx: &mut App,
 ) -> Task<Result<(Option<Entity<Workspace>>, Vec<Option<Box<dyn ItemHandle>>>)>> {
     cx.spawn(async move |cx| {
-        let (workspace_id, serialized_workspace) =
-            deserialize_remote_project(remote_connection.connection_options(), paths.clone(), cx)
-                .await?;
+        let (workspace_id, serialized_workspace, session) = if let Some(source) = &restart_source {
+            let (workspace_id, client, db) = cx.update(|cx| {
+                let source = source.read(cx);
+                let workspace_id = source.database_id().context("Remote workspace has no ID")?;
+                let client = source
+                    .project()
+                    .read(cx)
+                    .remote_client()
+                    .context("Remote workspace has no client")?;
+                Ok::<_, anyhow::Error>((workspace_id, client, WorkspaceDb::global(cx)))
+            })?;
 
-        let session = match cx
-            .update(|cx| {
+            let serialized = cx
+                .background_spawn(async move { db.workspace_for_id(workspace_id) })
+                .await
+                .context("Could not restore remote workspace state")?;
+
+            let session = window.update(cx, |multi_workspace, _, cx| {
+                anyhow::ensure!(
+                    multi_workspace.workspace() == source,
+                    "The remote workspace is no longer active"
+                );
+                client.update(cx, |client, cx| {
+                    client.start_replacement(remote_connection, cancel_rx, delegate, cx)
+                })
+            })??;
+
+            (workspace_id, Some(serialized), session)
+        } else {
+            let (workspace_id, serialized_workspace) = deserialize_remote_project(
+                remote_connection.connection_options(),
+                paths.clone(),
+                cx,
+            )
+            .await?;
+            let session = cx.update(|cx| {
                 remote::RemoteClient::new(
                     ConnectionIdentifier::Workspace(workspace_id.0),
                     remote_connection,
@@ -12017,11 +12064,13 @@ pub fn open_remote_project_with_new_connection(
                     delegate,
                     cx,
                 )
-            })
-            .await?
-        {
-            Some(result) => result,
-            None => return Ok((None, Vec::new())),
+            });
+
+            (workspace_id, serialized_workspace, session)
+        };
+
+        let Some(session) = session.await? else {
+            return Ok((None, Vec::new()));
         };
 
         let project = cx.update(|cx| {
@@ -12046,6 +12095,7 @@ pub fn open_remote_project_with_new_connection(
             window,
             None,
             None,
+            restart_source,
             cx,
         )
         .await?;
@@ -12076,6 +12126,7 @@ pub fn open_remote_project_with_existing_connection(
             window,
             provisional_project_group_key,
             source_workspace,
+            None,
             cx,
         )
         .await
@@ -12091,6 +12142,7 @@ async fn open_remote_project_inner(
     window: WindowHandle<MultiWorkspace>,
     provisional_project_group_key: Option<ProjectGroupKey>,
     source_workspace: Option<WeakEntity<Workspace>>,
+    restart_source: Option<Entity<Workspace>>,
     cx: &mut AsyncApp,
 ) -> Result<(Entity<Workspace>, Vec<Option<Box<dyn ItemHandle>>>)> {
     let mut project_paths_to_open = vec![];
@@ -12134,7 +12186,9 @@ async fn open_remote_project_inner(
             workspace
         });
 
-        if let Some(project_group_key) = provisional_project_group_key.clone() {
+        if restart_source.is_some() {
+            multi_workspace.prepare_workspace_replacement(&new_workspace, cx);
+        } else if let Some(project_group_key) = provisional_project_group_key.clone() {
             multi_workspace.activate_provisional_workspace(
                 new_workspace.clone(),
                 project_group_key,
@@ -12192,6 +12246,12 @@ async fn open_remote_project_inner(
         })
     {
         task.await;
+    }
+
+    if let Some(source) = restart_source {
+        window.update(cx, |multi_workspace, window, cx| {
+            multi_workspace.replace_restarted_workspace(&source, workspace.clone(), window, cx)
+        })??;
     }
 
     workspace.update(cx, |workspace, cx| {

@@ -450,7 +450,9 @@ message Envelope {
     GetSyntaxSymbols get_syntax_symbols = 507;
     GetSyntaxSymbolsResponse get_syntax_symbols_response = 508;
     CancelSyntaxSymbols cancel_syntax_symbols = 509;
-    UpdateSyntaxIndexProgress update_syntax_index_progress = 510; // current max
+    UpdateSyntaxIndexProgress update_syntax_index_progress = 510;
+    GetRemoteServerVersion get_remote_server_version = 511;
+    GetRemoteServerVersionResponse get_remote_server_version_response = 512; // current max
   }
 
   reserved 87 to 88;
@@ -531,6 +533,7 @@ message FlushBufferedMessagesResponse {}
 
 message RemoteStarted {
   bool supports_syntax_symbols = 1;
+  bool supports_server_version = 2;
 }
 
 message SpawnKernel {

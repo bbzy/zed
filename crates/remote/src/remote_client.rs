@@ -419,7 +419,22 @@ impl RemoteClient {
         delegate: Arc<dyn RemoteClientDelegate>,
         cx: &mut App,
     ) -> Task<Result<Option<Entity<Self>>>> {
-        let unique_identifier = unique_identifier.to_string(cx);
+        Self::start_session(
+            unique_identifier.to_string(cx),
+            remote_connection,
+            cancellation,
+            delegate,
+            cx,
+        )
+    }
+
+    fn start_session(
+        unique_identifier: String,
+        remote_connection: Arc<dyn RemoteConnection>,
+        cancellation: oneshot::Receiver<()>,
+        delegate: Arc<dyn RemoteClientDelegate>,
+        cx: &mut App,
+    ) -> Task<Result<Option<Entity<Self>>>> {
         cx.spawn(async move |cx| {
             let success = Box::pin(async move {
                 let (outgoing_tx, outgoing_rx) = mpsc::unbounded::<Envelope>();
@@ -993,6 +1008,64 @@ impl RemoteClient {
         cx.notify();
     }
 
+    pub fn start_replacement(
+        &mut self,
+        remote_connection: Arc<dyn RemoteConnection>,
+        cancellation: oneshot::Receiver<()>,
+        delegate: Arc<dyn RemoteClientDelegate>,
+        cx: &mut Context<Self>,
+    ) -> Result<Task<Result<Option<Entity<Self>>>>> {
+        anyhow::ensure!(
+            self.connection_state() != ConnectionState::Reconnecting,
+            "The remote server is reconnecting. Try again when the connection settles."
+        );
+
+        // The fresh proxy replaces the old server for this identifier. Drop
+        // the old proxy first so it cannot reconnect to the replacement.
+        self.state.take();
+        Ok(Self::start_session(
+            self.unique_identifier.clone(),
+            remote_connection,
+            cancellation,
+            delegate,
+            cx,
+        ))
+    }
+
+    pub fn report_failed_restart(&mut self, cx: &mut Context<Self>) {
+        if self.state.is_none() {
+            self.set_state(State::ReconnectExhausted, cx);
+        }
+    }
+
+    pub fn server_version(&self, cx: &App) -> Task<Result<String>> {
+        if self.connection_state() != ConnectionState::Connected {
+            return Task::ready(Err(anyhow!("The remote server is disconnected")));
+        }
+
+        if !self.client.peer_supports_server_version.load(SeqCst) {
+            return Task::ready(Err(anyhow!(
+                "This remote server does not support version queries"
+            )));
+        }
+
+        let request = self
+            .client
+            .request_internal(proto::GetRemoteServerVersion {}, false);
+        let executor = cx.background_executor().clone();
+        cx.background_spawn(async move {
+            let version = request
+                .with_timeout(HEARTBEAT_TIMEOUT, &executor)
+                .await
+                .context("Timed out waiting for the remote server version")??;
+
+            Ok(match version.build {
+                Some(build) => format!("{} ({build})", version.version),
+                None => version.version,
+            })
+        })
+    }
+
     pub fn shell(&self) -> Option<String> {
         Some(self.remote_connection()?.shell())
     }
@@ -1234,6 +1307,21 @@ impl RemoteClient {
             _ => panic!("fake_server_with_opts requires Mock connection options"),
         };
         MockConnection::new_with_opts(mock_opts, client_cx, server_cx)
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn replace_mock_server(
+        opts: &RemoteConnectionOptions,
+        client_cx: &mut gpui::TestAppContext,
+        server_cx: &mut gpui::TestAppContext,
+    ) -> (AnyProtoClient, ConnectGuard) {
+        let replacement = Self::fake_server_with_opts(opts, client_cx, server_cx);
+        client_cx.update(|cx| {
+            cx.default_global::<ConnectionPool>()
+                .connections
+                .remove(opts);
+        });
+        replacement
     }
 
     /// Creates a `RemoteClient` connected to a mock server.
@@ -1612,6 +1700,7 @@ pub(crate) struct ChannelClient {
     task: Mutex<Task<Result<()>>>,
     remote_started: Signal<()>,
     peer_supports_syntax_symbols: AtomicBool,
+    peer_supports_server_version: AtomicBool,
     has_wsl_interop: bool,
     executor: BackgroundExecutor,
 }
@@ -1641,6 +1730,7 @@ impl ChannelClient {
             )),
             remote_started: Signal::new(cx),
             peer_supports_syntax_symbols: AtomicBool::new(false),
+            peer_supports_server_version: AtomicBool::new(false),
             has_wsl_interop,
         })
     }
@@ -1653,6 +1743,7 @@ impl ChannelClient {
         let handshake_id = self.next_message_id.fetch_add(1, SeqCst);
         let envelope = proto::RemoteStarted {
             supports_syntax_symbols: true,
+            supports_server_version: true,
         }
         .into_envelope(handshake_id, None, None);
         self.outgoing_tx.lock().unbounded_send(envelope)?;
@@ -1727,6 +1818,8 @@ impl ChannelClient {
         if let Some(proto::envelope::Payload::RemoteStarted(started)) = &incoming.payload {
             this.peer_supports_syntax_symbols
                 .store(started.supports_syntax_symbols, SeqCst);
+            this.peer_supports_server_version
+                .store(started.supports_server_version, SeqCst);
             this.remote_started.set(());
             let mut envelope = proto::Ack {}.into_envelope(0, Some(incoming.id), None);
             envelope.id = this.next_message_id.fetch_add(1, SeqCst);
@@ -2227,6 +2320,7 @@ mod tests {
             .unbounded_send(
                 proto::RemoteStarted {
                     supports_syntax_symbols: true,
+                    supports_server_version: true,
                 }
                 .into_envelope(server_greeting_id, None, None),
             )

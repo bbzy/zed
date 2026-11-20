@@ -1557,7 +1557,15 @@ impl WorkspaceDb {
         ret
     }
 
+    #[cfg(test)]
     pub(crate) async fn save_workspace(&self, workspace: SerializedWorkspace) {
+        self.save_workspace_checked(workspace).await.log_err();
+    }
+
+    pub(crate) async fn save_workspace_checked(
+        &self,
+        workspace: SerializedWorkspace,
+    ) -> Result<()> {
         let paths = workspace.paths.serialize();
         let identity_paths = workspace.identity_paths.map(|paths| paths.serialize());
         let path_style = serialize_path_style(workspace.path_style);
@@ -1751,9 +1759,8 @@ impl WorkspaceDb {
 
                 Ok(())
             })
-            .log_err();
         })
-        .await;
+        .await
     }
 
     pub(crate) async fn get_or_create_remote_connection(

@@ -1484,6 +1484,60 @@ impl MultiWorkspace {
         cx.notify();
     }
 
+    pub(crate) fn prepare_workspace_replacement(
+        &self,
+        workspace: &Entity<Workspace>,
+        cx: &mut Context<Self>,
+    ) {
+        let multi_workspace = cx.weak_entity();
+        let active_workspace_id = self.active_workspace_id.clone();
+        workspace.update(cx, |workspace, cx| {
+            workspace.set_multi_workspace(multi_workspace, active_workspace_id, cx);
+        });
+    }
+
+    pub(crate) fn replace_restarted_workspace(
+        &mut self,
+        source: &Entity<Workspace>,
+        replacement: Entity<Workspace>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<()> {
+        let index = self
+            .held_index(source)
+            .context("The remote workspace was closed during restart")?;
+        let active = self.workspace() == source;
+        let pinned = self.held[index].pinned;
+
+        self.register_workspace(&replacement, window, cx);
+        self.held[index].workspace = replacement.clone();
+        source.update(cx, |source, _| {
+            source.session_id.take();
+            source._schedule_serialize_workspace.take();
+            source._serialize_workspace_task.take();
+        });
+        if active {
+            self.active_workspace_id.set(replacement.entity_id());
+            replacement.update(cx, |workspace, cx| {
+                workspace.refresh_window_state(window, cx);
+            });
+        }
+
+        cx.emit(MultiWorkspaceEvent::WorkspaceRemoved(source.entity_id()));
+        if pinned {
+            cx.emit(MultiWorkspaceEvent::WorkspaceAdded(replacement));
+        }
+        if active {
+            cx.emit(MultiWorkspaceEvent::ActiveWorkspaceChanged {
+                source_workspace: None,
+            });
+            self.focus_active_workspace(window, cx);
+        }
+        self.serialize(cx);
+        cx.notify();
+        Ok(())
+    }
+
     /// Promotes the currently active workspace to persistent if it is
     /// transient, so it is retained across workspace switches even when
     /// the sidebar is closed. No-op if the workspace is already persistent.

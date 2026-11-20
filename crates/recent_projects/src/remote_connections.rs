@@ -1,5 +1,7 @@
 use std::{
+    cell::Cell,
     path::{Path, PathBuf},
+    rc::Rc,
     sync::Arc,
 };
 
@@ -7,7 +9,7 @@ use anyhow::{Context as _, Result};
 use askpass::EncryptedPassword;
 use editor::Editor;
 use futures::{FutureExt as _, channel::oneshot, select};
-use gpui::{AppContext, AsyncApp, Entity, PromptLevel, WindowHandle};
+use gpui::{AppContext, AsyncApp, Context, Entity, PromptLevel, Window, WindowHandle, actions};
 
 use project::{ProjectHost, trusted_worktrees};
 use remote::{
@@ -17,7 +19,10 @@ use remote::{
 pub use settings::SshConnection;
 use settings::{DevContainerConnection, ExtendingVec, RegisterSetting, Settings, WslConnection};
 use util::paths::{PathStyle, PathWithPosition, url_path_to_path};
-use workspace::{AppState, MultiWorkspace, OpenOptions, Workspace, find_existing_workspace};
+use workspace::{
+    AppState, MultiWorkspace, OpenOptions, Toast, Workspace, find_existing_workspace,
+    notifications::{DetachAndPromptErr, NotificationId},
+};
 
 pub use remote_connection::{
     RemoteClientDelegate, RemoteConnectionModal, RemoteConnectionPrompt, SshConnectionHeader,
@@ -120,6 +125,140 @@ impl Settings for RemoteSettings {
     }
 }
 
+actions!(
+    remote,
+    [
+        /// Shows the version of the running SSH remote server.
+        ShowServerVersion,
+        /// Restarts the server for the current SSH project.
+        RestartServer,
+    ]
+);
+
+pub(crate) fn register_remote_server_actions(
+    workspace: &mut Workspace,
+    _: Option<&mut Window>,
+    cx: &mut Context<Workspace>,
+) {
+    if matches!(
+        workspace.project().read(cx).remote_connection_options(cx),
+        Some(RemoteConnectionOptions::Ssh(_))
+    ) {
+        install_remote_server_actions(workspace);
+    }
+}
+
+fn install_remote_server_actions(workspace: &mut Workspace) {
+    workspace.register_action(|workspace, _: &ShowServerVersion, window, cx| {
+        let Some(client) = workspace.project().read(cx).remote_client() else {
+            return;
+        };
+
+        let version = client.read(cx).server_version(cx);
+        cx.spawn_in(window, async move |workspace, cx| {
+            let version = version.await?;
+            workspace.update(cx, |workspace, cx| {
+                workspace.show_toast(
+                    Toast::new(
+                        NotificationId::unique::<ShowServerVersion>(),
+                        format!("Remote server version: {version}"),
+                    ),
+                    cx,
+                );
+            })?;
+            Ok(())
+        })
+        .detach_and_prompt_err(
+            "Failed to show remote server version",
+            window,
+            cx,
+            |_, _, _| None,
+        );
+    });
+
+    let restarting = Rc::new(Cell::new(false));
+    workspace.register_action(move |workspace, _: &RestartServer, window, cx| {
+        let project = workspace.project().read(cx);
+        let (Some(options), Some(client), Some(window_handle)) = (
+            project.remote_connection_options(cx).cloned(),
+            project.remote_client(),
+            window.window_handle().downcast::<MultiWorkspace>(),
+        ) else {
+            return;
+        };
+
+        if restarting.replace(true) {
+            return;
+        }
+
+        let app_state = workspace.app_state().clone();
+        let confirmation = window.prompt(
+            PromptLevel::Warning,
+            "Restart the remote server?",
+            Some("Remote terminals and tasks for this project may stop."),
+            &["Restart", "Cancel"],
+            cx,
+        );
+        let restarting = restarting.clone();
+
+        cx.spawn_in(window, async move |workspace, cx| {
+            let _reset = util::defer(move || restarting.set(false));
+            if confirmation.await? != 0 {
+                return Ok(());
+            }
+
+            let saved = workspace
+                .update_in(cx, Workspace::prompt_to_save_or_discard_dirty_items)?
+                .await?;
+            if !saved {
+                return Ok(());
+            }
+
+            let (paths, serialized) = workspace.update_in(cx, |workspace, window, cx| {
+                let paths = workspace.root_paths(cx);
+                (paths, workspace.flush_serialization_checked(window, cx))
+            })?;
+            serialized
+                .await
+                .context("Could not save remote workspace state")?;
+
+            let source = workspace
+                .upgrade()
+                .context("The remote workspace was closed")?;
+            let paths = paths.into_iter().map(|path| path.to_path_buf()).collect();
+            let result = open_remote_project_inner(
+                options,
+                paths,
+                app_state,
+                OpenOptions {
+                    requesting_window: Some(window_handle),
+                    ..Default::default()
+                },
+                Some(source.clone()),
+                cx,
+            )
+            .await;
+
+            window_handle.update(cx, |multi_workspace, _, cx| {
+                if multi_workspace
+                    .workspaces()
+                    .any(|workspace| workspace == &source)
+                {
+                    client.update(cx, |client, cx| client.report_failed_restart(cx));
+                }
+            })?;
+            result?;
+            Ok(())
+        })
+        .detach_and_prompt_err(
+            "Failed to restart remote server",
+            window,
+            cx,
+            |_, _, _| None,
+        );
+    });
+}
+
 pub async fn open_remote_project(
     connection_options: RemoteConnectionOptions,
     paths: Vec<PathBuf>,
@@ -127,14 +266,29 @@ pub async fn open_remote_project(
     open_options: workspace::OpenOptions,
     cx: &mut AsyncApp,
 ) -> Result<WindowHandle<MultiWorkspace>> {
+    open_remote_project_inner(connection_options, paths, app_state, open_options, None, cx).await
+}
+
+async fn open_remote_project_inner(
+    connection_options: RemoteConnectionOptions,
+    paths: Vec<PathBuf>,
+    app_state: Arc<AppState>,
+    open_options: workspace::OpenOptions,
+    restart_source: Option<Entity<Workspace>>,
+    cx: &mut AsyncApp,
+) -> Result<WindowHandle<MultiWorkspace>> {
     let created_new_window = open_options.requesting_window.is_none();
 
-    let existing = find_existing_workspace(
-        &paths,
-        &open_options,
-        &ProjectHost::Remote(&connection_options),
-        cx,
-    );
+    let existing = if restart_source.is_some() {
+        None
+    } else {
+        find_existing_workspace(
+            &paths,
+            &open_options,
+            &ProjectHost::Remote(&connection_options),
+            cx,
+        )
+    };
 
     if let Some(existing) = existing {
         let existing_window = existing.window;
@@ -220,6 +374,12 @@ pub async fn open_remote_project(
         let workspace = window.update(cx, |multi_workspace, _, _| {
             multi_workspace.workspace().clone()
         })?;
+        if let Some(source) = &restart_source {
+            anyhow::ensure!(
+                *source == workspace,
+                "The remote workspace is no longer active"
+            );
+        }
         (window, workspace)
     } else {
         let workspace_position = cx
@@ -359,8 +519,11 @@ pub async fn open_remote_project(
             }
         };
 
-        let (paths, paths_with_positions) =
-            determine_paths_with_positions(&remote_connection, paths.clone()).await;
+        let (paths, paths_with_positions) = if restart_source.is_some() {
+            (paths.clone(), Vec::new())
+        } else {
+            determine_paths_with_positions(&remote_connection, paths.clone()).await
+        };
 
         let opened = cx
             .update(|cx| {
@@ -371,6 +534,7 @@ pub async fn open_remote_project(
                     delegate.clone(),
                     app_state.clone(),
                     paths.clone(),
+                    restart_source.clone(),
                     cx,
                 )
             })
@@ -426,7 +590,19 @@ pub async fn open_remote_project(
                 });
             }
 
-            Ok((_, items)) => {
+            Ok((workspace, items)) => {
+                if let Some(workspace) = workspace.filter(|_| restart_source.is_some()) {
+                    workspace.update(cx, |workspace, cx| {
+                        workspace.show_toast(
+                            Toast::new(
+                                NotificationId::unique::<RestartServer>(),
+                                "Remote server restarted",
+                            )
+                            .autohide(),
+                            cx,
+                        );
+                    });
+                }
                 navigate_to_positions(&window, items, &paths_with_positions, cx);
             }
         }
@@ -862,6 +1038,215 @@ mod tests {
             .unwrap();
     }
 
+    #[gpui::test]
+    async fn test_remote_server_actions_restart_restores_workspace(
+        cx: &mut TestAppContext,
+        server_cx: &mut TestAppContext,
+    ) {
+        let app_state = init_test(cx);
+        let (options, _headless) = init_remote_server(cx, server_cx).await;
+        let paths = vec![PathBuf::from(path!("/project"))];
+        let mut async_cx = cx.to_async();
+        let window = open_remote_project(
+            options.clone(),
+            paths.clone(),
+            app_state.clone(),
+            OpenOptions::default(),
+            &mut async_cx,
+        )
+        .await
+        .unwrap();
+
+        let opened = window
+            .update(cx, |multi_workspace, window, cx| {
+                multi_workspace.workspace().update(cx, |workspace, cx| {
+                    workspace.open_paths(
+                        vec![PathBuf::from(path!("/project/src/main.rs"))],
+                        OpenOptions::default(),
+                        None,
+                        window,
+                        cx,
+                    )
+                })
+            })
+            .unwrap()
+            .await;
+        assert!(matches!(opened.as_slice(), [Some(Ok(_))]));
+
+        let other_project = Project::test(FakeFs::new(cx.executor()), [], cx).await;
+        let (source, other_workspaces, old_client, workspace_id, opened_items) = window
+            .update(cx, |multi_workspace, window, cx| {
+                multi_workspace.retain_active_workspace(cx);
+                let source = multi_workspace.workspace().clone();
+                let other = cx.new(|cx| Workspace::test_new(other_project, window, cx));
+                multi_workspace.add(other, window, cx);
+                let other_workspaces = multi_workspace
+                    .workspaces()
+                    .filter(|workspace| *workspace != &source)
+                    .cloned()
+                    .collect::<Vec<_>>();
+
+                let old_client = source.read(cx).project().read(cx).remote_client().unwrap();
+                let workspace_id = source.read(cx).database_id().unwrap();
+                let opened_items = source.read(cx).items(cx).count();
+                source.update(cx, |source, cx| {
+                    install_remote_server_actions(source);
+                    cx.notify();
+                });
+                (
+                    source,
+                    other_workspaces,
+                    old_client,
+                    workspace_id,
+                    opened_items,
+                )
+            })
+            .unwrap();
+        assert!(opened_items > 0);
+
+        let version = cx
+            .update(|cx| old_client.read(cx).server_version(cx))
+            .await
+            .unwrap();
+        let package_version = version.split_whitespace().next().unwrap();
+        assert!(semver::Version::parse(package_version).is_ok());
+        if matches!(
+            *release_channel::RELEASE_CHANNEL,
+            release_channel::ReleaseChannel::Dev | release_channel::ReleaseChannel::Nightly
+        ) {
+            assert!(version.ends_with(&format!("({})", *remote_server::VERSION)));
+        }
+
+        cx.run_until_parked();
+        window
+            .update(cx, |_, window, cx| {
+                window.dispatch_action(Box::new(ShowServerVersion), cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        cx.update(|cx| {
+            assert!(
+                source
+                    .read(cx)
+                    .has_notification(&NotificationId::unique::<ShowServerVersion>())
+            );
+        });
+
+        let (replacement_session, replacement_guard) =
+            RemoteClient::replace_mock_server(&options, cx, server_cx);
+        let _replacement = init_headless_project(replacement_session, server_cx).await;
+        drop(replacement_guard);
+
+        for answer in ["Cancel", "Restart"] {
+            cx.run_until_parked();
+            window
+                .update(cx, |_, window, cx| {
+                    window.dispatch_action(Box::new(RestartServer), cx);
+                })
+                .unwrap();
+            cx.run_until_parked();
+            cx.simulate_prompt_answer(answer);
+            cx.run_until_parked();
+            assert_eq!(
+                cx.pending_prompt(),
+                None,
+                "unexpected prompt after {answer}"
+            );
+
+            if answer == "Cancel" {
+                window
+                    .update(cx, |multi_workspace, _, cx| {
+                        assert_eq!(*multi_workspace.workspace(), source);
+                        assert_eq!(
+                            old_client.read(cx).connection_state(),
+                            remote::ConnectionState::Connected
+                        );
+                    })
+                    .unwrap();
+            }
+        }
+
+        let multi_workspace = window.update(cx, |_, _, cx| cx.entity()).unwrap();
+        cx.condition(&multi_workspace, |multi_workspace, _| {
+            multi_workspace.workspace() != &source
+        })
+        .await;
+        assert_eq!(cx.pending_prompt(), None);
+
+        window
+            .update(cx, |multi_workspace, _, cx| {
+                let replacement = multi_workspace.workspace();
+                assert_ne!(*replacement, source);
+                assert_eq!(replacement.read(cx).database_id(), Some(workspace_id));
+                assert_eq!(replacement.read(cx).items(cx).count(), opened_items);
+                let retained_workspaces = multi_workspace
+                    .workspaces()
+                    .filter(|workspace| *workspace != replacement)
+                    .cloned()
+                    .collect::<Vec<_>>();
+                assert_eq!(retained_workspaces, other_workspaces);
+
+                let new_client = replacement
+                    .read(cx)
+                    .project()
+                    .read(cx)
+                    .remote_client()
+                    .unwrap();
+                assert_ne!(new_client, old_client);
+                assert_eq!(
+                    new_client.read(cx).connection_state(),
+                    remote::ConnectionState::Connected
+                );
+                assert!(old_client.read(cx).is_disconnected());
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    async fn test_remote_server_actions_version_unavailable(
+        cx: &mut TestAppContext,
+        server_cx: &mut TestAppContext,
+    ) {
+        let (options, session, connect_guard) = RemoteClient::fake_server(cx, server_cx);
+        let server = server_cx.new(|_| ());
+        session.add_request_handler::<proto::Ping, _, _, _>(server.downgrade(), |_, _, _| async {
+            Ok(proto::Ack {})
+        });
+        cx.update(|cx| {
+            release_channel::init(semver::Version::new(0, 0, 0), cx);
+            remote::MockConnection::intercept_messages(
+                &options,
+                cx,
+                |_| {},
+                |envelope| {
+                    if let Some(proto::envelope::Payload::RemoteStarted(started)) =
+                        &mut envelope.payload
+                    {
+                        started.supports_server_version = false;
+                    }
+                },
+            );
+        });
+        drop(connect_guard);
+
+        let client = RemoteClient::connect_mock(options, cx).await;
+        let error = cx
+            .update(|cx| client.read(cx).server_version(cx))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "This remote server does not support version queries"
+        );
+
+        client.update(cx, |client, cx| client.force_server_not_running(cx));
+        let error = cx
+            .update(|cx| client.read(cx).server_version(cx))
+            .await
+            .unwrap_err();
+        assert_eq!(error.to_string(), "The remote server is disconnected");
+    }
+
     async fn init_remote_server(
         cx: &mut TestAppContext,
         server_cx: &mut TestAppContext,
@@ -874,7 +1259,16 @@ mod tests {
         });
 
         let (opts, server_session, connect_guard) = RemoteClient::fake_server(cx, server_cx);
+        let headless = init_headless_project(server_session, server_cx).await;
+        drop(connect_guard);
 
+        (opts, headless)
+    }
+
+    async fn init_headless_project(
+        server_session: rpc::AnyProtoClient,
+        server_cx: &mut TestAppContext,
+    ) -> Entity<HeadlessProject> {
         let remote_fs = FakeFs::new(server_cx.executor());
         remote_fs
             .insert_tree(
@@ -895,7 +1289,7 @@ mod tests {
         let languages = Arc::new(language::LanguageRegistry::new(server_cx.executor()));
         let proxy = Arc::new(ExtensionHostProxy::new());
 
-        let headless = server_cx.new(|cx| {
+        server_cx.new(|cx| {
             HeadlessProject::new(
                 HeadlessAppState {
                     session: server_session,
@@ -909,11 +1303,7 @@ mod tests {
                 false,
                 cx,
             )
-        });
-
-        drop(connect_guard);
-
-        (opts, headless)
+        })
     }
 
     #[gpui::test]
