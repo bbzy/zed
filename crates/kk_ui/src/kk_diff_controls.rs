@@ -280,15 +280,32 @@ impl KkDiffControls {
         buffers: impl IntoIterator<Item = language::BufferId>,
         cx: &mut Context<Self>,
     ) {
-        let order = buffers
-            .into_iter()
-            .enumerate()
-            .map(|(index, buffer)| (buffer, index as u64))
-            .collect();
+        let order = Self::buffer_order(buffers);
         if self.path_order != order {
             self.path_order = order;
             self.update_excerpts(false, cx);
         }
+    }
+
+    fn buffer_order(
+        buffers: impl IntoIterator<Item = language::BufferId>,
+    ) -> std::collections::HashMap<language::BufferId, u64> {
+        buffers
+            .into_iter()
+            .enumerate()
+            .map(|(index, buffer)| (buffer, index as u64))
+            .collect()
+    }
+
+    pub fn set_buffers_and_order(
+        &mut self,
+        buffers: Vec<(Entity<Buffer>, Entity<BufferDiff>, bool)>,
+        order: impl IntoIterator<Item = language::BufferId>,
+        cx: &mut Context<Self>,
+    ) {
+        self.path_order = Self::buffer_order(order);
+        self.set_buffers(buffers, cx);
+        self.update_excerpts(false, cx);
     }
 
     pub fn set_buffers(

@@ -645,27 +645,50 @@ impl KkMultiDiff {
     }
 
     fn set_entries(&mut self, mut entries: Vec<Entity<KkDiff>>, cx: &mut Context<Self>) {
+        if self.entries == entries {
+            return;
+        }
+
+        let mut buffer_counts = HashMap::new();
+        let mut entry_indices = HashMap::new();
+        for (index, entry) in entries.iter().enumerate() {
+            let entry = entry.read(cx);
+            *buffer_counts
+                .entry(entry.buffer.entity_id())
+                .or_insert(0usize) += 1;
+            entry_indices
+                .entry(entry.file.path.clone())
+                .or_insert(index);
+        }
+
         for entry in &self.entries {
-            if entries
-                .iter()
-                .any(|candidate| candidate.read(cx).buffer == entry.read(cx).buffer)
-            {
+            let buffer_id = entry.read(cx).buffer.entity_id();
+            if buffer_counts.contains_key(&buffer_id) {
                 continue;
             }
             if entry.read(cx).buffer.read(cx).is_dirty()
                 || entry.read(cx).has_pending_classification()
             {
                 entry.update(cx, |entry, cx| entry.refresh(self.snapshot.clone(), cx));
-                if let Some(candidate) = entries
-                    .iter_mut()
-                    .find(|candidate| candidate.read(cx).file.path == entry.read(cx).file.path)
-                {
-                    if candidate.read(cx).buffer != entry.read(cx).buffer {
-                        *candidate = entry.clone();
+                let path = entry.read(cx).file.path.clone();
+                if let Some(&index) = entry_indices.get(&path) {
+                    let candidate = &mut entries[index];
+                    let previous_id = candidate.read(cx).buffer.entity_id();
+                    if let std::collections::hash_map::Entry::Occupied(mut count) =
+                        buffer_counts.entry(previous_id)
+                    {
+                        if *count.get() == 1 {
+                            count.remove();
+                        } else {
+                            *count.get_mut() -= 1;
+                        }
                     }
+                    *candidate = entry.clone();
                 } else {
+                    entry_indices.insert(path, entries.len());
                     entries.push(entry.clone());
                 }
+                buffer_counts.insert(buffer_id, 1);
             }
         }
         if self.entries == entries {
@@ -690,10 +713,7 @@ impl KkMultiDiff {
             })
             .collect();
         for old in &self.entries {
-            if !entries
-                .iter()
-                .any(|entry| entry.read(cx).buffer == old.read(cx).buffer)
-            {
+            if !buffer_counts.contains_key(&old.read(cx).buffer.entity_id()) {
                 let path = self
                     .editor
                     .read(cx)
@@ -718,21 +738,25 @@ impl KkMultiDiff {
                 (entry.buffer.clone(), entry.diff.clone(), entry.is_text())
             })
             .collect();
-        self.controls.update(cx, |controls, cx| {
-            controls.set_buffers(buffers, cx);
-            controls.update_excerpts(false, cx);
-        });
         self.entries = entries;
-        self.update_file_order(cx);
+        let order = self.file_buffer_order(cx);
+        self.controls.update(cx, |controls, cx| {
+            controls.set_buffers_and_order(buffers, order, cx);
+        });
         cx.emit(EditorEvent::TitleChanged);
         cx.notify();
     }
 
     fn ordered_files(&self, cx: &App) -> Vec<ChangedFile> {
         let mut files = self.files.clone();
+        let mut paths = self
+            .files
+            .iter()
+            .map(|file| file.path.as_str())
+            .collect::<HashSet<_>>();
         for entry in &self.entries {
             let file = &entry.read(cx).file;
-            if !files.iter().any(|candidate| candidate.path == file.path) {
+            if paths.insert(&file.path) {
                 files.push(file.clone());
             }
         }
@@ -750,17 +774,22 @@ impl KkMultiDiff {
         }
     }
 
-    fn update_file_order(&mut self, cx: &mut Context<Self>) {
-        let buffers = self
-            .ordered_files(cx)
+    fn file_buffer_order(&self, cx: &App) -> Vec<language::BufferId> {
+        let mut buffers_by_path = HashMap::new();
+        for entry in &self.entries {
+            let entry = entry.read(cx);
+            buffers_by_path
+                .entry(entry.file.path.as_str())
+                .or_insert_with(|| entry.buffer.read(cx).remote_id());
+        }
+        self.ordered_files(cx)
             .into_iter()
-            .filter_map(|file| {
-                self.entries
-                    .iter()
-                    .find(|entry| entry.read(cx).file.path == file.path)
-                    .map(|entry| entry.read(cx).buffer.read(cx).remote_id())
-            })
-            .collect::<Vec<_>>();
+            .filter_map(|file| buffers_by_path.get(file.path.as_str()).copied())
+            .collect()
+    }
+
+    fn update_file_order(&mut self, cx: &mut Context<Self>) {
+        let buffers = self.file_buffer_order(cx);
         self.controls
             .update(cx, |controls, cx| controls.set_order(buffers, cx));
     }

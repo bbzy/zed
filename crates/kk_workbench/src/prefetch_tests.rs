@@ -2,7 +2,7 @@ use super::*;
 use crate::remote::Read;
 
 #[test]
-fn prefetch_bounds_content_and_primes_foreground_queries() -> Result<()> {
+fn prefetch_primes_foreground_queries_for_large_text_files() -> Result<()> {
     smol::block_on(async {
         let fixture = Fixture::create()?;
         fixture.run(&["config", "set", "--repo", "snapshot.max-new-file-size", "0"])?;
@@ -20,14 +20,8 @@ fn prefetch_bounds_content_and_primes_foreground_queries() -> Result<()> {
         ] {
             fs::write(fixture.root().join(path), bytes)?;
         }
-        fs::write(
-            fixture.root().join("large.txt"),
-            vec![b'x'; PREFETCH_FILE_BYTES + 1],
-        )?;
-        fs::write(
-            fixture.root().join("limit.txt"),
-            vec![b'x'; PREFETCH_FILE_BYTES],
-        )?;
+        let large_size = 2 * 1024 * 1024 + 1;
+        fs::write(fixture.root().join("large.txt"), vec![b'x'; large_size])?;
         fs::write(fixture.root().join("empty.txt"), [])?;
         #[cfg(unix)]
         std::os::unix::fs::symlink("text.txt", fixture.root().join("link.txt"))?;
@@ -36,12 +30,22 @@ fn prefetch_bounds_content_and_primes_foreground_queries() -> Result<()> {
         let revision = snapshot.exact_revision("@").await?.full_commit_id;
         assert_eq!(
             snapshot
-                .prefetch_file(&revision, "limit.txt")
+                .prefetch_file(&revision, "large.txt")
                 .await?
                 .contents
                 .as_ref()
                 .map(Vec::len),
-            Some(PREFETCH_FILE_BYTES)
+            Some(large_size)
+        );
+        assert_eq!(
+            snapshot
+                .cached::<Vec<u8>>(&Read::FileContent {
+                    revision: revision.clone(),
+                    path: "large.txt".into(),
+                })
+                .as_ref()
+                .map(Vec::len),
+            Some(large_size)
         );
         assert_eq!(
             snapshot
@@ -85,7 +89,7 @@ fn prefetch_bounds_content_and_primes_foreground_queries() -> Result<()> {
                 })
                 .is_some()
         );
-        for path in ["binary.bin", "encoding.bin", "large.txt"] {
+        for path in ["binary.bin", "encoding.bin"] {
             let probe = snapshot.prefetch_file(&revision, path).await?;
             assert!(!probe.is_text(), "{path}");
             assert!(probe.contents.is_none(), "{path}");
@@ -116,10 +120,6 @@ fn prefetch_bounds_content_and_primes_foreground_queries() -> Result<()> {
         assert_eq!(
             snapshot.file_content(&revision, "text.txt").await?,
             "你好\n".as_bytes()
-        );
-        assert_eq!(
-            snapshot.file_content(&revision, "large.txt").await?.len(),
-            PREFETCH_FILE_BYTES + 1
         );
         Ok(())
     })

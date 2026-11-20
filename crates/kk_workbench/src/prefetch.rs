@@ -1,8 +1,6 @@
 use crate::{FileInformation, Snapshot, remote::Read};
-use anyhow::{Context as _, Result};
+use anyhow::Result;
 use serde::{Deserialize, Serialize};
-
-pub const PREFETCH_FILE_BYTES: usize = 2 * 1024 * 1024;
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct FileProbe {
@@ -88,18 +86,13 @@ impl Snapshot {
         let mut information = self.file_metadata(revision, path).await?;
         let mut contents = None;
         if information.file_type.as_deref() == Some("file") {
-            let object = information
-                .object_id
-                .as_deref()
-                .context("Missing file object ID")?;
-            let size = self.repository().file_object_size(object).await?;
-            information.size = Some(size);
-            if size <= PREFETCH_FILE_BYTES as u64 {
-                let bytes = self.file_content_uncached(revision, path).await?;
-                information.contents(&bytes);
-                if !bytes.contains(&0) && std::str::from_utf8(&bytes).is_ok() {
-                    contents = Some(bytes);
-                }
+            let bytes = self.file_content_uncached(revision, path).await?;
+            information.contents(&bytes);
+            if information.pointer.is_none()
+                && !bytes.contains(&0)
+                && std::str::from_utf8(&bytes).is_ok()
+            {
+                contents = Some(bytes);
             }
         }
 

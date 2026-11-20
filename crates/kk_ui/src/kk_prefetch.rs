@@ -372,9 +372,9 @@ impl KkPanel {
         for pin in &mut self.prefetch.buffers {
             pin.bytes = pin.buffer.read(cx).len();
         }
-        self.prefetch.buffers.retain(|pin| {
-            pin.key.commit.is_open() && pin.bytes <= kk_workbench::PREFETCH_FILE_BYTES
-        });
+        self.prefetch
+            .buffers
+            .retain(|pin| pin.key.commit.is_open() && pin.bytes <= BUFFER_BYTES);
         let roots = self
             .prefetch
             .buffers
@@ -480,7 +480,7 @@ impl KkPanel {
                                     || entry.is_fifo
                                     || entry.is_external
                                     || entry.canonical_path.is_some()
-                                    || entry.size > kk_workbench::PREFETCH_FILE_BYTES as u64
+                                    || entry.size > BUFFER_BYTES as u64
                                 {
                                     return None;
                                 }
@@ -493,7 +493,21 @@ impl KkPanel {
                             .flatten();
                         if let Some(opening) = opening {
                             match opening.await {
-                                Ok(opened) => buffer = Some(opened),
+                                Ok(opened) => {
+                                    let snapshot = opened.read_with(cx, |buffer, _| {
+                                        (buffer.len() <= BUFFER_BYTES)
+                                            .then(|| (buffer.as_rope().clone(), buffer.version()))
+                                    });
+                                    if let Some((text, version)) = snapshot
+                                        && cx
+                                            .background_spawn(async move {
+                                                !text.chunks().any(|chunk| chunk.contains('\0'))
+                                            })
+                                            .await
+                                    {
+                                        buffer = Some((opened, version));
+                                    }
+                                }
                                 Err(error) => log::debug!("KK buffer prefetch failed: {error:#}"),
                             }
                         }
@@ -510,18 +524,15 @@ impl KkPanel {
 
                     this.update(cx, |panel, cx| {
                         panel.prefetch.running.remove(&task_key);
-                        if let Some(buffer) = buffer
+                        if let Some((buffer, version)) = buffer
                             && panel.prefetch.wanted.contains(&task_key)
                             && task_key.commit.is_open()
+                            && buffer.read(cx).version() == version
                         {
                             let bytes = buffer.read(cx).len();
-                            if bytes <= kk_workbench::PREFETCH_FILE_BYTES
-                                && !buffer.read(cx).text().contains('\0')
-                            {
-                                let subscription =
-                                    cx.observe(&buffer, |panel, _, cx| panel.pump_prefetch(cx));
-                                panel.prefetch.pin(task_key, buffer, bytes, subscription);
-                            }
+                            let subscription =
+                                cx.observe(&buffer, |panel, _, cx| panel.pump_prefetch(cx));
+                            panel.prefetch.pin(task_key, buffer, bytes, subscription);
                         }
 
                         panel.pump_prefetch(cx);
@@ -626,17 +637,23 @@ mod tests {
         cx: &mut TestAppContext,
     ) {
         cx.background_executor.allow_parking();
-        let (directory, revision) = cx
+        let (directory, revision, large_text) = cx
             .background_spawn(async {
                 let directory = tempfile::tempdir()?;
                 run_kk(directory.path(), &["init", "."]).await?;
+                run_kk(
+                    directory.path(),
+                    &["config", "set", "--repo", "snapshot.max-new-file-size", "0"],
+                )
+                .await?;
                 std::fs::write(directory.path().join("file.txt"), "base\n")?;
                 run_kk(directory.path(), &["new", "-m", "work"]).await?;
-                std::fs::write(directory.path().join("file.txt"), "after\n")?;
+                let large_text = format!("{}\n", "x".repeat(4095)).repeat(513);
+                std::fs::write(directory.path().join("file.txt"), &large_text)?;
                 let repository =
                     kk_workbench::Repository::open(directory.path(), Path::new("kk")).await?;
                 let revision = repository.snapshot(true).await?.exact_revision("@").await?;
-                anyhow::Ok((directory, revision))
+                anyhow::Ok((directory, revision, large_text))
             })
             .await
             .expect("repository");
@@ -649,7 +666,8 @@ mod tests {
             crate::init(cx);
         });
         let fs = FakeFs::new(cx.executor());
-        fs.insert_tree(&root, serde_json::json!({"file.txt": "after\n"}))
+        let large_size = large_text.len();
+        fs.insert_tree(&root, serde_json::json!({"file.txt": large_text}))
             .await;
         cx.update(|cx| <dyn project::Fs>::set_global(fs.clone(), cx));
         let project = Project::test(fs.clone(), [root.as_path()], cx).await;
@@ -705,7 +723,7 @@ mod tests {
                 .buffer
                 .clone()
         });
-        assert_eq!(buffer.read_with(cx, |buffer, _| buffer.text()), "after\n");
+        assert_eq!(buffer.read_with(cx, |buffer, _| buffer.len()), large_size);
         fs.insert_file(root.join("file.txt"), b"disk update\n".to_vec())
             .await;
         cx.condition(&buffer, |buffer, _| buffer.text() == "disk update\n")

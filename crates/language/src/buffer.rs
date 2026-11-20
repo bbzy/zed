@@ -598,6 +598,18 @@ pub struct Diff {
     pub edits: Vec<(Range<usize>, Arc<str>)>,
 }
 
+impl Diff {
+    fn between(old_text: &str, mut new_text: String, base_version: clock::Global) -> Self {
+        let line_ending = LineEnding::detect(&new_text);
+        LineEnding::normalize(&mut new_text);
+        Self {
+            base_version,
+            line_ending,
+            edits: text_diff(old_text, &new_text),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct DiagnosticEndpoint {
     offset: usize,
@@ -2372,16 +2384,21 @@ impl Buffer {
         let old_text = self.as_rope().clone();
         let base_version = self.version();
         cx.background_spawn(async move {
-            let old_text = old_text.to_string();
-            let mut new_text = new_text.as_ref().to_owned();
-            let line_ending = LineEnding::detect(&new_text);
-            LineEnding::normalize(&mut new_text);
-            let edits = text_diff(&old_text, &new_text);
-            Diff {
+            Diff::between(
+                &old_text.to_string(),
+                new_text.as_ref().to_owned(),
                 base_version,
-                line_ending,
-                edits,
-            }
+            )
+        })
+    }
+
+    /// Computes a diff in the background unless the new text matches the current text.
+    pub fn diff_if_changed(&self, new_text: String, cx: &App) -> Task<Option<Diff>> {
+        let old_text = self.as_rope().clone();
+        let base_version = self.version();
+        cx.background_spawn(async move {
+            let old_text = old_text.to_string();
+            (old_text != new_text).then(|| Diff::between(&old_text, new_text, base_version))
         })
     }
 

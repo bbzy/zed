@@ -132,67 +132,90 @@ impl BlameState {
         }
 
         let version = buffer.read(cx).version();
+        let buffer_text = buffer.read(cx).as_rope().clone();
         self.generation += 1;
         let generation = self.generation;
         let target = self.target.clone();
         let enabled = self.enabled;
         let executable = KkWorkbenchSettings::get_global(cx).executable_path.clone();
         let diagnostics = self.diagnostics.clone();
-        if let BlameTarget::WorkingFile { absolute, .. } = &target
-            && let Some(snapshot) = &self.snapshot
-            && let Ok(relative) = absolute.strip_prefix(snapshot.repository().root())
-            && let Some(path) = relative.to_str()
-        {
-            let query = kk_workbench::remote::Read::Annotate {
-                revision: "@".into(),
-                path: path.into(),
-            };
-            let cached = snapshot
-                .cached::<Vec<BlameLine>>(&query)
-                .map(|lines| (snapshot.clone(), lines))
-                .or_else(|| snapshot.previously_cached(&query));
-            if let Some((source, lines)) = cached
-                && let Some(bytes) =
-                    source.cached::<Vec<u8>>(&kk_workbench::remote::Read::FileContent {
-                        revision: "@".into(),
-                        path: path.into(),
-                    })
-                && let Ok(mut text) = String::from_utf8(bytes)
-            {
-                language::LineEnding::normalize(&mut text);
-                if text == buffer.read(cx).text() {
-                    self.lines = Arc::new(lines);
-                    self.snapshot = Some(source);
-                    self.path = path.into();
-                    self.annotated_snapshot = Some(buffer.read(cx).snapshot());
-                    self.stale = false;
-                }
-            }
-        }
-        let previous_repository = self
-            .snapshot
-            .as_ref()
-            .map(|snapshot| snapshot.repository().clone());
-        if let BlameTarget::Revision {
-            snapshot,
-            revision,
-            path,
-            ..
-        } = &target
-            && let Some(lines) =
-                snapshot.cached::<Vec<BlameLine>>(&kk_workbench::remote::Read::Annotate {
-                    revision: revision.clone(),
-                    path: path.clone(),
-                })
-        {
-            self.lines = Arc::new(lines);
-            self.snapshot = Some(snapshot.clone());
-            self.path = path.clone();
-            self.annotated_snapshot = Some(buffer.read(cx).snapshot());
-        }
+        let previous_snapshot = self.snapshot.clone();
         self.loading = true;
         self.error = None;
         self.task = cx.spawn(async move |this, cx| {
+            let cached = cx
+                .background_spawn({
+                    let target = target.clone();
+                    let previous_snapshot = previous_snapshot.clone();
+                    let buffer_text = buffer_text.clone();
+                    async move {
+                        use kk_workbench::remote::Read;
+
+                        match target {
+                            BlameTarget::WorkingFile { absolute, .. } => {
+                                let snapshot = previous_snapshot?;
+                                let path = absolute
+                                    .strip_prefix(snapshot.repository().root())
+                                    .ok()?
+                                    .to_str()?
+                                    .to_owned();
+                                let query = Read::Annotate {
+                                    revision: "@".into(),
+                                    path: path.clone(),
+                                };
+                                let (source, lines) = snapshot
+                                    .cached::<Vec<BlameLine>>(&query)
+                                    .map(|lines| (snapshot.clone(), lines))
+                                    .or_else(|| snapshot.previously_cached(&query))?;
+                                let bytes = source.cached::<Vec<u8>>(&Read::FileContent {
+                                    revision: "@".into(),
+                                    path: path.clone(),
+                                })?;
+                                let mut text = String::from_utf8(bytes).ok()?;
+                                language::LineEnding::normalize(&mut text);
+                                (text == buffer_text.to_string())
+                                    .then_some((source, path, lines, true))
+                            }
+                            BlameTarget::Revision {
+                                snapshot,
+                                revision,
+                                path,
+                                ..
+                            } => {
+                                let lines = snapshot.cached::<Vec<BlameLine>>(&Read::Annotate {
+                                    revision,
+                                    path: path.clone(),
+                                })?;
+                                Some((snapshot, path, lines, false))
+                            }
+                        }
+                    }
+                })
+                .await;
+            let mut previous_snapshot = previous_snapshot;
+            if let Some((source, path, lines, working_file)) = cached {
+                previous_snapshot = Some(source.clone());
+                this.update(cx, |this, cx| {
+                    let buffer = buffer.read(cx);
+                    if generation == this.generation
+                        && buffer.version() == version
+                        && !buffer.is_dirty()
+                        && source.repository().check_lifetime().is_ok()
+                    {
+                        this.lines = Arc::new(lines);
+                        this.snapshot = Some(source);
+                        this.path = path;
+                        this.annotated_snapshot = Some(buffer.snapshot());
+                        if working_file {
+                            this.stale = false;
+                        }
+                        cx.notify();
+                    }
+                })
+                .log_err();
+            }
+            let previous_repository =
+                previous_snapshot.map(|snapshot| snapshot.repository().clone());
             let result = cx
                 .background_spawn(async move {
                     let (snapshot, revision, path, historical, empty) = match target {
@@ -256,15 +279,16 @@ impl BlameState {
                     } else {
                         Vec::new()
                     };
-                    anyhow::Ok((snapshot, path, historical, text, lines))
+                    let stale = !historical && buffer_text.to_string() != text;
+                    anyhow::Ok((snapshot, path, historical.then_some(text), stale, lines))
                 })
                 .await;
             let result = async {
-                let (snapshot, path, historical, text, lines) = result?;
-                let edits = if historical {
+                let (snapshot, path, historical, stale, lines) = result?;
+                let edits = if let Some(text) = historical {
                     Some(
                         buffer
-                            .read_with(cx, |buffer, cx| buffer.diff(text.clone(), cx))
+                            .read_with(cx, |buffer, cx| buffer.diff(text, cx))
                             .await,
                     )
                 } else {
@@ -289,7 +313,7 @@ impl BlameState {
                         });
                     }
 
-                    this.stale = buffer.read(cx).text() != text;
+                    this.stale = stale;
                     this.annotated_snapshot = Some(buffer.read(cx).snapshot());
                     this.snapshot = Some(snapshot);
                     this.path = path;
@@ -1472,18 +1496,29 @@ mod tests {
                 state.snapshot = snapshot;
                 state
             });
+            let cached_while_loading = std::rc::Rc::new(std::cell::Cell::new(false));
+            let _subscription = cx.update(|cx| {
+                cx.observe(&reopened, {
+                    let cached_while_loading = cached_while_loading.clone();
+                    move |state, cx| {
+                        let state = state.read(cx);
+                        if state.loading && !state.lines.is_empty() && !state.stale {
+                            cached_while_loading.set(true);
+                        }
+                    }
+                })
+            });
             reopened
                 .update(cx, |state, cx| {
                     state.enabled = true;
                     state.load(cx);
-                    assert!(
-                        !state.lines.is_empty(),
-                        "cached annotations appear before the remote snapshot command finishes"
-                    );
-                    assert!(!state.stale);
                     std::mem::replace(&mut state.task, Task::ready(()))
                 })
                 .await;
+            assert!(
+                cached_while_loading.get(),
+                "cached annotations appear before the remote snapshot command finishes"
+            );
         }
         buffer.update(cx, |buffer, cx| {
             buffer.edit([(0..buffer.len(), "saved again\n")], None, cx);

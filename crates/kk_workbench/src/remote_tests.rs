@@ -25,16 +25,14 @@ struct ServiceTransport {
 }
 
 #[test]
-fn remote_prefetch_bounds_payload_and_primes_foreground_reads() -> Result<()> {
+fn remote_prefetch_primes_foreground_reads_for_large_text_files() -> Result<()> {
     smol::block_on(async {
         let fixture = Fixture::create()?;
         fixture.run(&["config", "set", "--repo", "snapshot.max-new-file-size", "0"])?;
         fs::write(fixture.root().join("text.txt"), "remote text\n")?;
         fs::write(fixture.root().join("binary.bin"), b"remote\0binary")?;
-        fs::write(
-            fixture.root().join("large.txt"),
-            vec![b'x'; PREFETCH_FILE_BYTES + 1],
-        )?;
+        let large_size = 2 * 1024 * 1024 + 1;
+        fs::write(fixture.root().join("large.txt"), vec![b'x'; large_size])?;
         let local = fixture.repository().await?;
         local.snapshot(true).await?;
         let transport = ServiceTransport::new(&fixture)?;
@@ -55,22 +53,35 @@ fn remote_prefetch_bounds_payload_and_primes_foreground_reads() -> Result<()> {
             }),
             Some(b"remote text\n".to_vec())
         );
-        for path in ["binary.bin", "large.txt"] {
-            let probe = snapshot.prefetch_file(&revision, path).await?;
-            assert!(probe.contents.is_none());
-            assert!(probe.information.size.is_some());
-            assert!(
-                snapshot
-                    .cached::<Vec<u8>>(&Read::FileContent {
-                        revision: revision.clone(),
-                        path: path.into(),
-                    })
-                    .is_none()
-            );
-        }
         assert_eq!(
-            snapshot.file_content(&revision, "large.txt").await?.len(),
-            PREFETCH_FILE_BYTES + 1
+            snapshot
+                .prefetch_file(&revision, "large.txt")
+                .await?
+                .contents
+                .as_ref()
+                .map(Vec::len),
+            Some(large_size)
+        );
+        assert_eq!(
+            snapshot
+                .cached::<Vec<u8>>(&Read::FileContent {
+                    revision: revision.clone(),
+                    path: "large.txt".into(),
+                })
+                .as_ref()
+                .map(Vec::len),
+            Some(large_size)
+        );
+        let binary = snapshot.prefetch_file(&revision, "binary.bin").await?;
+        assert!(binary.contents.is_none());
+        assert!(binary.information.size.is_some());
+        assert!(
+            snapshot
+                .cached::<Vec<u8>>(&Read::FileContent {
+                    revision: revision.clone(),
+                    path: "binary.bin".into(),
+                })
+                .is_none()
         );
         let lifetime = RepositoryLifetime::default();
         let closed = snapshot.with_lifetime(Some(lifetime.clone()));

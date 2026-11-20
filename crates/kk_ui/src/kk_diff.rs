@@ -482,15 +482,13 @@ impl DiffContents {
                 .unwrap_or("root()");
             snapshot.prefetch_file(parent, original_path).await?;
         } else if target.is_text() || target.information.exists == Some(false) {
-            let mut size = 0u64;
             let mut available = true;
             for parent in &revision.parent_commit_ids {
                 let probe = snapshot.prefetch_file(parent, original_path).await?;
-                size = size.saturating_add(probe.information.size.unwrap_or(0));
                 available &= probe.is_text() || probe.information.exists == Some(false);
             }
 
-            if available && size <= kk_workbench::PREFETCH_FILE_BYTES as u64 {
+            if available {
                 snapshot.merged_parent_file(commit, file).await?;
             }
         }
@@ -1070,31 +1068,28 @@ impl KkDiff {
         };
         let project = workspace.read(cx).project().clone();
         let mut restored = state.saved_tab;
-        let mut saved_buffer = state
+        let saved_buffer = state
             .saved_buffer
             .or_else(|| restored.as_mut().and_then(|saved| saved.buffer.take()));
         let existing_view = state.existing_view;
         let file_for_view = file.clone();
-        let draft = project
+        let path = identity.root.join(&file.path);
+        let draft_candidates = project
             .read(cx)
             .opened_buffers(cx)
             .into_iter()
-            .find_map(|buffer| {
+            .filter_map(|buffer| {
                 let buffer = buffer.read(cx);
-                ((buffer.is_dirty()
-                    || (buffer.encoding().name() == "UTF-8" && !buffer.text().contains('\0')))
-                    && buffer
-                        .file()
-                        .and_then(|file| file.file_system_abs_path(cx))
-                        .as_ref()
-                        == Some(&identity.root.join(&identity.path)))
-                .then(|| buffer.text().into_bytes())
+                let buffer_path = buffer.file()?.file_system_abs_path(cx)?;
+                if buffer_path != path {
+                    return None;
+                }
+
+                let dirty = buffer.is_dirty();
+                (dirty || buffer.encoding().name() == "UTF-8")
+                    .then(|| (buffer.as_rope().clone(), dirty))
             })
-            .or_else(|| {
-                saved_buffer
-                    .as_ref()
-                    .map(|buffer| buffer.text().as_bytes().to_vec())
-            });
+            .collect::<Vec<_>>();
         window.spawn(cx, async move |cx| {
             let performance = snapshot.repository().diagnostics().start(
                 "diff.open",
@@ -1105,22 +1100,25 @@ impl KkDiff {
             let result = async {
                 let _opening = snapshot.repository().begin_diff_opening().await?;
                 let snapshot_for_view = snapshot.clone();
-                let path = identity.root.join(&file.path);
                 let target_for_read = target.clone();
-                let DiffContents {
-                    base,
-                    base_revision,
-                    historical,
-                    divergent,
-                    presentation,
-                    revision,
-                } = cx
+                let (contents, mut saved_buffer) = cx
                     .background_spawn(async move {
                         let preparing = snapshot.repository().diagnostics().start(
                             "diff.prepare",
                             snapshot.repository().performance_context(),
                             serde_json::Value::Null,
                         );
+                        let draft = draft_candidates
+                            .into_iter()
+                            .find_map(|(text, dirty)| {
+                                (dirty || !text.chunks().any(|chunk| chunk.contains('\0')))
+                                    .then(|| text.to_string().into_bytes())
+                            })
+                            .or_else(|| {
+                                saved_buffer
+                                    .as_ref()
+                                    .map(|buffer| buffer.text().as_bytes().to_vec())
+                            });
                         let result = DiffContents::load(
                             &snapshot,
                             &target_for_read,
@@ -1134,9 +1132,17 @@ impl KkDiff {
                             if result.is_ok() { "completed" } else { "error" },
                             serde_json::Value::Null,
                         );
-                        result
+                        (result, saved_buffer)
                     })
-                    .await?;
+                    .await;
+                let DiffContents {
+                    base,
+                    base_revision,
+                    historical,
+                    divergent,
+                    presentation,
+                    revision,
+                } = contents?;
                 let mut target = target;
                 target.revision = revision;
                 identity.presentation = presentation;
@@ -1176,18 +1182,25 @@ impl KkDiff {
                             }
                         });
                     }
-                    let content_changed = historical.as_ref().is_some_and(|historical| {
-                        buffer.read_with(cx, |buffer, _| buffer.text() != *historical)
-                    });
-                    if content_changed && let Some(historical) = historical {
-                        let edits = buffer
-                            .read_with(cx, |buffer, cx| buffer.diff(historical, cx))
-                            .await;
+                    let edits = match historical {
+                        Some(text) => {
+                            buffer
+                                .read_with(cx, |buffer, cx| buffer.diff_if_changed(text, cx))
+                                .await
+                        }
+                        None => None,
+                    };
+                    let content_changed = edits.is_some_and(|edits| {
                         buffer.update(cx, |buffer, cx| {
+                            if buffer.version() != edits.base_version {
+                                return false;
+                            }
+
                             buffer.apply_diff(edits, cx);
                             buffer.did_save(buffer.version(), None, cx);
-                        });
-                    }
+                            true
+                        })
+                    });
 
                     existing.update(cx, |view, cx| {
                         let base_changed = view.base != base;
@@ -1879,11 +1892,8 @@ impl KkDiff {
         let presentation = self.identity.presentation;
         let live = self.has_working_copy_buffer(cx)
             || (presentation != DiffPresentation::Text && self.identity.working_copy);
-        let draft = self
-            .buffer
-            .read(cx)
-            .is_dirty()
-            .then(|| self.buffer.read(cx).text().into_bytes());
+        let buffer = self.buffer.read(cx);
+        let draft = (live && buffer.is_dirty()).then(|| buffer.as_rope().clone());
         let lifetime = snapshot.repository().lifetime().cloned();
         self.refresh_task = cx.spawn(async move |this, cx| {
             preview_task.await;
@@ -1918,6 +1928,7 @@ impl KkDiff {
                 })?;
                 let (snapshot, target, file, contents) = cx
                     .background_spawn(async move {
+                        let draft = draft.map(|text| text.to_string().into_bytes());
                         let contents = DiffContents::load(
                             &snapshot,
                             &target,
@@ -1931,14 +1942,10 @@ impl KkDiff {
                     })
                     .await?;
                 let edits = if let Some(text) = contents.historical {
-                    let edits = this.read_with(cx, |this, cx| {
-                        let buffer = this.buffer.read(cx);
-                        (buffer.text() != text).then(|| buffer.diff(text, cx))
-                    })?;
-                    match edits {
-                        Some(edits) => Some(edits.await),
-                        None => None,
-                    }
+                    this.read_with(cx, |this, cx| {
+                        this.buffer.read(cx).diff_if_changed(text, cx)
+                    })?
+                    .await
                 } else {
                     None
                 };
@@ -1963,7 +1970,7 @@ impl KkDiff {
                         || this.classification.is_some();
                     if let Some(edits) = edits {
                         this.buffer.update(cx, |buffer, cx| {
-                            if !buffer.is_dirty() {
+                            if !buffer.is_dirty() && buffer.version() == edits.base_version {
                                 buffer.apply_diff(edits, cx);
                                 buffer.did_save(buffer.version(), None, cx);
                             }
