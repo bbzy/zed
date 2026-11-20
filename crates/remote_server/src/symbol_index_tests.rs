@@ -108,6 +108,22 @@ async fn syntax_symbols_remote_navigation_references_and_completions(
         );
         assert_eq!(progress.last(), Some(&None));
     }
+    project.read_with(cx, |project, cx| {
+        let store = project.lsp_store().read(cx);
+        let (_, truncated, lines) = store.syntax_index_log_since(0);
+        assert!(!truncated);
+        assert!(
+            lines
+                .iter()
+                .any(|line| line == "Indexed remote-symbols/src/main.cpp")
+        );
+        assert!(
+            store
+                .syntax_index_status()
+                .unwrap()
+                .starts_with("Tree-sitter index complete")
+        );
+    });
     assert_eq!(definitions.len(), 1);
     definitions[0].target.buffer.read_with(cx, |buffer, _| {
         assert!(buffer.text().contains("Widget::reset"));
@@ -383,4 +399,56 @@ async fn syntax_symbols_remote_prebuild_keeps_heartbeat_and_file_requests_respon
             .syntax_index_progress()
             .is_none()
     }));
+}
+
+#[gpui::test]
+async fn syntax_symbols_remote_disconnect_finishes_progress_and_keeps_logs(
+    cx: &mut TestAppContext,
+    server_cx: &mut TestAppContext,
+) {
+    let (project, _, headless) = setup(cx, server_cx).await;
+    let build_lock = headless.read_with(server_cx, |headless, cx| {
+        headless
+            .lsp_store
+            .read(cx)
+            .syntax_index_build_lock_for_test()
+    });
+    let guard = build_lock.lock().await;
+    server_cx
+        .executor()
+        .advance_clock(std::time::Duration::from_millis(250));
+    cx.run_until_parked();
+
+    let (client, store) = project.read_with(cx, |project, _| {
+        (project.remote_client().unwrap(), project.lsp_store())
+    });
+    assert!(
+        store
+            .read_with(cx, |store, _| store.syntax_index_progress())
+            .is_some()
+    );
+    client.update(cx, |_, cx| {
+        cx.emit(remote::RemoteClientEvent::Disconnected {
+            server_not_running: false,
+        });
+    });
+    cx.run_until_parked();
+    let cursor = store.read_with(cx, |store, _| {
+        assert_eq!(store.syntax_index_progress(), None);
+        let (range, _, lines) = store.syntax_index_log_since(0);
+        assert!(lines.iter().any(|line| line.contains("indexing started")));
+        assert_eq!(
+            lines.last().map(String::as_str),
+            Some("Tree-sitter indexing interrupted by remote disconnect")
+        );
+        range.end
+    });
+
+    drop(guard);
+    cx.run_until_parked();
+    assert!(
+        store
+            .read_with(cx, |store, _| store.syntax_index_log_since(cursor).2)
+            .is_empty()
+    );
 }

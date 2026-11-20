@@ -1,3 +1,5 @@
+mod index_output;
+
 use auto_update::DismissMessage;
 use editor::Editor;
 use extension_host::{ExtensionOperation, ExtensionStore};
@@ -6,6 +8,7 @@ use gpui::{
     App, Context, Entity, EventEmitter, InteractiveElement as _, ParentElement as _, Render,
     SharedString, Styled, Task, Window, actions,
 };
+use index_output::{IndexOutput, ShowIndexLog};
 use language::{
     BinaryStatus, LanguageServerId, LanguageServerName, LanguageServerStatusUpdate, ServerHealth,
 };
@@ -36,6 +39,7 @@ actions!(
 );
 
 pub enum Event {
+    ShowIndexLog,
     ShowStatus {
         server_name: LanguageServerName,
         status: SharedString,
@@ -92,6 +96,9 @@ impl ActivityIndicator {
         window: &mut Window,
         cx: &mut Context<Workspace>,
     ) -> Entity<ActivityIndicator> {
+        workspace.register_action(|workspace, _: &ShowIndexLog, window, cx| {
+            IndexOutput::show(workspace, window, cx);
+        });
         let project = workspace.project().clone();
         let this = cx.new(|cx| {
             let fs = project.read(cx).fs().clone();
@@ -230,44 +237,49 @@ impl ActivityIndicator {
             this
         });
 
-        cx.subscribe_in(&this, window, move |_, _, event, window, cx| match event {
-            Event::ShowStatus {
-                server_name,
-                status,
-            } => {
-                let create_buffer =
-                    project.update(cx, |project, cx| project.create_buffer(None, false, cx));
-                let status = status.clone();
-                let server_name = server_name.clone();
-                cx.spawn_in(window, async move |workspace, cx| {
-                    let buffer = create_buffer.await?;
-                    buffer.update(cx, |buffer, cx| {
-                        buffer.edit(
-                            [(0..0, format!("Language server {server_name}:\n\n{status}"))],
-                            None,
-                            cx,
-                        );
-                        buffer.set_capability(language::Capability::ReadOnly, cx);
-                    });
-                    workspace.update_in(cx, |workspace, window, cx| {
-                        workspace.add_item_to_active_pane(
-                            Box::new(cx.new(|cx| {
-                                let mut editor = Editor::for_buffer(buffer, None, window, cx);
-                                editor.set_read_only(true);
-                                editor
-                            })),
-                            None,
-                            true,
-                            window,
-                            cx,
-                        );
-                    })?;
+        cx.subscribe_in(
+            &this,
+            window,
+            move |workspace, _, event, window, cx| match event {
+                Event::ShowIndexLog => IndexOutput::show(workspace, window, cx),
+                Event::ShowStatus {
+                    server_name,
+                    status,
+                } => {
+                    let create_buffer =
+                        project.update(cx, |project, cx| project.create_buffer(None, false, cx));
+                    let status = status.clone();
+                    let server_name = server_name.clone();
+                    cx.spawn_in(window, async move |workspace, cx| {
+                        let buffer = create_buffer.await?;
+                        buffer.update(cx, |buffer, cx| {
+                            buffer.edit(
+                                [(0..0, format!("Language server {server_name}:\n\n{status}"))],
+                                None,
+                                cx,
+                            );
+                            buffer.set_capability(language::Capability::ReadOnly, cx);
+                        });
+                        workspace.update_in(cx, |workspace, window, cx| {
+                            workspace.add_item_to_active_pane(
+                                Box::new(cx.new(|cx| {
+                                    let mut editor = Editor::for_buffer(buffer, None, window, cx);
+                                    editor.set_read_only(true);
+                                    editor
+                                })),
+                                None,
+                                true,
+                                window,
+                                cx,
+                            );
+                        })?;
 
-                    anyhow::Ok(())
-                })
-                .detach();
-            }
-        })
+                        anyhow::Ok(())
+                    })
+                    .detach();
+                }
+            },
+        )
         .detach();
         this
     }
@@ -408,8 +420,10 @@ impl ActivityIndicator {
             return Some(Content {
                 icon: ActivityIcon::LoadingSpinner,
                 message,
-                on_click: None,
-                tooltip_message: None,
+                on_click: Some(Arc::new(|_, _, cx| {
+                    cx.emit(Event::ShowIndexLog);
+                })),
+                tooltip_message: Some("Show Tree-sitter Index Log".to_owned()),
             });
         }
         // Show any language server has pending activity.
@@ -729,6 +743,7 @@ impl Render for ActivityIndicator {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let result = h_flex()
             .id("activity-indicator")
+            .debug_selector(|| "activity-indicator".to_owned())
             .on_action(cx.listener(Self::show_error_message))
             .on_action(cx.listener(Self::dismiss_message));
 

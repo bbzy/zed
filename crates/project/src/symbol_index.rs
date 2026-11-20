@@ -1,4 +1,5 @@
 mod archive;
+mod progress;
 
 use crate::{
     Completion, CompletionResponse, CompletionSource, LocationLink, LspStore, Project, ProjectPath,
@@ -22,6 +23,7 @@ use language::{
     symbol_index::{Document, Index, IndexFile, IndexSource, SymbolLanguage, SymbolLocation},
 };
 use parking_lot::Mutex;
+use progress::{IndexCounts, IndexProgress, SyntaxIndexActivity, display_file};
 use rpc::{AnyProtoClient, proto};
 use settings::SettingsStore;
 use sha2::{Digest as _, Sha256};
@@ -30,6 +32,7 @@ use std::{
     collections::{BTreeSet, VecDeque},
     fmt,
     io::{Read as _, Seek as _, SeekFrom},
+    ops::Range,
     path::PathBuf,
     sync::{
         Arc, Weak,
@@ -159,7 +162,7 @@ pub(super) struct SymbolIndexStore {
     disk_build: Mutex<Option<DiskBuild>>,
     remote_queries: Arc<Mutex<RemoteQueries>>,
     scans: Mutex<HashMap<worktree::WorktreeId, SymbolScan>>,
-    progress: Mutex<Option<(u64, Option<u64>)>>,
+    progress: Mutex<SyntaxIndexActivity>,
     progress_build: Mutex<Option<u64>>,
     refresh: Mutex<Option<Task<()>>>,
     refresh_pending: Arc<AtomicBool>,
@@ -1185,7 +1188,7 @@ impl LspStore {
         worktrees: &[(worktree::Snapshot, PathBuf)],
         fs: &Arc<dyn fs::Fs>,
         cx: &mut Context<Self>,
-    ) -> Vec<ScanTask> {
+    ) -> Vec<(String, ScanTask)> {
         let mut scans = self.symbol_index.scans.lock();
         scans.retain(|id, scan| {
             !scan.task.peek().is_some_and(Result::is_err)
@@ -1274,7 +1277,7 @@ impl LspStore {
                         .shared();
                 }
 
-                scan.task.clone()
+                (tree.root_name_str().to_owned(), scan.task.clone())
             })
             .collect()
     }
@@ -1532,32 +1535,57 @@ impl LspStore {
     }
 
     pub fn syntax_index_progress(&self) -> Option<(u64, Option<u64>)> {
-        *self.symbol_index.progress.lock()
+        self.symbol_index.progress.lock().progress
     }
 
-    pub(super) fn update_syntax_index_progress(
+    pub fn syntax_index_status(&self) -> Option<String> {
+        self.symbol_index.progress.lock().status.clone()
+    }
+
+    pub fn syntax_index_log_since(&self, cursor: u64) -> (Range<u64>, bool, Vec<String>) {
+        self.symbol_index.progress.lock().log_since(cursor)
+    }
+
+    pub fn clear_syntax_index_log(&self, cx: &mut Context<Self>) {
+        self.symbol_index.progress.lock().clear();
+        cx.emit(crate::LspStoreEvent::SyntaxIndexProgressChanged);
+    }
+
+    pub(super) fn syntax_index_disconnected(&self, cx: &mut Context<Self>) {
+        if self.syntax_index_progress().is_some() {
+            let message = "Tree-sitter indexing interrupted by remote disconnect".to_owned();
+            self.publish_syntax_index_progress(
+                proto::UpdateSyntaxIndexProgress {
+                    status: Some(message.clone()),
+                    log_lines: vec![message],
+                    ..Default::default()
+                },
+                true,
+                cx,
+            );
+        }
+    }
+
+    fn publish_syntax_index_progress(
         &self,
-        progress: Option<(u64, Option<u64>)>,
+        mut update: proto::UpdateSyntaxIndexProgress,
         upstream: bool,
         cx: &mut Context<Self>,
     ) {
-        let mut current = self.symbol_index.progress.lock();
-        if *current == progress {
+        if !self.symbol_index.progress.lock().apply(&update) {
             return;
         }
-        *current = progress;
-        drop(current);
+
         if !upstream && let Some((client, project_id)) = self.downstream_client() {
-            let (processed, total) = progress.unwrap_or_default();
-            client
-                .send(proto::UpdateSyntaxIndexProgress {
-                    project_id,
-                    active: progress.is_some(),
-                    processed,
-                    total,
-                })
-                .log_err();
+            update.project_id = project_id;
+            if project_id != proto::REMOTE_SERVER_PROJECT_ID {
+                update.status = None;
+                update.log_lines.clear();
+            }
+
+            client.send(update).log_err();
         }
+
         cx.emit(crate::LspStoreEvent::SyntaxIndexProgressChanged);
     }
 
@@ -1566,11 +1594,9 @@ impl LspStore {
         envelope: TypedEnvelope<proto::UpdateSyntaxIndexProgress>,
         mut cx: gpui::AsyncApp,
     ) -> Result<()> {
-        let update = envelope.payload;
         this.update(&mut cx, |store, cx| {
             if store.upstream_client().is_some() {
-                let progress = update.active.then_some((update.processed, update.total));
-                store.update_syntax_index_progress(progress, true, cx);
+                store.publish_syntax_index_progress(envelope.payload, true, cx);
             }
         });
         Ok(())
@@ -1584,7 +1610,7 @@ impl LspStore {
         languages: Arc<LanguageRegistry>,
         settings: Arc<DiskLanguageSettings>,
         mut worktrees: Vec<(worktree::Snapshot, PathBuf)>,
-        scans: Vec<ScanTask>,
+        scans: Vec<(String, ScanTask)>,
         trace: Option<SymbolQueryTrace>,
         cx: &Context<Self>,
     ) -> Shared<DiskTask> {
@@ -1617,15 +1643,16 @@ impl LspStore {
         let jobs = self.symbol_index.jobs.clone();
         let build_lock = self.symbol_index.build_lock.clone();
         let use_blocking_worker = !fs.is_fake();
-        let (progress_tx, progress_rx) = async_channel::unbounded();
+        let (progress_tx, progress_rx) = async_channel::bounded(8);
         let build_id = rand::random::<u64>();
         *self.symbol_index.progress_build.lock() = Some(build_id);
+        let superseded = self.syntax_index_progress().is_some();
         cx.spawn(async move |this, cx| {
             while let Ok(progress) = progress_rx.recv().await {
                 if this
                     .update(cx, |store, cx| {
                         if *store.symbol_index.progress_build.lock() == Some(build_id) {
-                            store.update_syntax_index_progress(Some(progress), false, cx);
+                            store.publish_syntax_index_progress(progress, false, cx);
                         }
                     })
                     .is_err()
@@ -1634,21 +1661,50 @@ impl LspStore {
                 }
             }
             this.update(cx, |store, cx| {
-                if *store.symbol_index.progress_build.lock() == Some(build_id) {
-                    store.update_syntax_index_progress(None, false, cx);
+                if *store.symbol_index.progress_build.lock() == Some(build_id)
+                    && store.syntax_index_progress().is_some()
+                {
+                    let message = "Tree-sitter indexing interrupted".to_owned();
+                    store.publish_syntax_index_progress(
+                        proto::UpdateSyntaxIndexProgress {
+                            status: Some(message.clone()),
+                            log_lines: vec![message],
+                            ..Default::default()
+                        },
+                        false,
+                        cx,
+                    );
                 }
             })
-            .ok();
+            .log_err();
         })
         .detach();
 
-        if scans.iter().any(|scan| scan.peek().is_none()) {
-            progress_tx.try_send((0, None)).ok();
-        }
-
+        let mut progress = IndexProgress::new(progress_tx);
         let snapshots = cx.spawn(async move |_, cx| {
-            for scan in scans {
-                let tree = scan.await?;
+            if superseded {
+                progress.log("Previous Tree-sitter index build superseded");
+            }
+            progress.log("Tree-sitter indexing started");
+            progress.phase("Preparing Tree-sitter index").await;
+            for (name, scan) in scans {
+                if scan.peek().is_none() {
+                    progress
+                        .phase(format!("Waiting for directory scan: {name}"))
+                        .await;
+                }
+                let tree = match scan.await {
+                    Ok(tree) => tree,
+                    Err(error) => {
+                        log::warn!("Scanning Tree-sitter project directories: {error:#}");
+                        progress
+                            .finish(format!(
+                                "Tree-sitter directory scan failed for {name}: {error:#}"
+                            ))
+                            .await;
+                        return Err(error);
+                    }
+                };
                 let snapshot = tree.read_with(cx, |tree, _| tree.snapshot());
                 if let Some((original, _)) = worktrees
                     .iter_mut()
@@ -1657,7 +1713,8 @@ impl LspStore {
                     *original = snapshot;
                 }
             }
-            Ok::<_, Arc<anyhow::Error>>(worktrees)
+            progress.phase("Preparing Tree-sitter index").await;
+            Ok::<_, Arc<anyhow::Error>>((worktrees, progress))
         });
         // Only the spawned worker can poll the build. Shared wraps its result
         // handle so that a foreground waiter cannot run the inner future.
@@ -1668,9 +1725,7 @@ impl LspStore {
             .spawn_with_priority(
                 Priority::Low,
                 async move {
-                    let worktrees = snapshots.await.inspect_err(|error| {
-                        log::warn!("Scanning Tree-sitter project directories: {error:#}");
-                    })?;
+                    let (worktrees, mut progress) = snapshots.await?;
                     let guard = build_lock.lock_owned().await;
                     let current = || {
                         let jobs = jobs.lock();
@@ -1680,6 +1735,7 @@ impl LspStore {
                             && languages.language_configuration_version() == generation.languages
                     };
                     if !current() {
+                        progress.finish("Tree-sitter indexing superseded").await;
                         return Err(Arc::new(anyhow::anyhow!(
                             "Syntax index inputs changed during the scan"
                         )));
@@ -1689,7 +1745,7 @@ impl LspStore {
                         let languages = languages.clone();
                         async move {
                             let _guard = guard;
-                            build_disk_index(
+                            let disk = build_disk_index(
                                 &*fs,
                                 &languages,
                                 &settings,
@@ -1697,34 +1753,45 @@ impl LspStore {
                                 previous.as_deref(),
                                 generation,
                                 trace.as_ref(),
-                                &progress_tx,
+                                &mut progress,
                                 &obsolete_for_worker,
                             )
-                            .await
+                            .await;
+                            (disk, progress)
                         }
                     };
-                    let disk = if use_blocking_worker {
+                    let (disk, mut progress) = if use_blocking_worker {
                         smol::unblock(move || smol::block_on(build)).await
                     } else {
                         build.await
                     };
-                    let disk = Arc::new(
-                        disk.context("Syntax index inputs changed during the scan")
-                            .map_err(Arc::new)?,
-                    );
-                    let mut jobs = jobs.lock();
-                    if jobs.generation != generation.worktree
-                        || jobs.settings_generation != generation.settings
-                        || languages.language_configuration_version() != generation.languages
-                    {
-                        return Err(Arc::new(anyhow::anyhow!(
+                    let published = disk.and_then(|disk| {
+                        let mut jobs = jobs.lock();
+                        if jobs.generation != generation.worktree
+                            || jobs.settings_generation != generation.settings
+                            || languages.language_configuration_version() != generation.languages
+                        {
+                            return None;
+                        }
+                        let disk = Arc::new(disk);
+                        let replaced = jobs.disk.replace(disk.clone());
+                        drop(jobs);
+                        drop(replaced);
+                        Some(disk)
+                    });
+                    if let Some(disk) = published {
+                        progress
+                            .complete(
+                                disk.retry_after.is_some() || !disk.failed_grammars.is_empty(),
+                            )
+                            .await;
+                        Ok(disk)
+                    } else {
+                        progress.finish("Tree-sitter indexing superseded").await;
+                        Err(Arc::new(anyhow::anyhow!(
                             "Syntax index inputs changed during the scan"
-                        )));
+                        )))
                     }
-                    let replaced = jobs.disk.replace(disk.clone());
-                    drop(jobs);
-                    drop(replaced);
-                    Ok(disk)
                 }
                 .boxed(),
             )
@@ -2389,7 +2456,7 @@ async fn build_disk_index(
     previous: Option<&DiskIndex>,
     generation: DiskGeneration,
     trace: Option<&SymbolQueryTrace>,
-    progress: &async_channel::Sender<(u64, Option<u64>)>,
+    progress: &mut IndexProgress,
     obsolete: &AtomicBool,
 ) -> Option<DiskIndex> {
     let mut supported = HashMap::default();
@@ -2411,6 +2478,7 @@ async fn build_disk_index(
             Err(error) => {
                 failed_grammars.insert(kind);
                 log::warn!("Loading {name} grammar for syntax index: {error:#}");
+                progress.log(format!("Could not load {name} grammar: {error:#}"));
             }
         }
     }
@@ -2444,17 +2512,32 @@ async fn build_disk_index(
         .sum();
     let mut scanned = 0u64;
     let mut reads = 0;
-    let mut last_progress = Instant::now();
+    progress.start_files(total).await;
     for (worktree, full_root) in worktrees {
+        let root = worktree.root_name_str();
+        let absolute_root: &std::path::Path = worktree.abs_path().as_ref();
+        let relative_error = |error: &anyhow::Error| {
+            format!("{error:#}").replace(absolute_root.to_string_lossy().as_ref(), root)
+        };
+        let mut counts = IndexCounts::default();
+        progress.start_worktree(root).await;
         if obsolete.load(Ordering::Relaxed) {
             return None;
         }
 
         let archive = if !fs.is_fake() && worktree.root_entry().is_some_and(|entry| entry.is_dir())
         {
-            ArchiveDirectory::open(worktree.abs_path().as_ref())
-                .log_err()
-                .map(Arc::new)
+            match ArchiveDirectory::open(absolute_root) {
+                Ok(archive) => Some(Arc::new(archive)),
+                Err(error) => {
+                    log::warn!("Opening Tree-sitter symbol archive: {error:#}");
+                    progress.log(format!(
+                        "Could not open index cache for {root}: {}",
+                        relative_error(&error)
+                    ));
+                    None
+                }
+            }
         } else {
             None
         };
@@ -2466,14 +2549,35 @@ async fn build_disk_index(
                     {
                         archive.copy_repairs(old);
                     }
-                    let manifest = archive.manifest().log_err();
-                    archive
-                        .reuse_or_collect(manifest.as_ref())
-                        .log_err()
-                        .map(|()| (archive, guard, manifest))
+                    let manifest = match archive.manifest() {
+                        Ok(manifest) => Some(manifest),
+                        Err(error) => {
+                            log::debug!("Reading Tree-sitter symbol archive: {error:#}");
+                            progress.log(format!(
+                                "Could not reuse index cache for {root}: {}",
+                                relative_error(&error)
+                            ));
+                            None
+                        }
+                    };
+                    match archive.reuse_or_collect(manifest.as_ref()) {
+                        Ok(()) => Some((archive, guard, manifest)),
+                        Err(error) => {
+                            log::warn!("Preparing Tree-sitter symbol archive: {error:#}");
+                            progress.log(format!(
+                                "Could not prepare index cache for {root}: {}",
+                                relative_error(&error)
+                            ));
+                            None
+                        }
+                    }
                 }
                 Err(error) => {
                     log::warn!("Locking Tree-sitter symbol archive: {error:#}");
+                    progress.log(format!(
+                        "Could not lock index cache for {root}: {}",
+                        relative_error(&error)
+                    ));
                     None
                 }
             }
@@ -2493,13 +2597,11 @@ async fn build_disk_index(
             }
             scanned += 1;
             if scanned.is_multiple_of(64) {
-                if reads > 0 && last_progress.elapsed() >= Duration::from_millis(100) {
-                    progress.try_send((scanned - 1, Some(total))).ok();
-                    last_progress = Instant::now();
-                }
+                progress.periodic(scanned - 1, root, None).await;
                 smol::future::yield_now().await;
             }
             if entry.is_external || entry.is_private || entry.is_fifo {
+                counts.skipped += 1;
                 continue;
             }
 
@@ -2523,15 +2625,23 @@ async fn build_disk_index(
                 .filter(|cached| cached.matches(entry) && storage.is_none());
             let document = if let (Some(archive), Some(record)) = (storage, archived) {
                 manifest.files.insert(relative.to_owned(), record.clone());
+                if record.document.is_some() {
+                    counts.disk += 1;
+                } else {
+                    counts.skipped += 1;
+                }
                 record.document.as_ref().map(|record| {
                     DiskDocument::Archived(archive.clone(), Arc::new(record.for_queries()))
                 })
             } else if let Some(cached) = cached {
+                if cached.document.is_some() {
+                    counts.memory += 1;
+                } else {
+                    counts.skipped += 1;
+                }
                 cached.document.clone()
             } else {
-                if reads == 0 {
-                    progress.try_send((scanned - 1, Some(total))).ok();
-                }
+                progress.periodic(scanned - 1, root, Some(relative)).await;
                 reads += 1;
                 match read_disk_document(
                     fs, languages, &supported, settings, &path, worktree, full_root,
@@ -2539,7 +2649,8 @@ async fn build_disk_index(
                 .await
                 {
                     Ok(document) => {
-                        if let (Some(archive), Some(stamp)) = (storage, stamp) {
+                        let indexed = document.is_some();
+                        let document = if let (Some(archive), Some(stamp)) = (storage, stamp) {
                             let absolute_path = worktree.absolutize(&path.path);
                             let current_stamp = fs
                                 .metadata(&absolute_path)
@@ -2555,6 +2666,11 @@ async fn build_disk_index(
                                 });
                             if current_stamp.as_ref() != Some(&stamp) {
                                 retry_needed = true;
+                                counts.failed += 1;
+                                progress.log(format!(
+                                    "Failed {}: file changed during indexing",
+                                    display_file(root, relative)
+                                ));
                                 if let Some(document) = document {
                                     failed_files.insert(path, document.language);
                                 }
@@ -2583,16 +2699,33 @@ async fn build_disk_index(
                                 }
                                 Err(error) => {
                                     log::warn!("Writing symbol index for {path:?}: {error:#}");
+                                    progress.log(format!(
+                                        "Could not save index for {}; using memory: {}",
+                                        display_file(root, relative),
+                                        relative_error(&error)
+                                    ));
                                     retry_needed = true;
                                     document.map(DiskDocument::Memory)
                                 }
                             }
                         } else {
                             document.map(DiskDocument::Memory)
+                        };
+                        if indexed {
+                            counts.indexed += 1;
+                            progress.log(format!("Indexed {}", display_file(root, relative)));
+                        } else {
+                            counts.skipped += 1;
                         }
+                        document
                     }
                     Err(error) => {
                         log::warn!("Indexing {path:?}: {error:#}");
+                        counts.failed += 1;
+                        progress.log(format!(
+                            "Failed {root}/{relative}: {}",
+                            relative_error(&error)
+                        ));
                         retry_needed = true;
                         let (full_path, absolute_path) = disk_paths(&path, worktree, full_root);
                         let language = previous
@@ -2632,14 +2765,22 @@ async fn build_disk_index(
             if obsolete.load(Ordering::Relaxed) {
                 return None;
             }
-            let published = archive.store_manifest(manifest, old_manifest);
-            if let Some(mut manifest) = published.log_err() {
-                manifest.files.clear();
-                archives.insert(worktree.id(), (archive.clone(), manifest));
-            } else {
-                retry_needed = true;
+            match archive.store_manifest(manifest, old_manifest) {
+                Ok(mut manifest) => {
+                    manifest.files.clear();
+                    archives.insert(worktree.id(), (archive.clone(), manifest));
+                }
+                Err(error) => {
+                    log::warn!("Saving Tree-sitter symbol archive: {error:#}");
+                    progress.log(format!(
+                        "Could not save index for {root}: {}",
+                        relative_error(&error)
+                    ));
+                    retry_needed = true;
+                }
             }
         }
+        progress.finish_worktree(scanned, root, counts).await;
     }
     log::debug!(
         "Tree-sitter index ready: scanned={scanned} reads={reads} retained={}",

@@ -11,7 +11,6 @@ workspace = true
 [lib]
 path = "src/activity_indicator.rs"
 doctest = false
-test = false
 
 [features]
 test-support = []
@@ -27,6 +26,7 @@ gpui.workspace = true
 language.workspace = true
 project.workspace = true
 proto.workspace = true
+search.workspace = true
 smallvec.workspace = true
 ui.workspace = true
 util.workspace = true
@@ -34,4 +34,10 @@ workspace.workspace = true
 
 [dev-dependencies]
 editor = { workspace = true, features = ["test-support"] }
-
+gpui = { workspace = true, features = ["test-support"] }
+project = { workspace = true, features = ["test-support"] }
+serde_json.workspace = true
+settings.workspace = true
+theme.workspace = true
+theme_settings.workspace = true
+workspace = { workspace = true, features = ["test-support"] }

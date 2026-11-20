@@ -366,6 +366,24 @@ async fn syntax_index_reuses_disk_documents_and_refreshes_changed_files(cx: &mut
         })
     };
     let first = disk(cx);
+    cx.run_until_parked();
+    let lsp_store = project.read_with(cx, |project, _| project.lsp_store());
+    let cursor = lsp_store.read_with(cx, |store, _| {
+        let (range, _, lines) = store.syntax_index_log_since(0);
+        assert!(lines.iter().any(|line| line == "Indexed symbols/main.cpp"));
+        assert!(
+            lines
+                .iter()
+                .any(|line| line == "Indexed symbols/widget.hpp")
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.contains("0 disk reused, 0 memory reused, 2 indexed"))
+        );
+        assert_eq!(store.syntax_index_progress(), None);
+        range.end
+    });
     cx.update(|cx| {
         SettingsStore::update_global(cx, |store, cx| {
             store.set_user_settings(r#"{"tab_size": 8}"#, cx).unwrap();
@@ -383,6 +401,21 @@ async fn syntax_index_reuses_disk_documents_and_refreshes_changed_files(cx: &mut
     cx.run_until_parked();
     assert!(query(cx).await.unwrap().is_none());
     let next = disk(cx);
+    cx.run_until_parked();
+    lsp_store.read_with(cx, |store, _| {
+        let (_, _, lines) = store.syntax_index_log_since(cursor);
+        assert!(!lines.iter().any(|line| line == "Indexed symbols/main.cpp"));
+        assert!(
+            lines
+                .iter()
+                .any(|line| line == "Indexed symbols/widget.hpp")
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.contains("0 disk reused, 1 memory reused, 1 indexed"))
+        );
+    });
     assert!(!Arc::ptr_eq(&first, &next));
     let before = first
         .entries
@@ -550,7 +583,7 @@ async fn syntax_index_retries_files_after_a_failed_read(cx: &mut TestAppContext)
         None,
         generation,
         None,
-        &async_channel::unbounded().0,
+        &mut IndexProgress::new(async_channel::unbounded().0),
         &AtomicBool::new(false),
     )
     .await
@@ -569,6 +602,7 @@ async fn syntax_index_retries_files_after_a_failed_read(cx: &mut TestAppContext)
         .await
         .unwrap();
 
+    let (progress_tx, progress_rx) = async_channel::unbounded();
     for _ in 0..2 {
         disk = build_disk_index(
             fs.as_ref(),
@@ -578,7 +612,7 @@ async fn syntax_index_retries_files_after_a_failed_read(cx: &mut TestAppContext)
             Some(&disk),
             generation,
             None,
-            &async_channel::unbounded().0,
+            &mut IndexProgress::new(progress_tx.clone()),
             &AtomicBool::new(false),
         )
         .await
@@ -597,7 +631,7 @@ async fn syntax_index_retries_files_after_a_failed_read(cx: &mut TestAppContext)
         Some(&disk),
         generation,
         None,
-        &async_channel::unbounded().0,
+        &mut IndexProgress::new(progress_tx.clone()),
         &AtomicBool::new(false),
     )
     .await
@@ -605,6 +639,17 @@ async fn syntax_index_retries_files_after_a_failed_read(cx: &mut TestAppContext)
     assert!(recovered.retry_after.is_none());
     assert!(recovered.failed_files.is_empty());
     assert!(recovered.entries.get(&path).unwrap().document.is_some());
+    let logs: Vec<_> = std::iter::from_fn(|| progress_rx.try_recv().ok())
+        .flat_map(|update| update.log_lines)
+        .collect();
+    assert!(
+        logs.iter()
+            .any(|line| line.starts_with("Failed symbols/marked.data:"))
+    );
+    assert!(
+        logs.iter()
+            .any(|line| line == "Indexed symbols/marked.data")
+    );
 }
 
 #[gpui::test]
@@ -1068,6 +1113,19 @@ async fn syntax_index_uses_rkyv_postings_for_definitions_and_references(cx: &mut
     let warm = scheduled_prebuild(&reopened, cx).await.unwrap();
     assert_eq!(warm.source_reads, 0);
     assert!(!warm.archives.is_empty());
+    cx.run_until_parked();
+    reopened.read_with(cx, |project, cx| {
+        let store = project.lsp_store.read(cx);
+        let (_, truncated, lines) = store.syntax_index_log_since(0);
+        assert!(!truncated);
+        assert!(!lines.iter().any(|line| line.starts_with("Indexed ")));
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.contains("35 disk reused, 0 memory reused, 0 indexed"))
+        );
+        assert_eq!(store.syntax_index_progress(), None);
+    });
 }
 
 #[test]

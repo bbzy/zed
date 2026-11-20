@@ -1,18 +1,18 @@
 use super::kk_panel::ShowOutput;
+#[cfg(test)]
 use editor::Editor;
 use futures::{FutureExt as _, future::Shared};
 use gpui::{
     Action, Anchor, App, AppContext as _, Context, Entity, EventEmitter, FocusHandle, Focusable,
-    KeyContext, Pixels, Task, Window,
+    Pixels, Task, WeakEntity, Window,
 };
 use kk_workbench::Diagnostics;
-use language::{Buffer, Capability};
-use multi_buffer::MultiBuffer;
-use search::{BufferSearchBar, buffer_search::DivRegistrar};
+#[cfg(test)]
+use language::Buffer;
+use search::output_view::{OutputEvent, OutputView};
 use serde_json::Value;
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use ui::{ContextMenu, IconButton, IconPosition, Indicator, PopoverMenu, Tooltip, prelude::*};
-use workspace::ToolbarItemView as _;
 use workspace::dock::{DockPosition, Panel, PanelEvent};
 
 #[derive(Clone, Copy)]
@@ -191,10 +191,7 @@ fn append_logfmt_field(output: &mut String, key: &str, value: &Value) -> Option<
 pub(super) struct KkOutput {
     diagnostics: Diagnostics,
     categories: Vec<String>,
-    buffer: Entity<Buffer>,
-    editor: Entity<Editor>,
-    search_bar: Entity<BufferSearchBar>,
-    focus: FocusHandle,
+    view: Entity<OutputView>,
     position: DockPosition,
     cursor: (usize, usize),
     start_cursor: (usize, usize),
@@ -212,32 +209,23 @@ impl KkOutput {
         let diagnostics = Diagnostics::default();
         diagnostics.configure(categories);
         let updates = diagnostics.subscribe();
-        let buffer = cx.new(|cx| {
-            let mut buffer = Buffer::local("", cx);
-            buffer.set_capability(Capability::ReadOnly, cx);
-            buffer
+        let output = cx.weak_entity();
+        let view = cx.new(|cx| {
+            let mut view = OutputView::new("KK Workbench Output", "KKWorkbenchOutput", window, cx);
+            view.set_controls(move |cx| {
+                Self::render_filter_menu(output.clone(), cx).into_any_element()
+            });
+            view
         });
-        let multibuffer = cx.new(|cx| MultiBuffer::singleton(buffer.clone(), cx));
-        let editor = cx.new(|cx| {
-            let mut editor = Editor::for_multibuffer(multibuffer, None, window, cx);
-            editor.set_read_only(true);
-            editor.set_should_serialize(false, cx);
-            editor
-        });
-        let search_bar = cx.new(|cx| {
-            let mut search_bar = BufferSearchBar::new(None, window, cx);
-            search_bar.set_active_pane_item(Some(&editor), window, cx);
-            search_bar
-        });
-        cx.observe(&search_bar, |_, _, cx| cx.notify()).detach();
-        cx.observe(&editor, |_, _, cx| cx.notify()).detach();
+        cx.subscribe(&view, |this, _, event, cx| match event {
+            OutputEvent::Clear => this.clear(cx),
+            OutputEvent::Close => cx.emit(PanelEvent::Close),
+        })
+        .detach();
         Self {
             diagnostics,
             categories: categories.to_vec(),
-            buffer,
-            editor,
-            search_bar,
-            focus: cx.focus_handle(),
+            view,
             position: DockPosition::Bottom,
             cursor: (0, 0),
             start_cursor: (0, 0),
@@ -348,9 +336,7 @@ impl KkOutput {
         let (cursor, text, more) = self.diagnostics.read_batch(self.cursor, 64 * 1024);
         let text = self.stream.render(&text, self.selected_categories);
         if !text.is_empty() {
-            self.buffer.update(cx, |buffer, cx| {
-                buffer.append(text, cx);
-            });
+            self.view.update(cx, |view, cx| view.append(text, cx));
         }
 
         self.cursor = cursor;
@@ -365,7 +351,9 @@ impl KkOutput {
         self.selected_categories = selected;
         self.cursor = self.start_cursor;
         self.stream = OutputStream::default();
-        self.buffer.update(cx, |buffer, cx| buffer.set_text("", cx));
+        self.view
+            .update(cx, |view, cx| view.replace(String::new(), cx));
+        self.view.update(cx, |_, cx| cx.notify());
         self.replay = cx.spawn(async move |this, cx| {
             loop {
                 match this.update(cx, |this, cx| this.synchronize(cx)) {
@@ -377,15 +365,15 @@ impl KkOutput {
         cx.notify();
     }
 
-    fn render_filter_menu(&self, cx: &Context<Self>) -> PopoverMenu<ContextMenu> {
-        let output = cx.entity().downgrade();
+    fn render_filter_menu(output: WeakEntity<Self>, cx: &App) -> PopoverMenu<ContextMenu> {
+        let filtered = output
+            .upgrade()
+            .is_some_and(|output| output.read(cx).selected_categories != OutputCategory::ALL_MASK);
         PopoverMenu::new("output-filter")
             .anchor(Anchor::TopRight)
             .trigger_with_tooltip(
-                IconButton::new("output-filter-trigger", IconName::Filter).when(
-                    self.selected_categories != OutputCategory::ALL_MASK,
-                    |button| button.indicator(Indicator::dot()),
-                ),
+                IconButton::new("output-filter-trigger", IconName::Filter)
+                    .when(filtered, |button| button.indicator(Indicator::dot())),
                 Tooltip::text("Filter Output"),
             )
             .menu(move |window, cx| {
@@ -430,15 +418,14 @@ impl KkOutput {
         self.cursor = self.diagnostics.end_cursor();
         self.start_cursor = self.cursor;
         self.stream = OutputStream::default();
-        self.buffer.update(cx, |buffer, cx| {
-            buffer.set_text("", cx);
-        });
+        self.view
+            .update(cx, |view, cx| view.replace(String::new(), cx));
     }
 }
 
 impl Focusable for KkOutput {
-    fn focus_handle(&self, _: &App) -> FocusHandle {
-        self.focus.clone()
+    fn focus_handle(&self, cx: &App) -> FocusHandle {
+        self.view.focus_handle(cx)
     }
 }
 
@@ -452,7 +439,7 @@ impl Panel for KkOutput {
         "KKWorkbenchOutput"
     }
     fn activation_focus_handle(&self, cx: &App) -> FocusHandle {
-        self.editor.focus_handle(cx)
+        self.view.read(cx).editor().focus_handle(cx)
     }
     fn position(&self, _: &Window, _: &App) -> DockPosition {
         self.position
@@ -482,82 +469,8 @@ impl Panel for KkOutput {
 }
 
 impl Render for KkOutput {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let mut key_context = KeyContext::new_with_defaults(cx.platform_info().os);
-        key_context.add("KKWorkbenchOutput");
-        self.search_bar
-            .read(cx)
-            .contribute_context(&mut key_context, cx);
-        let mut registrar =
-            DivRegistrar::new(|this: &Self, _, _| Some(this.search_bar.clone()), cx);
-        BufferSearchBar::register(&mut registrar);
-
-        registrar
-            .into_div()
-            .flex()
-            .flex_col()
-            .id("kk-output")
-            .key_context(key_context)
-            .track_focus(&self.focus)
-            .size_full()
-            .child(
-                h_flex()
-                    .justify_between()
-                    .px_2()
-                    .py_1()
-                    .child(Label::new("KK Workbench Output"))
-                    .child(
-                        h_flex()
-                            .child(
-                                IconButton::new("wrap-output", IconName::TextWrap)
-                                    .toggle_state(!matches!(
-                                        self.editor.read(cx).soft_wrap_mode(cx),
-                                        editor::SoftWrap::None
-                                    ))
-                                    .tooltip(Tooltip::text("Toggle Soft Wrap"))
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.editor.update(cx, |editor, cx| {
-                                            editor.toggle_soft_wrap(
-                                                &editor::actions::ToggleSoftWrap,
-                                                window,
-                                                cx,
-                                            );
-                                        });
-                                    })),
-                            )
-                            .child(
-                                IconButton::new("search-output", IconName::MagnifyingGlass)
-                                    .tooltip(Tooltip::text("Search Output"))
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.search_bar.update(cx, |search_bar, cx| {
-                                            search_bar.deploy(
-                                                &search::buffer_search::Deploy::find(),
-                                                None,
-                                                window,
-                                                cx,
-                                            );
-                                        });
-                                    })),
-                            )
-                            .child(self.render_filter_menu(cx))
-                            .child(
-                                IconButton::new("clear-output", IconName::Trash)
-                                    .tooltip(Tooltip::text("Clear Output"))
-                                    .on_click(cx.listener(|this, _, _, cx| this.clear(cx))),
-                            )
-                            .child(
-                                IconButton::new("close-output", IconName::Close)
-                                    .tooltip(Tooltip::text("Close Output"))
-                                    .on_click(
-                                        cx.listener(|_, _, _, cx| cx.emit(PanelEvent::Close)),
-                                    ),
-                            ),
-                    ),
-            )
-            .when(!self.search_bar.read(cx).is_dismissed(), |this| {
-                this.child(self.search_bar.clone())
-            })
-            .child(div().flex_1().min_h_0().child(self.editor.clone()))
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        self.view.clone()
     }
 }
 
@@ -674,11 +587,11 @@ mod tests {
             cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
         let workspace = multi_workspace.read_with(cx, |view, _| view.workspace().clone());
         let output = cx.update(|window, cx| cx.new(|cx| KkOutput::new(&[], window, cx)));
-        let (diagnostics, editor, buffer) = output.read_with(cx, |output, _| {
+        let (diagnostics, editor, buffer) = output.read_with(cx, |output, cx| {
             (
                 output.diagnostics.clone(),
-                output.editor.clone(),
-                output.buffer.clone(),
+                output.view.read(cx).editor().clone(),
+                output.view.read(cx).buffer().clone(),
             )
         });
         workspace.update_in(cx, |workspace, window, cx| {
@@ -799,13 +712,13 @@ mod tests {
             assert_eq!(output.selected_categories, OutputCategory::ALL_MASK);
             assert_eq!(
                 !matches!(
-                    output.editor.read(cx).soft_wrap_mode(cx),
+                    output.view.read(cx).editor().read(cx).soft_wrap_mode(cx),
                     editor::SoftWrap::None
                 ),
                 initially_wrapped
             );
-            assert!(output.editor.read(cx).read_only(cx));
-            assert!(!output.buffer.read(cx).is_dirty());
+            assert!(output.view.read(cx).editor().read(cx).read_only(cx));
+            assert!(!output.view.read(cx).buffer().read(cx).is_dirty());
         });
     }
 
@@ -852,8 +765,8 @@ mod tests {
         });
         cx.run_until_parked();
         let pane = workspace.read_with(cx, |workspace, _| workspace.active_pane().clone());
-        let editor = output.read_with(cx, |output, _| output.editor.clone());
-        let buffer = output.read_with(cx, |output, _| output.buffer.clone());
+        let editor = output.read_with(cx, |output, cx| output.view.read(cx).editor().clone());
+        let buffer = output.read_with(cx, |output, cx| output.view.read(cx).buffer().clone());
         pane.read_with(cx, |pane, _| assert_eq!(pane.items_len(), 1));
         cx.update(|window, cx| {
             assert!(editor.read(cx).read_only(cx));
@@ -955,11 +868,11 @@ mod tests {
             cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
         let workspace = multi_workspace.read_with(cx, |view, _| view.workspace().clone());
         let output = cx.update(|window, cx| cx.new(|cx| KkOutput::new(&[], window, cx)));
-        let (diagnostics, editor, search_bar) = output.read_with(cx, |output, _| {
+        let (diagnostics, editor, search_bar) = output.read_with(cx, |output, cx| {
             (
                 output.diagnostics.clone(),
-                output.editor.clone(),
-                output.search_bar.clone(),
+                output.view.read(cx).editor().clone(),
+                output.view.read(cx).search_bar().clone(),
             )
         });
         let central_editor = cx.update(|window, cx| {

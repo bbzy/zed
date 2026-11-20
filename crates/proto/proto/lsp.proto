@@ -9,6 +9,8 @@ message UpdateSyntaxIndexProgress {
   bool active = 2;
   uint64 processed = 3;
   optional uint64 total = 4;
+  optional string status = 5;
+  repeated string log_lines = 6;
 }
 
 message CancelSyntaxSymbols {

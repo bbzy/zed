@@ -10166,7 +10166,7 @@ impl LspStore {
     }
 
     pub fn disconnected_from_ssh_remote(&mut self, cx: &mut Context<Self>) {
-        self.update_syntax_index_progress(None, true, cx);
+        self.syntax_index_disconnected(cx);
         if let LspStoreMode::Remote(RemoteLspStore {
             upstream_client, ..
         }) = &mut self.mode
