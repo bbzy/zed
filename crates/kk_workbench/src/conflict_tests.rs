@@ -38,6 +38,49 @@ pub(super) fn conflict_fixture(
 }
 
 #[test]
+fn absorb_conflict_identifies_both_sides() -> Result<()> {
+    smol::block_on(async {
+        let fixture = Fixture::create()?;
+        let path = "file.txt";
+        fixture.run(&["describe", "-m", "destination"])?;
+        fs::write(fixture.root().join(path), "1a\n")?;
+        fixture.run(&["new", "-m", "intermediate"])?;
+        fs::write(fixture.root().join(path), "2a\n1a\n2b\n")?;
+        fixture.run(&["new", "-m", "source"])?;
+        fs::write(fixture.root().join(path), "2a\n1A\n2b\n")?;
+
+        let repository = fixture.repository().await?;
+        let before = repository.snapshot(true).await?;
+        let destination = before.exact_revision("@--").await?;
+        let source = before.exact_revision("@").await?;
+        fixture.run(&["absorb"])?;
+
+        let after = repository.snapshot(true).await?;
+        let conflict = after.file_conflict(&destination.revset(), path).await?;
+        let sides = conflict.inputs.iter().filter(|input| input.role == Side);
+        assert_eq!(sides.clone().count(), 2);
+        for (input, (revision, role)) in sides.zip([
+            (&destination, "absorb destination"),
+            (&source, "absorbed changes"),
+        ]) {
+            let actual = input.source.as_ref().context("missing absorb source")?;
+            assert_eq!(actual.change_id, revision.full_change_id);
+            assert_eq!(actual.commit_id, revision.full_commit_id);
+            assert_eq!(actual.role.as_deref(), Some(role));
+            let title = input.title(1);
+            let display_id = actual
+                .display_change_id
+                .as_deref()
+                .context("display change ID")?;
+            assert!(title.starts_with(display_id), "{title}");
+            assert!(title.ends_with(&format!("({role})")), "{title}");
+        }
+
+        Ok(())
+    })
+}
+
+#[test]
 fn conflict_restoration_preserves_other_paths_and_rejects_external_edits() -> Result<()> {
     smol::block_on(async {
         for deleted in [false, true] {

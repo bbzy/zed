@@ -453,7 +453,10 @@ impl Snapshot {
             }) else {
                 continue;
             };
-            let mut words = label.split_whitespace();
+            let absorbed_source = label
+                .strip_prefix("absorbed changes (from ")
+                .and_then(|source| source.strip_suffix(')'));
+            let mut words = absorbed_source.unwrap_or(label).split_whitespace();
             let (Some(change_id), Some(commit_id)) = (words.next(), words.next()) else {
                 continue;
             };
@@ -467,14 +470,19 @@ impl Snapshot {
                 continue;
             }
 
-            let role = [
-                "rebase destination",
-                "rebased revision",
-                "parents of rebased revision",
-            ]
-            .into_iter()
-            .find(|role| label.contains(&format!("({role})")))
-            .map(str::to_owned);
+            let role = if absorbed_source.is_some() {
+                Some("absorbed changes")
+            } else if label.ends_with(" (absorb destination)") {
+                Some("absorb destination")
+            } else {
+                [
+                    "rebase destination",
+                    "rebased revision",
+                    "parents of rebased revision",
+                ]
+                .into_iter()
+                .find(|role| label.contains(&format!("({role})")))
+            };
             let mut source = ConflictSource {
                 change_id: change_id.into(),
                 display_change_id: None,
@@ -482,7 +490,7 @@ impl Snapshot {
                 commit_id: commit_id.into(),
                 description: String::new(),
                 bookmarks: Vec::new(),
-                role,
+                role: role.map(str::to_owned),
                 details_incomplete: true,
             };
             let details = async {
