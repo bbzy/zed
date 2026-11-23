@@ -405,6 +405,17 @@ pub(super) fn file_status(file: &ChangedFile) -> buffer_diff::FileStatus {
 }
 
 impl editor::Addon for DiffAddon {
+    fn diff_definition_source(
+        &self,
+        buffer_id: language::BufferId,
+        cx: &App,
+    ) -> Option<project::DiffDefinitionSource> {
+        self.0
+            .upgrade()?
+            .read(cx)
+            .diff_definition_source(buffer_id, cx)
+    }
+
     fn override_status_for_buffer_id(
         &self,
         _: language::BufferId,
@@ -876,6 +887,41 @@ impl KkDiff {
     }
     pub(super) fn target(&self) -> &DiffTarget {
         &self.target
+    }
+
+    pub(super) fn diff_definition_source(
+        &self,
+        buffer_id: language::BufferId,
+        cx: &App,
+    ) -> Option<project::DiffDefinitionSource> {
+        use project::DiffDefinitionSide;
+
+        if self.identity.presentation != DiffPresentation::Text {
+            return None;
+        }
+
+        let (side, path) = if self.diff.read(cx).base_text_buffer().read(cx).remote_id()
+            == buffer_id
+        {
+            (
+                DiffDefinitionSide::Base,
+                self.file.renamed_from.as_deref().unwrap_or(&self.file.path),
+            )
+        } else if self.buffer.read(cx).remote_id() == buffer_id && !self.has_working_copy_buffer(cx)
+        {
+            (DiffDefinitionSide::Historical, self.file.path.as_str())
+        } else {
+            return None;
+        };
+
+        let path = self.workspace.upgrade().and_then(|workspace| {
+            workspace
+                .read(cx)
+                .project()
+                .read(cx)
+                .find_project_path(self.identity.root.join(path), cx)
+        });
+        Some(project::DiffDefinitionSource { side, path })
     }
 
     fn has_working_copy_buffer(&self, cx: &App) -> bool {
@@ -4091,6 +4137,20 @@ mod tests {
                 view.diff.read(cx).base_text_buffer().clone(),
                 view.editor.clone(),
             )
+        });
+        view.read_with(cx, |view, cx| {
+            let source = view
+                .diff_definition_source(base_buffer.read(cx).remote_id(), cx)
+                .expect("base side symbol source");
+            assert_eq!(source.side, project::DiffDefinitionSide::Base);
+            assert_eq!(
+                source.path.expect("project path").path.as_unix_str(),
+                "submodule.rs"
+            );
+            assert!(
+                view.diff_definition_source(buffer.read(cx).remote_id(), cx)
+                    .is_none()
+            );
         });
         assert!(buffer.read_with(cx, |buffer, _| buffer.language().is_none()));
         let (first_change, cursor_row) = editor.update_in(cx, |editor, window, cx| {

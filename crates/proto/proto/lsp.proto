@@ -3,6 +3,7 @@ package zed.messages;
 
 import "buffer.proto";
 import "core.proto";
+import "worktree.proto";
 
 message UpdateSyntaxIndexProgress {
   uint64 project_id = 1;
@@ -25,6 +26,7 @@ message GetSyntaxSymbols {
   repeated VectorClockEntry version = 4;
   Kind kind = 5;
   string trace_id = 6;
+  optional SyntaxDefinitionSource definition_source = 7;
 
   enum Kind {
     Definition = 0;
@@ -34,12 +36,26 @@ message GetSyntaxSymbols {
   }
 }
 
+message SyntaxDefinitionSource {
+  ProjectPath path = 1;
+  string language = 2;
+  string text = 3;
+  uint64 byte_offset = 4;
+  string side = 5;
+}
+
+message SyntaxDefinitionRange {
+  uint64 start = 1;
+  uint64 end = 2;
+}
+
 message GetSyntaxSymbolsResponse {
   GetDefinitionResponse definitions = 1;
   GetDeclarationResponse declarations = 2;
   GetReferencesResponse references = 3;
   GetCompletionsResponse completions = 4;
   repeated string completion_labels = 5;
+  repeated SyntaxDefinitionRange source_definitions = 6;
 }
 
 message GetDefinition {

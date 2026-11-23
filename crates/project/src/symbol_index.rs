@@ -18,7 +18,8 @@ use futures::{
 };
 use gpui::{App, AppContext as _, Context, Entity, FutureExt as _, Global, Priority, Task};
 use language::{
-    Buffer, BufferSnapshot, CodeLabel, Language, LanguageRegistry, Location, ToPointUtf16,
+    Buffer, BufferSnapshot, CodeLabel, Language, LanguageRegistry, Location, ToOffset,
+    ToPointUtf16,
     language_settings::AllLanguageSettings,
     symbol_index::{Document, Index, IndexFile, IndexSource, SymbolLanguage, SymbolLocation},
 };
@@ -41,6 +42,32 @@ use std::{
     time::{Duration, Instant},
 };
 use util::{ResultExt as _, rel_path::RelPath};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DiffDefinitionSide {
+    Base,
+    Historical,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DiffDefinitionSource {
+    pub side: DiffDefinitionSide,
+    pub path: Option<ProjectPath>,
+}
+
+enum SymbolQuerySource {
+    Buffer,
+    Diff(Option<ProjectPath>),
+}
+
+impl DiffDefinitionSide {
+    fn name(&self) -> &'static str {
+        match self {
+            Self::Base => "base",
+            Self::Historical => "historical",
+        }
+    }
+}
 
 #[derive(Clone)]
 pub(super) struct SymbolQueryTrace(Arc<QueryTraceState>);
@@ -768,6 +795,141 @@ impl Project {
         )
     }
 
+    pub fn diff_definitions(
+        &mut self,
+        buffer: &Entity<Buffer>,
+        anchor: text::Anchor,
+        source: DiffDefinitionSource,
+        cx: &mut Context<Self>,
+    ) -> Option<Task<Result<Option<Vec<LocationLink>>>>> {
+        let store = self.lsp_store.clone();
+        if !store.read(cx).syntax_language_supported(buffer, cx) {
+            return None;
+        }
+
+        let snapshot = buffer.read(cx).snapshot();
+        let offset = snapshot.try_offset_for_anchor(&anchor)?;
+        let trace = SymbolQueryTrace::new("definition");
+        trace.begin(buffer, offset.to_point_utf16(&snapshot), cx);
+        trace.record(
+            "diff_source",
+            format_args!(
+                "side={} file={:?} offset={offset}",
+                source.side.name(),
+                source.path
+            ),
+        );
+        let buffer = buffer.clone();
+        let task = store.update(cx, |store, cx| {
+            if let Some((client, project_id)) = store.upstream_client() {
+                if !client.supports_syntax_definition_source() {
+                    return Task::ready(Err(anyhow::anyhow!(
+                        "The SSH server must be updated to jump to definitions from a historical diff"
+                    )));
+                }
+
+                let trace = trace.clone();
+                let source_text = cx.background_spawn({
+                    let snapshot = snapshot.clone();
+                    async move { snapshot.text() }
+                });
+                let point = offset.to_point_utf16(&snapshot);
+                let buffer = buffer.clone();
+                return cx.spawn(async move |store, cx| {
+                    let request = proto::GetSyntaxSymbols {
+                        project_id,
+                        kind: proto::get_syntax_symbols::Kind::Definition.into(),
+                        trace_id: trace.0.id.clone(),
+                        definition_source: Some(proto::SyntaxDefinitionSource {
+                            path: source.path.as_ref().map(ProjectPath::to_proto),
+                            language: snapshot.language().map_or_else(String::new, |language| {
+                                language.name().as_ref().to_owned()
+                            }),
+                            text: source_text.await,
+                            byte_offset: offset as u64,
+                            side: source.side.name().into(),
+                        }),
+                        ..Default::default()
+                    };
+                    let task = cx.update(|cx| send_remote_symbol_query(client, request, trace, cx));
+                    let response = task.await?;
+                    let version_matches = buffer.read_with(cx, |buffer, _| {
+                        buffer.version() == *snapshot.version()
+                    });
+                    if !version_matches {
+                        return Ok(None);
+                    }
+
+                    if !response.source_definitions.is_empty() {
+                        let mut links = Vec::new();
+                        for range in response.source_definitions {
+                            let start = usize::try_from(range.start)?;
+                            let end = usize::try_from(range.end)?;
+                            anyhow::ensure!(
+                                start <= end
+                                    && end <= snapshot.len()
+                                    && snapshot.clip_offset(start, text::Bias::Left) == start
+                                    && snapshot.clip_offset(end, text::Bias::Left) == end,
+                                "Invalid diff definition range"
+                            );
+                            links.push(LocationLink {
+                                origin: None,
+                                target: Location {
+                                    buffer: buffer.clone(),
+                                    range: snapshot.anchor_before(start)..snapshot.anchor_after(end),
+                                },
+                            });
+                        }
+
+                        return Ok(Some(links));
+                    }
+
+                    let store = store.upgrade().context("Symbol query store was released")?;
+                    let links = GetDefinitions { position: point }
+                        .response_from_proto(
+                            response.definitions.context("Missing remote definitions")?,
+                            store,
+                            buffer,
+                            cx.clone(),
+                        )
+                        .await?;
+                    Ok((!links.is_empty()).then_some(links))
+                });
+            }
+
+            store.local_syntax_definitions(
+                &buffer,
+                offset,
+                false,
+                SymbolQuerySource::Diff(source.path),
+                trace.clone(),
+                cx,
+            )
+        });
+        let version = buffer.read(cx).version();
+        Some(cx.spawn(async move |_, cx| {
+            let result = task.await;
+            if buffer.read_with(cx, |buffer, _| buffer.version() != version) {
+                trace.finish("discarded", format_args!("reason=diff_source_changed"));
+                return Ok(None);
+            }
+
+            match &result {
+                Ok(locations) => trace.finish(
+                    "complete",
+                    format_args!(
+                        "provider=syntax targets={}",
+                        locations.as_ref().map_or(0, Vec::len)
+                    ),
+                ),
+                Err(error) => {
+                    trace.finish("failed", format_args!("provider=syntax error={error:#}"))
+                }
+            }
+            result
+        }))
+    }
+
     pub(crate) fn supports_syntax_symbols(&self, buffer: &Entity<Buffer>, cx: &App) -> bool {
         let store = self.lsp_store.read(cx);
         (self.is_local()
@@ -803,6 +965,7 @@ impl LspStore {
             version: language::proto::serialize_version(&source.version()),
             kind: kind.into(),
             trace_id: trace.0.id.clone(),
+            definition_source: None,
         };
         send_remote_symbol_query(client, request, trace, cx)
     }
@@ -868,6 +1031,18 @@ impl LspStore {
         };
         let result = Abortable::new(
             async {
+                if let Some(source) = request.definition_source {
+                    anyhow::ensure!(kind == Kind::Definition, "Invalid diff symbol query kind");
+                    return Self::handle_diff_definition(
+                        this.clone(),
+                        source,
+                        peer_id,
+                        trace.clone(),
+                        &mut cx,
+                    )
+                    .await;
+                }
+
                 let buffer_id = text::BufferId::new(request.buffer_id)?;
                 let buffer = this.read_with(&cx, |store, cx| {
                     store.buffer_store().read(cx).get_existing(buffer_id)
@@ -995,6 +1170,84 @@ impl LspStore {
         result
     }
 
+    async fn handle_diff_definition(
+        store: Entity<Self>,
+        source: proto::SyntaxDefinitionSource,
+        peer_id: proto::PeerId,
+        trace: SymbolQueryTrace,
+        cx: &mut gpui::AsyncApp,
+    ) -> Result<proto::GetSyntaxSymbolsResponse> {
+        let offset = usize::try_from(source.byte_offset)?;
+        anyhow::ensure!(
+            source.text.is_char_boundary(offset),
+            "Invalid diff symbol query position"
+        );
+        let path = source
+            .path
+            .map(|path| ProjectPath::from_proto(path).context("Invalid diff source path"))
+            .transpose()?;
+        anyhow::ensure!(
+            matches!(source.side.as_str(), "base" | "historical"),
+            "Invalid diff source side"
+        );
+        let language = SymbolLanguage::for_name(&source.language)
+            .context("Unsupported diff source language")?;
+        trace.record(
+            "diff_source",
+            format_args!("side={} file={path:?} offset={offset}", source.side),
+        );
+        let language = store
+            .read_with(cx, |store, _| {
+                store.languages.language_for_name(language.name())
+            })
+            .await?;
+        let buffer = cx.new(|cx| {
+            let mut buffer =
+                Buffer::local_normalized(source.text.into(), language::LineEnding::Unix, cx);
+            buffer.set_language(Some(language), cx);
+            buffer
+        });
+        let locations = store
+            .update(cx, |store, cx| {
+                store.local_syntax_definitions(
+                    &buffer,
+                    offset,
+                    false,
+                    SymbolQuerySource::Diff(path),
+                    trace.clone(),
+                    cx,
+                )
+            })
+            .await?
+            .unwrap_or_default();
+
+        Ok(store.update(cx, |store, cx| {
+            let (source_locations, project_locations): (Vec<_>, Vec<_>) = locations
+                .into_iter()
+                .partition(|link| link.target.buffer == buffer);
+            let snapshot = buffer.read(cx).snapshot();
+            let source_definitions = source_locations
+                .into_iter()
+                .map(|link| proto::SyntaxDefinitionRange {
+                    start: link.target.range.start.to_offset(&snapshot) as u64,
+                    end: link.target.range.end.to_offset(&snapshot) as u64,
+                })
+                .collect();
+            let definitions = GetDefinitions::response_to_proto(
+                project_locations,
+                store,
+                peer_id,
+                snapshot.version(),
+                cx,
+            );
+            proto::GetSyntaxSymbolsResponse {
+                definitions: Some(definitions),
+                source_definitions,
+                ..Default::default()
+            }
+        }))
+    }
+
     pub(super) async fn handle_cancel_syntax_symbols(
         this: Entity<Self>,
         envelope: TypedEnvelope<proto::CancelSyntaxSymbols>,
@@ -1045,40 +1298,59 @@ impl LspStore {
         buffer: &Entity<Buffer>,
         offset: usize,
         completion: bool,
+        source: SymbolQuerySource,
         trace: SymbolQueryTrace,
         cx: &mut Context<Self>,
     ) -> Task<Result<Option<Arc<ProjectIndex>>>> {
         let snapshot = buffer.read(cx).snapshot();
-        let path = project_path(buffer, cx);
+        let is_diff = matches!(&source, SymbolQuerySource::Diff(_));
+        let path = match source {
+            SymbolQuerySource::Buffer => project_path(buffer, cx),
+            SymbolQuerySource::Diff(path) => path,
+        };
         let cache = self.symbol_index.cache.clone();
         let validation = cx.background_spawn({
             let snapshot = snapshot.clone();
+            let path = path.clone();
             async move {
                 let language = snapshot
                     .language()
                     .context("No language for syntax index")?;
-                let document = cached_buffer_document(&cache, path.as_ref(), &snapshot, language)?;
-                anyhow::Ok(if completion {
+                let document = if is_diff {
+                    index_text(&snapshot.text(), language, path.as_ref())?
+                } else {
+                    cached_buffer_document(&cache, path.as_ref(), &snapshot, language)?
+                };
+                let valid = if completion {
                     document.completion_context(offset).is_some()
                 } else {
                     document.occurrence_at(offset).is_some()
-                })
+                };
+                anyhow::Ok(valid.then_some(document))
             }
         });
         let buffer = buffer.clone();
         cx.spawn(async move |store, cx| {
-            if !validation.await? {
+            let Some(document) = validation.await? else {
                 trace.record(
                     "skipped",
                     format_args!("reason=no_identifier_at_position offset={offset}"),
                 );
                 return Ok(None);
-            }
+            };
+
             let task = store.update(cx, |store, cx| {
                 if buffer.read(cx).version() != *snapshot.version() {
                     return Task::ready(Ok(None));
                 }
-                let task = store.prepare_symbol_index(&buffer, Some(trace.clone()), cx);
+
+                let task = store.prepare_symbol_index(
+                    &buffer,
+                    path,
+                    Some(document),
+                    Some(trace.clone()),
+                    cx,
+                );
                 cx.background_spawn(async move { task.await.map(Some) })
             })?;
             task.await
@@ -1285,11 +1557,12 @@ impl LspStore {
     fn prepare_symbol_index(
         &self,
         source: &Entity<Buffer>,
+        source_path: Option<ProjectPath>,
+        source_document: Option<Arc<Document>>,
         trace: Option<SymbolQueryTrace>,
         cx: &mut Context<Self>,
     ) -> Task<Result<Arc<ProjectIndex>>> {
         let source_snapshot = source.read(cx).snapshot();
-        let source_path = project_path(source, cx);
         let overlays: HashMap<_, _> = self
             .buffer_store()
             .read(cx)
@@ -1381,12 +1654,15 @@ impl LspStore {
                     let source_language = source_snapshot
                         .language()
                         .context("No language for syntax index")?;
-                    let source_document = cached_buffer_document(
-                        &cache,
-                        source_path.as_ref(),
-                        &source_snapshot,
-                        source_language,
-                    )?;
+                    let source_document = match source_document {
+                        Some(document) => document,
+                        None => cached_buffer_document(
+                            &cache,
+                            source_path.as_ref(),
+                            &source_snapshot,
+                            source_language,
+                        )?,
+                    };
                     let mut overlay_failed = false;
                     let mut files = vec![IndexedFile {
                         path: source_path.clone(),
@@ -1853,6 +2129,25 @@ impl LspStore {
                 Ok((!locations.is_empty()).then_some(locations))
             });
         }
+        self.local_syntax_definitions(
+            buffer,
+            offset,
+            declarations,
+            SymbolQuerySource::Buffer,
+            trace,
+            cx,
+        )
+    }
+
+    fn local_syntax_definitions(
+        &self,
+        buffer: &Entity<Buffer>,
+        offset: usize,
+        declarations: bool,
+        source: SymbolQuerySource,
+        trace: SymbolQueryTrace,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<Option<Vec<LocationLink>>>> {
         if !self.supports_syntax_symbols(buffer, cx) {
             trace.record(
                 "skipped",
@@ -1864,7 +2159,8 @@ impl LspStore {
             );
             return Task::ready(Ok(None));
         }
-        let task = self.prepare_symbol_query(buffer, offset, false, trace.clone(), cx);
+        let is_diff = matches!(&source, SymbolQuerySource::Diff(_));
+        let task = self.prepare_symbol_query(buffer, offset, false, source, trace.clone(), cx);
         let buffer = buffer.clone();
         cx.spawn(async move |project, cx| {
             let Some(prepared) = task.await? else {
@@ -1914,6 +2210,14 @@ impl LspStore {
                                     .is_some_and(|file| file.symbols[location.symbol].local)
                         });
                     }
+                    if is_diff
+                        && locations
+                            .iter()
+                            .any(|location| location.document == prepared.source)
+                    {
+                        locations.retain(|location| location.document == prepared.source);
+                    }
+
                     let preferred: Vec<_> = locations
                         .iter()
                         .copied()
@@ -2047,7 +2351,14 @@ impl LspStore {
             );
             return Task::ready(Ok(None));
         }
-        let task = self.prepare_symbol_query(buffer, offset, false, trace.clone(), cx);
+        let task = self.prepare_symbol_query(
+            buffer,
+            offset,
+            false,
+            SymbolQuerySource::Buffer,
+            trace.clone(),
+            cx,
+        );
         let buffer = buffer.clone();
         cx.spawn(async move |project, cx| {
             let Some(prepared) = task.await? else {
@@ -2281,7 +2592,14 @@ impl LspStore {
             );
             return Task::ready(Ok(Vec::new()));
         }
-        let task = self.prepare_symbol_query(buffer, offset, true, trace.clone(), cx);
+        let task = self.prepare_symbol_query(
+            buffer,
+            offset,
+            true,
+            SymbolQuerySource::Buffer,
+            trace.clone(),
+            cx,
+        );
         let buffer = buffer.clone();
         cx.spawn(async move |project, cx| {
             let Some(prepared) = task.await? else {

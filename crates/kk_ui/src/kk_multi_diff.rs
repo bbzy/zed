@@ -91,6 +91,19 @@ fn session_namespace(workspace_id: WorkspaceId) -> String {
 struct MultiDiffAddon(WeakEntity<KkMultiDiff>);
 
 impl editor::Addon for MultiDiffAddon {
+    fn diff_definition_source(
+        &self,
+        buffer_id: language::BufferId,
+        cx: &App,
+    ) -> Option<project::DiffDefinitionSource> {
+        self.0
+            .upgrade()?
+            .read(cx)
+            .entries
+            .iter()
+            .find_map(|entry| entry.read(cx).diff_definition_source(buffer_id, cx))
+    }
+
     fn override_status_for_buffer_id(
         &self,
         buffer_id: language::BufferId,
@@ -2956,13 +2969,31 @@ pub(crate) mod tests {
         cx.condition(&view, |view, _| !view.loading).await;
         assert_eq!(view, failed, "retry must reuse the existing failed tab");
         let buffer = view.read_with(cx, |view, cx| {
-            view.entries
+            use editor::Addon as _;
+
+            let entry = view
+                .entries
                 .iter()
                 .find(|entry| entry.read(cx).file.path == "a.txt")
                 .expect("working entry")
-                .read(cx)
-                .buffer
-                .clone()
+                .read(cx);
+            let base = entry.diff.read(cx).base_text_buffer().read(cx).remote_id();
+            let editor = view.editor.read(cx).rhs_editor().read(cx);
+            let addon = editor
+                .addon::<MultiDiffAddon>()
+                .expect("multi-file diff addon");
+            let source = addon.diff_definition_source(base, cx).expect("base source");
+            assert_eq!(source.side, project::DiffDefinitionSide::Base);
+            assert_eq!(
+                source.path.expect("project path").path.as_unix_str(),
+                "repo/a.txt"
+            );
+            assert!(
+                addon
+                    .diff_definition_source(entry.buffer.read(cx).remote_id(), cx)
+                    .is_none()
+            );
+            entry.buffer.clone()
         });
         buffer.update(cx, |buffer, cx| {
             buffer.edit([(0..0, "unsaved\n")], None, cx)

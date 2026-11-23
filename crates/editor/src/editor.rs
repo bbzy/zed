@@ -819,6 +819,14 @@ pub trait Addon: 'static {
         menu
     }
 
+    fn diff_definition_source(
+        &self,
+        _: BufferId,
+        _: &App,
+    ) -> Option<project::DiffDefinitionSource> {
+        None
+    }
+
     fn override_status_for_buffer_id(&self, _: BufferId, _: &App) -> Option<FileStatus> {
         None
     }

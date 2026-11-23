@@ -534,6 +534,7 @@ message FlushBufferedMessagesResponse {}
 message RemoteStarted {
   bool supports_syntax_symbols = 1;
   bool supports_server_version = 2;
+  bool supports_syntax_definition_source = 3;
 }
 
 message SpawnKernel {

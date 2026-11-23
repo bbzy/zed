@@ -50,6 +50,11 @@ pub struct HoveredLinkState {
     pub symbol_range: Option<RangeInEditor>,
     pub links: Vec<HoverLink>,
     pub task: Option<Task<Option<()>>>,
+    diff_source: Option<(
+        Entity<language::Buffer>,
+        clock::Global,
+        project::DiffDefinitionSource,
+    )>,
 }
 
 #[derive(Debug, Eq, PartialEq, Clone)]
@@ -223,6 +228,66 @@ impl Editor {
         self.clear_highlights(HighlightKey::HoveredLinkState, cx);
     }
 
+    pub(crate) fn diff_definition_source(
+        &self,
+        buffer: &Entity<language::Buffer>,
+        cx: &App,
+    ) -> Option<project::DiffDefinitionSource> {
+        let id = buffer.read(cx).remote_id();
+        self.addons
+            .values()
+            .find_map(|addon| addon.diff_definition_source(id, cx))
+    }
+
+    pub(crate) fn definition_query_position(
+        &self,
+        position: Anchor,
+        cx: &App,
+    ) -> Option<(
+        Entity<language::Buffer>,
+        text::Anchor,
+        Option<project::DiffDefinitionSource>,
+    )> {
+        let multibuffer = self.buffer.read(cx);
+        let (anchor, _) = multibuffer.snapshot(cx).anchor_to_buffer_anchor(position)?;
+        if let Some(base_anchor) = position.diff_base_anchor()
+            && let Some(diff) = multibuffer.diff_for(anchor.buffer_id)
+        {
+            let base = diff.read(cx).base_text_buffer();
+            if let Some(source) = self.diff_definition_source(base, cx) {
+                return (base.read(cx).remote_id() == base_anchor.buffer_id)
+                    .then(|| (base.clone(), base_anchor, Some(source)));
+            }
+        }
+
+        let buffer = multibuffer.buffer(anchor.buffer_id)?;
+        let source = self.diff_definition_source(&buffer, cx);
+        Some((buffer, anchor, source))
+    }
+
+    pub(crate) fn definitions_at(
+        &self,
+        buffer: &Entity<language::Buffer>,
+        anchor: text::Anchor,
+        kind: GotoDefinitionKind,
+        source: Option<project::DiffDefinitionSource>,
+        cx: &mut App,
+    ) -> Option<Task<anyhow::Result<Option<Vec<LocationLink>>>>> {
+        if let Some(source) = source {
+            return (kind == GotoDefinitionKind::Symbol)
+                .then(|| {
+                    self.project.as_ref()?.update(cx, |project, cx| {
+                        project.diff_definitions(buffer, anchor, source, cx)
+                    })
+                })
+                .flatten();
+        }
+
+        self.semantics_provider
+            .as_ref()?
+            .definitions(buffer, anchor, kind, cx)
+    }
+
     pub(crate) fn handle_click_hovered_link(
         &mut self,
         point: PointForPosition,
@@ -241,16 +306,27 @@ impl Editor {
             .buffer_snapshot()
             .anchor_before(point.next_valid.to_point(&snapshot.display_snapshot));
         let origin = self.navigation_entry(position, cx);
+        let Some((buffer, anchor, diff_source)) = self.definition_query_position(position, cx)
+        else {
+            return;
+        };
+        let diff_version = diff_source
+            .as_ref()
+            .map(|source| (buffer.clone(), buffer.read(cx).version(), source.clone()));
+        let definitions_enabled = self.lsp_data_enabled() || diff_source.is_some();
         let cached = self.hovered_link_state.take();
         self.hide_hovered_link(cx);
         let refresh = cached.as_ref().is_none_or(|state| {
             state.links.is_empty()
+                || state.diff_source != diff_version
+                || (diff_version.is_some()
+                    && state.last_trigger_point != TriggerPoint::Text(position))
                 || (matches!(state.last_trigger_point, TriggerPoint::Text(_))
                     && (state.preferred_kind != kind
                         || state.task.as_ref().is_some_and(|task| !task.is_ready())))
         });
         let mut links = cached.map(|state| state.links).unwrap_or_default();
-        if refresh || !self.lsp_data_enabled() {
+        if refresh || !definitions_enabled {
             links.retain(|link| {
                 matches!(link, HoverLink::Url(_) | HoverLink::File(_))
                     || (self.lsp_data_enabled() && matches!(link, HoverLink::LspLocation(..)))
@@ -268,10 +344,6 @@ impl Editor {
             );
         }
         self.select(SelectPhase::End, window, cx);
-        let Some((buffer, anchor)) = self.buffer.read(cx).text_anchor_for_position(position, cx)
-        else {
-            return;
-        };
         links.retain(|link| match link {
             HoverLink::Text(link) => exclude_link_to_position(&buffer, &anchor, link, cx),
             // A file link resolving to the buffer we are already in is not a navigation:
@@ -290,25 +362,46 @@ impl Editor {
             },
             _ => true,
         });
-        let definitions = (refresh && self.lsp_data_enabled() && point.as_valid().is_some())
-            .then(|| {
-                self.semantics_provider
-                    .as_ref()?
-                    .definitions(&buffer, anchor, kind, cx)
-            })
+        let definitions = (refresh && definitions_enabled && point.as_valid().is_some())
+            .then(|| self.definitions_at(&buffer, anchor, kind, diff_source.clone(), cx))
             .flatten();
         if let Some(definitions) = definitions {
             let workspace = self.workspace().map(|workspace| workspace.downgrade());
             cx.spawn_in(window, async move |editor, cx| {
-                let definitions = definitions.await.log_err().flatten().unwrap_or_default();
+                let definitions = match definitions.await {
+                    Ok(definitions) => definitions.unwrap_or_default(),
+                    Err(error) => {
+                        if diff_source.is_some()
+                            && let Some(workspace) = workspace.as_ref()
+                        {
+                            workspace
+                                .update(cx, |workspace, cx| {
+                                    workspace.show_error(error.to_string(), cx);
+                                })
+                                .log_err();
+                        }
+
+                        log::error!("{error:#}");
+                        Vec::new()
+                    }
+                };
                 editor
                     .update_in(cx, |editor, window, cx| {
                         if editor.workspace().map(|workspace| workspace.downgrade()) != workspace
                             || !editor.buffer.read(cx).snapshot(cx).can_resolve(&position)
+                            || diff_version.as_ref().is_some_and(|(_, version, source)| {
+                                !editor.definition_query_position(position, cx).is_some_and(
+                                    |(current, _, current_source)| {
+                                        current == buffer
+                                            && current_source.as_ref() == Some(source)
+                                            && current.read(cx).version() == *version
+                                    },
+                                )
+                            })
                         {
                             return;
                         }
-                        if editor.lsp_data_enabled() {
+                        if editor.lsp_data_enabled() || diff_source.is_some() {
                             links.extend(
                                 definitions
                                     .into_iter()
@@ -401,11 +494,23 @@ impl Editor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if links.is_empty()
+            && self
+                .definition_query_position(position, cx)
+                .is_some_and(|(_, _, source)| source.is_some())
+        {
+            return;
+        }
+
         if !split
             && self.lsp_data_enabled()
             && self.workspace().is_some()
             && EditorSettings::get_global(cx).lsp_results_location == OpenResultsIn::Picker
             && links.iter().all(|link| matches!(link, HoverLink::Text(_)))
+            && !matches!(
+                links.as_slice(),
+                [HoverLink::Text(link)] if self.diff_definition_source(&link.target.buffer, cx).is_some()
+            )
         {
             let action = OpenDefinitionLocations(Arc::new(DefinitionLocations {
                 editor: cx.weak_entity(),
@@ -498,6 +603,7 @@ pub fn show_link_definition(
                     preferred_kind,
                     links: vec![],
                     task: None,
+                    diff_source: None,
                 },
                 false,
             )
@@ -508,19 +614,19 @@ pub fn show_link_definition(
     }
 
     let anchor = trigger_point.anchor().bias_left(snapshot.buffer_snapshot());
-    let Some((anchor, _)) = snapshot.buffer_snapshot().anchor_to_buffer_anchor(anchor) else {
+    let Some((buffer, anchor, diff_source)) = editor.definition_query_position(anchor, cx) else {
         return;
     };
-    let Some(buffer) = editor.buffer.read(cx).buffer(anchor.buffer_id) else {
-        return;
-    };
+    let diff_version = diff_source
+        .as_ref()
+        .map(|source| (buffer.clone(), buffer.read(cx).version(), source.clone()));
     let same_kind = hovered_link_state.preferred_kind == preferred_kind
         || hovered_link_state
             .links
             .first()
             .is_some_and(|d| matches!(d, HoverLink::Url(_) | HoverLink::LspLocation(_, _)));
 
-    if same_kind {
+    if same_kind && hovered_link_state.diff_source == diff_version {
         if is_cached && (hovered_link_state.last_trigger_point == trigger_point)
             || hovered_link_state
                 .symbol_range
@@ -536,12 +642,16 @@ pub fn show_link_definition(
         editor.hide_hovered_link(cx)
     }
     let project = editor.project.clone();
-    let provider = editor.semantics_provider.clone();
-
     // Record the requested position so a mouse move on the same point short-circuits
     // instead of re-querying, even when the server returns no `originSelectionRange`
     // (which would otherwise leave `symbol_range` empty).
     hovered_link_state.last_trigger_point = trigger_point.clone();
+    if diff_version.is_some() || hovered_link_state.diff_source.is_some() {
+        hovered_link_state.links.clear();
+        hovered_link_state.symbol_range = None;
+    }
+
+    hovered_link_state.diff_source = diff_version.clone();
 
     hovered_link_state.task = Some(cx.spawn_in(window, async move |this, cx| {
         async move {
@@ -552,12 +662,15 @@ pub fn show_link_definition(
             // Resolution is deduplicated by `LspStore`; awaiting here only
             // blocks until either the cached resolved entry is returned or
             // the in-flight `Shared` task completes.
-            let resolved_document_links = this
-                .update(cx, |editor, cx| {
+            let resolved_document_links = if diff_source.is_some() {
+                None
+            } else {
+                this.update(cx, |editor, cx| {
                     editor.document_links_at(buffer.clone(), anchor, cx)
                 })
                 .ok()
-                .flatten();
+                .flatten()
+            };
             let resolved_document_links = match resolved_document_links {
                 Some(task) => task.await,
                 None => Vec::new(),
@@ -611,9 +724,9 @@ pub fn show_link_definition(
                     // Always also collect LSP definitions so that cmd-click
                     // reveals every applicable target (e.g. a position that
                     // carries both a document link and a definition).
-                    if let Some(provider) = provider {
-                        let task = cx.update(|_, cx| {
-                            provider.definitions(&buffer, anchor, preferred_kind, cx)
+                    {
+                        let task = this.update(cx, |editor, cx| {
+                            editor.definitions_at(&buffer, anchor, preferred_kind, diff_source, cx)
                         })?;
                         if let Some(task) = task
                             && let Some(definition_result) = task.await.ok().flatten()
@@ -654,6 +767,13 @@ pub fn show_link_definition(
                     editor.hide_hovered_link(cx);
                     return;
                 };
+                if diff_version.as_ref().is_some_and(|(buffer, version, _)| {
+                    hovered_link_state.diff_source != diff_version
+                        || buffer.read(cx).version() != *version
+                }) {
+                    return;
+                }
+
                 hovered_link_state.preferred_kind = preferred_kind;
                 hovered_link_state.symbol_range = result
                     .as_ref()
@@ -1264,6 +1384,124 @@ mod tests {
             HoverLink::Url(url) => assert_eq!(url, target),
             other => panic!("expected Url variant, got {other:?}"),
         }
+    }
+
+    #[gpui::test]
+    async fn test_deleted_diff_definition_uses_base_anchor(cx: &mut gpui::TestAppContext) {
+        struct DiffSource(language::BufferId);
+
+        impl crate::Addon for DiffSource {
+            fn diff_definition_source(
+                &self,
+                buffer_id: language::BufferId,
+                _: &App,
+            ) -> Option<project::DiffDefinitionSource> {
+                (self.0 == buffer_id).then_some(project::DiffDefinitionSource {
+                    side: project::DiffDefinitionSide::Base,
+                    path: None,
+                })
+            }
+
+            fn to_any(&self) -> &dyn std::any::Any {
+                self
+            }
+        }
+
+        init_test(cx, |_| {});
+        let mut cx = crate::test::editor_test_context::EditorTestContext::new(cx).await;
+        let base_text = "before\nvoid original() {}\noriginal();\nafter\n";
+        let (base, live) = cx.update_editor(|editor, window, cx| {
+            editor.set_text("before\nvoid replacement() {}\nafter\n", window, cx);
+            let (base, live) = editor.buffer().update(cx, |multibuffer, cx| {
+                let live = multibuffer.as_singleton().expect("live buffer");
+                let diff = cx.new(|cx| {
+                    buffer_diff::BufferDiff::new_with_base_text(
+                        base_text,
+                        &live.read(cx).text_snapshot(),
+                        cx,
+                    )
+                });
+                let base = diff.read(cx).base_text_buffer().clone();
+                multibuffer.set_all_diff_hunks_expanded(cx);
+                multibuffer.add_diff(diff, cx);
+                (base, live)
+            });
+            editor.register_addon(DiffSource(base.read(cx).remote_id()));
+            (base, live)
+        });
+        cx.run_until_parked();
+
+        cx.update_editor(|editor, window, cx| {
+            let snapshot = editor.snapshot(window, cx);
+            let source = snapshot.buffer_snapshot();
+            let deleted = source.anchor_before(Point::new(2, 3));
+            let (buffer, anchor, metadata) = editor
+                .definition_query_position(deleted, cx)
+                .expect("deleted source");
+            assert_eq!(buffer, base);
+            assert_eq!(
+                anchor.to_offset(base.read(cx)),
+                base_text.rfind("original").unwrap() + 3
+            );
+            assert!(matches!(
+                metadata.as_ref().unwrap().side,
+                project::DiffDefinitionSide::Base
+            ));
+
+            let (current, _, current_metadata) = editor
+                .definition_query_position(source.anchor_before(Point::new(3, 5)), cx)
+                .expect("current source");
+            assert_eq!(current, live);
+            assert!(current_metadata.is_none());
+
+            let offset = base_text.find("original").unwrap();
+            let target = Location {
+                buffer: base.clone(),
+                range: base.read(cx).anchor_before(offset)
+                    ..base.read(cx).anchor_after(offset + "original".len()),
+            };
+            let point = deleted.to_display_point(&snapshot.display_snapshot);
+            editor.disable_lsp_data();
+            editor.hovered_link_state = Some(HoveredLinkState {
+                last_trigger_point: TriggerPoint::Text(deleted),
+                preferred_kind: GotoDefinitionKind::Symbol,
+                symbol_range: None,
+                links: vec![HoverLink::Text(LocationLink {
+                    origin: None,
+                    target,
+                })],
+                task: None,
+                diff_source: Some((
+                    buffer,
+                    base.read(cx).version(),
+                    metadata.expect("historical source metadata"),
+                )),
+            });
+            editor.handle_click_hovered_link(
+                PointForPosition {
+                    previous_valid: point,
+                    next_valid: point,
+                    nearest_valid: point,
+                    exact_unclipped: point,
+                    column_overshoot_after_line_end: 0,
+                },
+                Modifiers::secondary_key(cx),
+                window,
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        cx.update_editor(|editor, _, cx| {
+            let selection = editor.selections.newest_anchor();
+            let start = selection
+                .start
+                .diff_base_anchor()
+                .expect("selected a deleted line");
+            assert_eq!(
+                start.to_offset(base.read(cx)),
+                base_text.find("original").unwrap()
+            );
+        });
     }
 
     #[gpui::test]

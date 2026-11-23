@@ -85,6 +85,10 @@ pub trait ProtoClient: Send + Sync {
     fn is_via_collab(&self) -> bool;
     fn has_wsl_interop(&self) -> bool;
 
+    fn supports_syntax_definition_source(&self) -> bool {
+        false
+    }
+
     fn supports_syntax_symbols(&self) -> bool {
         false
     }
@@ -216,6 +220,10 @@ where
 }
 
 impl AnyProtoClient {
+    pub fn supports_syntax_definition_source(&self) -> bool {
+        self.0.client.supports_syntax_definition_source()
+    }
+
     pub fn supports_syntax_symbols(&self) -> bool {
         self.0.client.supports_syntax_symbols()
     }

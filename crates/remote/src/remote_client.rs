@@ -1700,6 +1700,7 @@ pub(crate) struct ChannelClient {
     task: Mutex<Task<Result<()>>>,
     remote_started: Signal<()>,
     peer_supports_syntax_symbols: AtomicBool,
+    peer_supports_syntax_definition_source: AtomicBool,
     peer_supports_server_version: AtomicBool,
     has_wsl_interop: bool,
     executor: BackgroundExecutor,
@@ -1730,6 +1731,7 @@ impl ChannelClient {
             )),
             remote_started: Signal::new(cx),
             peer_supports_syntax_symbols: AtomicBool::new(false),
+            peer_supports_syntax_definition_source: AtomicBool::new(false),
             peer_supports_server_version: AtomicBool::new(false),
             has_wsl_interop,
         })
@@ -1743,6 +1745,7 @@ impl ChannelClient {
         let handshake_id = self.next_message_id.fetch_add(1, SeqCst);
         let envelope = proto::RemoteStarted {
             supports_syntax_symbols: true,
+            supports_syntax_definition_source: true,
             supports_server_version: true,
         }
         .into_envelope(handshake_id, None, None);
@@ -1818,6 +1821,8 @@ impl ChannelClient {
         if let Some(proto::envelope::Payload::RemoteStarted(started)) = &incoming.payload {
             this.peer_supports_syntax_symbols
                 .store(started.supports_syntax_symbols, SeqCst);
+            this.peer_supports_syntax_definition_source
+                .store(started.supports_syntax_definition_source, SeqCst);
             this.peer_supports_server_version
                 .store(started.supports_server_version, SeqCst);
             this.remote_started.set(());
@@ -2129,6 +2134,10 @@ impl ChannelClient {
 }
 
 impl ProtoClient for ChannelClient {
+    fn supports_syntax_definition_source(&self) -> bool {
+        self.peer_supports_syntax_definition_source.load(SeqCst)
+    }
+
     fn supports_syntax_symbols(&self) -> bool {
         self.peer_supports_syntax_symbols.load(SeqCst)
     }
@@ -2286,6 +2295,10 @@ mod tests {
             remote.proto_client().supports_syntax_symbols()
         }));
 
+        assert!(!remote.read_with(cx, |remote, _| {
+            remote.proto_client().supports_syntax_definition_source()
+        }));
+
         remote.update(cx, |remote, _| {
             remote.client.send(proto::Test { id: 1 }).unwrap();
             remote.client.send(proto::Test { id: 2 }).unwrap();
@@ -2320,6 +2333,7 @@ mod tests {
             .unbounded_send(
                 proto::RemoteStarted {
                     supports_syntax_symbols: true,
+                    supports_syntax_definition_source: true,
                     supports_server_version: true,
                 }
                 .into_envelope(server_greeting_id, None, None),
@@ -2330,6 +2344,10 @@ mod tests {
         assert!(remote.read_with(cx, |remote, _| {
             remote.proto_client().supports_syntax_symbols()
         }));
+        assert!(remote.read_with(cx, |remote, _| {
+            remote.proto_client().supports_syntax_definition_source()
+        }));
+
         assert!(matches!(
             greeting_ack.payload,
             Some(proto::envelope::Payload::Ack(_))

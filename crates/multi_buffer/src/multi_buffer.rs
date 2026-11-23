@@ -5468,10 +5468,15 @@ impl MultiBufferSnapshot {
         &self,
         text_anchor: Range<text::Anchor>,
     ) -> Option<Range<Anchor>> {
+        if text_anchor.start.buffer_id != text_anchor.end.buffer_id {
+            return None;
+        }
+
         if self.is_singleton() {
             let excerpt = self.excerpts.first()?;
             let buffer_snapshot = excerpt.buffer_snapshot(self);
-            if excerpt.range.contains(&text_anchor.start, &buffer_snapshot)
+            if text_anchor.start.buffer_id == buffer_snapshot.remote_id()
+                && excerpt.range.contains(&text_anchor.start, &buffer_snapshot)
                 && excerpt.range.contains(&text_anchor.end, &buffer_snapshot)
             {
                 return Some(Anchor::range_in_buffer(excerpt.path_key_index, text_anchor));

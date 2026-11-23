@@ -85,8 +85,20 @@ async fn syntax_index_finishes_disk_scan_after_queries_are_cancelled(cx: &mut Te
     let (first, second) = project.update(cx, |project, cx| {
         project.lsp_store.update(cx, |store, cx| {
             (
-                store.prepare_symbol_index(&buffer, Some(SymbolQueryTrace::new("definition")), cx),
-                store.prepare_symbol_index(&buffer, Some(SymbolQueryTrace::new("references")), cx),
+                store.prepare_symbol_index(
+                    &buffer,
+                    project_path(&buffer, cx),
+                    None,
+                    Some(SymbolQueryTrace::new("definition")),
+                    cx,
+                ),
+                store.prepare_symbol_index(
+                    &buffer,
+                    project_path(&buffer, cx),
+                    None,
+                    Some(SymbolQueryTrace::new("references")),
+                    cx,
+                ),
             )
         })
     });
@@ -106,7 +118,7 @@ async fn syntax_index_finishes_disk_scan_after_queries_are_cancelled(cx: &mut Te
     let task = project.update(cx, |project, cx| {
         project.lsp_store.update(cx, |store, cx| {
             store.symbol_index.jobs.lock().generation += 1;
-            store.prepare_symbol_index(&buffer, None, cx)
+            store.prepare_symbol_index(&buffer, project_path(&buffer, cx), None, None, cx)
         })
     });
     cx.run_until_parked();
@@ -236,6 +248,7 @@ async fn syntax_index_cancel_releases_server_request(cx: &mut TestAppContext) {
         }],
         kind: proto::get_syntax_symbols::Kind::Definition.into(),
         trace_id: "cancel-test".into(),
+        definition_source: None,
     });
     let request_store = store.clone();
     let request = cx.spawn(async move |cx| {
@@ -311,6 +324,7 @@ async fn syntax_index_cancellation_before_request_prevents_scan(cx: &mut TestApp
         version: language::proto::serialize_version(&buffer.version()),
         kind: proto::get_syntax_symbols::Kind::Definition.into(),
         trace_id: "early-cancel".into(),
+        definition_source: None,
     });
     assert!(
         LspStore::handle_get_syntax_symbols(
@@ -459,6 +473,7 @@ async fn syntax_index_rejects_an_anchor_from_another_buffer(cx: &mut TestAppCont
         }),
         kind: proto::get_syntax_symbols::Kind::Definition.into(),
         trace_id: "wrong-buffer".into(),
+        definition_source: None,
     };
     let error = LspStore::handle_get_syntax_symbols(
         store,
@@ -666,7 +681,7 @@ async fn syntax_index_keeps_clean_overlays_and_avoids_navigation_from_an_incompl
         .unwrap();
     let prepared = store
         .update(cx, |store, cx| {
-            store.prepare_symbol_index(&buffer, None, cx)
+            store.prepare_symbol_index(&buffer, project_path(&buffer, cx), None, None, cx)
         })
         .await
         .unwrap();
@@ -773,7 +788,7 @@ async fn syntax_index_survives_lazy_load_and_caches_unavailable_grammars(cx: &mu
     let store = project.read_with(cx, |project, _| project.lsp_store.clone());
     let prepare = |cx: &mut TestAppContext| {
         store.update(cx, |store, cx| {
-            store.prepare_symbol_index(&buffer, None, cx)
+            store.prepare_symbol_index(&buffer, project_path(&buffer, cx), None, None, cx)
         })
     };
     let first = prepare(cx).await.unwrap();
@@ -826,7 +841,7 @@ async fn syntax_index_rejects_a_scan_after_relevant_settings_change(cx: &mut Tes
     let build_lock = store.read_with(cx, |store, _| store.symbol_index.build_lock.clone());
     let guard = build_lock.lock().await;
     let task = store.update(cx, |store, cx| {
-        store.prepare_symbol_index(&buffer, None, cx)
+        store.prepare_symbol_index(&buffer, project_path(&buffer, cx), None, None, cx)
     });
     cx.update(|cx| {
         SettingsStore::update_global(cx, |store, cx| {

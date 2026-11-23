@@ -1,6 +1,6 @@
 use crate::remote_editing_tests::init_test_with_fs;
 use fs::FakeFs;
-use gpui::{Entity, TestAppContext};
+use gpui::{AppContext as _, Entity, TestAppContext};
 use language::{Buffer, Language, LanguageConfig, LanguageMatcher, OffsetRangeExt};
 use project::Project;
 use serde_json::json;
@@ -177,6 +177,106 @@ async fn syntax_symbols_remote_navigation_references_and_completions(
     );
 }
 
+#[gpui::test]
+async fn syntax_symbols_remote_diff_definitions_use_the_snapshot_and_current_project(
+    cx: &mut TestAppContext,
+    server_cx: &mut TestAppContext,
+) {
+    let (project, live, _) = setup(cx, server_cx).await;
+    let (language, path) = live.read_with(cx, |buffer, cx| {
+        (
+            buffer.language().cloned().expect("C++ language"),
+            project::ProjectPath::from_file(buffer.file().expect("project file").as_ref(), cx),
+        )
+    });
+    let source_text = concat!(
+        "// Historical source with different line offsets and Unicode: é\n",
+        "#include \"../include/widget.hpp\"\n",
+        "void historical_helper() {}\n",
+        "void old_run(Widget widget) { historical_helper(); widget.reset(); }"
+    );
+    let historical = cx.new(|cx| {
+        let mut buffer = Buffer::local(source_text, cx);
+        buffer.set_language(Some(language), cx);
+        buffer
+    });
+    let source = project::DiffDefinitionSource {
+        side: project::DiffDefinitionSide::Base,
+        path: Some(path),
+    };
+
+    for (name, expected_buffer) in [("historical_helper", Some(&historical)), ("reset", None)] {
+        let anchor = historical.read_with(cx, |buffer, _| {
+            buffer.anchor_before(source_text.rfind(name).expect("symbol use"))
+        });
+        let locations = project
+            .update(cx, |project, cx| {
+                project.diff_definitions(&historical, anchor, source.clone(), cx)
+            })
+            .expect("historical query")
+            .await
+            .expect("successful remote query")
+            .expect("definition");
+        let [location] = locations.as_slice() else {
+            panic!("expected exactly one definition");
+        };
+
+        location.target.buffer.read_with(cx, |buffer, _| {
+            let range = location.target.range.to_offset(&buffer.snapshot());
+            assert_eq!(&buffer.text()[range.clone()], name);
+            if let Some(expected_buffer) = expected_buffer {
+                assert_eq!(&location.target.buffer, expected_buffer);
+                assert_eq!(
+                    range.start,
+                    source_text.find(name).expect("first occurrence")
+                );
+            } else {
+                assert!(buffer.text().contains("Widget::reset"));
+            }
+        });
+    }
+
+    let missing = "void old_run() { missing_symbol(); }";
+    historical.update(cx, |buffer, cx| buffer.set_text(missing, cx));
+    let anchor = historical.read_with(cx, |buffer, _| {
+        buffer.anchor_before(missing.find("missing_symbol").expect("missing use"))
+    });
+    assert!(
+        project
+            .update(cx, |project, cx| project.diff_definitions(
+                &historical,
+                anchor,
+                source.clone(),
+                cx
+            ))
+            .expect("historical query")
+            .await
+            .expect("successful remote query")
+            .is_none()
+    );
+
+    historical.update(cx, |buffer, cx| buffer.set_text(source_text, cx));
+    let anchor = historical.read_with(cx, |buffer, _| {
+        buffer.anchor_before(source_text.rfind("reset").expect("cross-file use"))
+    });
+    let stale = project
+        .update(cx, |project, cx| {
+            project.diff_definitions(&historical, anchor, source, cx)
+        })
+        .expect("historical query");
+    historical.update(cx, |buffer, cx| buffer.set_text(missing, cx));
+    assert!(stale.await.expect("obsolete query").is_none());
+
+    let offset = live.read_with(cx, |buffer, _| buffer.text().rfind("reset").unwrap());
+    assert!(
+        project
+            .update(cx, |project, cx| project.definitions(&live, offset, cx))
+            .await
+            .unwrap()
+            .is_some()
+    );
+}
+
 #[gpui::test(iterations = 10)]
 async fn syntax_symbols_remote_unsaved_overlays_and_missing_symbols(
     cx: &mut TestAppContext,
@@ -303,6 +403,7 @@ async fn syntax_symbols_remote_cancellation_reaches_server(
         }],
         kind: rpc::proto::get_syntax_symbols::Kind::Definition.into(),
         trace_id: "wire-cancel".into(),
+        definition_source: None,
     });
     let mut task = cx.executor().spawn({
         let client = client.clone();

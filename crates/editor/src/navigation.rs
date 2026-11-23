@@ -1044,11 +1044,18 @@ impl Editor {
     ) -> Task<Result<Navigated>> {
         let definition =
             self.go_to_definition_of_kind(GotoDefinitionKind::Symbol, false, window, cx);
+        let diff_source = self
+            .definition_query_position(self.selections.newest_anchor().head(), cx)
+            .is_some_and(|(_, _, source)| source.is_some());
         let fallback_strategy = EditorSettings::get_global(cx).go_to_definition_fallback;
         cx.spawn_in(window, async move |editor, cx| {
             if definition.await? == Navigated::Yes {
                 return Ok(Navigated::Yes);
             }
+            if diff_source {
+                return Ok(Navigated::No);
+            }
+
             match fallback_strategy {
                 GoToDefinitionFallback::None => Ok(Navigated::No),
                 GoToDefinitionFallback::FindAllReferences => {
@@ -1706,6 +1713,29 @@ impl Editor {
         }
     }
 
+    fn displayed_diff_definition(&self, location: &Location, cx: &App) -> Option<Range<Anchor>> {
+        let snapshot = self.buffer.read(cx).snapshot(cx);
+        if let Some(range) = snapshot.buffer_anchor_range_to_anchor_range(location.range.clone()) {
+            return Some(range);
+        }
+
+        let base = location.buffer.read(cx);
+        let start = location.range.start.to_offset(base);
+        let end = location.range.end.to_offset(base);
+        snapshot
+            .range_to_buffer_ranges_with_deleted_hunks(MultiBufferOffset(0)..snapshot.len())
+            .find_map(|(buffer, range, deleted_hunk)| {
+                let anchor = deleted_hunk?;
+                (buffer.remote_id() == base.remote_id()
+                    && range.start.0 <= start
+                    && end <= range.end.0)
+                    .then(|| {
+                        anchor.with_diff_base_anchor(location.range.start)
+                            ..anchor.with_diff_base_anchor(location.range.end)
+                    })
+            })
+    }
+
     pub fn navigate_to_hover_links(
         &mut self,
         kind: Option<GotoDefinitionKind>,
@@ -1715,6 +1745,32 @@ impl Editor {
         window: &mut Window,
         cx: &mut Context<Editor>,
     ) -> Task<Result<Navigated>> {
+        if !split
+            && let [HoverLink::Text(link)] = definitions.as_slice()
+            && self
+                .diff_definition_source(&link.target.buffer, cx)
+                .is_some()
+            && let Some(range) = self.displayed_diff_definition(&link.target, cx)
+        {
+            self.change_selections(
+                SelectionEffects::scroll(Autoscroll::for_go_to_definition(
+                    self.cursor_top_offset(cx),
+                    cx,
+                ))
+                .nav_history(true)
+                .unfold(),
+                window,
+                cx,
+                |selections| selections.select_anchor_ranges([range]),
+            );
+            let target = self.navigation_entry(self.selections.newest_anchor().head(), cx);
+            if let Some(mut history) = self.nav_history.clone() {
+                history.push_tag(origin, target);
+            }
+
+            return Task::ready(Ok(Navigated::Yes));
+        }
+
         // Separate out url and file links, we can only handle one of them at most or an arbitrary number of locations
         let mut first_url_or_file = None;
         let definitions: Vec<_> = definitions
@@ -1945,6 +2001,37 @@ impl Editor {
                     } else {
                         let Some(workspace) = workspace else {
                             return Navigated::No;
+                        };
+                        let target_buffer = if let Some(source) =
+                            editor.diff_definition_source(&target_buffer, cx)
+                        {
+                            let snapshot = target_buffer.read(cx).snapshot();
+                            let file = target_buffer.read(cx).file().cloned().or_else(|| {
+                                let path = source.path?;
+                                Some(Arc::new(language::historical_file::HistoricalFile {
+                                    display_name: path.path.as_unix_str().to_owned(),
+                                    worktree_id: path.worktree_id,
+                                    path: path.path,
+                                    is_deleted: false,
+                                    is_binary: false,
+                                }))
+                            });
+                            cx.new(|cx| {
+                                let mut buffer = Buffer::local_normalized(
+                                    snapshot.text().into(),
+                                    snapshot.line_ending(),
+                                    cx,
+                                );
+                                if let Some(file) = file {
+                                    buffer.file_updated(file, cx);
+                                }
+
+                                buffer.set_capability(Capability::ReadOnly, cx);
+                                buffer.set_language(snapshot.language().cloned(), cx);
+                                buffer
+                            })
+                        } else {
+                            target_buffer
                         };
                         let pane = workspace.read(cx).active_pane().clone();
                         let offset = editor.cursor_top_offset(cx);
@@ -2398,22 +2485,17 @@ impl Editor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Task<Result<Navigated>> {
-        let Some(provider) = self.semantics_provider.clone() else {
+        let position = self.selections.newest_anchor().head();
+        let Some((buffer, head, diff_source)) = self.definition_query_position(position, cx) else {
             return Task::ready(Ok(Navigated::No));
         };
-        let head = self
-            .selections
-            .newest::<MultiBufferOffset>(&self.display_snapshot(cx))
-            .head();
-        let buffer = self.buffer.read(cx);
-        let Some((buffer, head)) = buffer.text_anchor_for_position(head, cx) else {
-            return Task::ready(Ok(Navigated::No));
-        };
-        let Some(definitions) = provider.definitions(&buffer, head, kind, cx) else {
+        let diff_version = diff_source.as_ref().map(|_| buffer.read(cx).version());
+        let Some(definitions) = self.definitions_at(&buffer, head, kind, diff_source.clone(), cx)
+        else {
             return Task::ready(Ok(Navigated::No));
         };
 
-        let nav_entry = self.navigation_entry(self.selections.newest_anchor().head(), cx);
+        let nav_entry = self.navigation_entry(position, cx);
 
         cx.spawn_in(window, async move |editor, cx| {
             let Some(definitions) = definitions.await? else {
@@ -2421,6 +2503,18 @@ impl Editor {
             };
             let navigated = editor
                 .update_in(cx, |editor, window, cx| {
+                    if diff_version.as_ref().is_some_and(|version| {
+                        !editor.definition_query_position(position, cx).is_some_and(
+                            |(current, _, source)| {
+                                current == buffer
+                                    && source == diff_source
+                                    && current.read(cx).version() == *version
+                            },
+                        )
+                    }) {
+                        return Task::ready(Ok(Navigated::No));
+                    }
+
                     editor.navigate_to_hover_links(
                         Some(kind),
                         definitions

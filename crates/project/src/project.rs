@@ -17,6 +17,7 @@ pub mod project_search;
 pub mod project_settings;
 pub mod search;
 mod symbol_index;
+pub use symbol_index::{DiffDefinitionSide, DiffDefinitionSource};
 pub mod task_inventory;
 pub mod task_store;
 pub mod telemetry_snapshot;
