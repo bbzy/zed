@@ -3,14 +3,15 @@ use buffer_diff::BufferDiff;
 use diff_ui::file_diff_view::{diff_context_control, diff_style_controls};
 use editor::display_map::ToDisplayPoint as _;
 use editor::{
-    DefaultDiffHunkRenderer, DiffHunkRenderer, Editor, EditorEvent, RowExt as _, SplittableEditor,
+    DefaultDiffHunkRenderer, DiffHunkRenderer, Editor, EditorEvent, RowExt as _, SelectionEffects,
+    SplittableEditor,
 };
 use gpui::{
     App, AppContext as _, Context, Entity, EventEmitter, Focusable as _, Render, ScrollHandle,
     Subscription, WeakEntity, Window,
 };
-use language::{Buffer, OffsetRangeExt as _, Point};
-use multi_buffer::{PathKey, excerpt_context_lines};
+use language::{Buffer, OffsetRangeExt as _, Point, ToPoint as _};
+use multi_buffer::{Anchor, MultiBufferSnapshot, PathKey, excerpt_context_lines};
 use settings::{Settings as _, StatusStyle};
 use std::{ops::Range, sync::Arc};
 use ui::{DiffStat, Divider, Tooltip, prelude::*};
@@ -446,57 +447,156 @@ impl KkDiffControls {
         if self.showing_full_file == showing_full_file {
             return;
         }
-        let view_position = if showing_full_file {
-            let editors = {
-                let editor = self.editor.read(cx);
+        let (focused, split, editors) = {
+            let editor = self.editor.read(cx);
+            (
+                editor.focused_editor().clone(),
+                editor.lhs_editor().is_some(),
                 editor
                     .lhs_editor()
                     .into_iter()
                     .chain([editor.rhs_editor()])
                     .cloned()
-                    .collect::<Vec<_>>()
-            };
-            for editor in editors {
-                editor.update(cx, |editor, cx| editor.refresh_selection_anchors(cx));
-            }
-            let focused = self.editor.read(cx).focused_editor().clone();
-            let offset = focused.update(cx, |editor, cx| {
-                let snapshot = editor.snapshot(window, cx);
-                let cursor_row = editor
-                    .selections
-                    .newest_anchor()
-                    .head()
-                    .to_display_point(&snapshot.display_snapshot)
-                    .row()
-                    .as_f64();
-                let scroll_position = editor.scroll_position(cx);
-                gpui::point(scroll_position.x, scroll_position.y - cursor_row)
-            });
-            Some((focused, offset))
-        } else {
-            None
+                    .collect::<Vec<_>>(),
+            )
         };
+        for editor in editors {
+            editor.update(cx, |editor, cx| editor.refresh_selection_anchors(cx));
+        }
+        let (selections, active, previous_buffer, offset) = focused.update(cx, |editor, cx| {
+            let snapshot = editor.snapshot(window, cx);
+            let active = *editor.selections.newest_anchor();
+            let cursor = active.head();
+            let cursor_row = cursor
+                .to_display_point(&snapshot.display_snapshot)
+                .row()
+                .as_f64();
+            let scroll_position = editor.scroll_position(cx);
+            (
+                editor.selections.all_anchors(&snapshot.display_snapshot),
+                active,
+                snapshot.buffer_snapshot().clone(),
+                gpui::point(scroll_position.x, scroll_position.y - cursor_row),
+            )
+        });
+
         self.showing_full_file = showing_full_file;
         // Expanding in place keeps selections and deleted-line anchors attached to their buffers.
         self.update_excerpts(!showing_full_file, cx);
-        if let Some((focused, offset)) = view_position {
-            focused.update(cx, |editor, cx| {
-                let snapshot = editor.snapshot(window, cx);
-                let cursor_row = editor
-                    .selections
-                    .newest_anchor()
-                    .head()
-                    .to_display_point(&snapshot.display_snapshot)
-                    .row()
-                    .as_f64();
-                editor.set_scroll_position(
-                    gpui::point(offset.x, cursor_row + offset.y),
-                    window,
-                    cx,
-                );
-            });
-        }
+        focused.update(cx, |editor, cx| {
+            let snapshot = editor.snapshot(window, cx);
+            if !showing_full_file {
+                let buffer = snapshot.buffer_snapshot();
+                let is_visible = |anchor: Anchor| {
+                    if anchor.buffer_id().is_some() {
+                        return anchor.is_valid(buffer);
+                    }
+                    // Min and Max are relative to the whole multibuffer, whose first
+                    // and last visible file positions can change when excerpts are removed.
+                    Self::source_position(&previous_buffer, anchor).is_some_and(|position| {
+                        Self::source_position(buffer, anchor) == Some(position)
+                    })
+                };
+                let cursor = active.head();
+                let cursor = if is_visible(cursor) {
+                    cursor
+                } else {
+                    let Some(cursor) = Self::source_position(&previous_buffer, cursor).and_then(
+                        |(buffer_id, point)| {
+                            Self::nearest_changed_line(buffer, buffer_id, point, !split)
+                        },
+                    ) else {
+                        return;
+                    };
+                    cursor
+                };
+
+                let restored = selections
+                    .iter()
+                    .filter_map(|selection| {
+                        if is_visible(selection.start) && is_visible(selection.end) {
+                            Some(*selection)
+                        } else if selection.id == active.id {
+                            let mut selection = *selection;
+                            selection.collapse_to(cursor, language::SelectionGoal::None);
+                            Some(selection)
+                        } else {
+                            None
+                        }
+                    })
+                    .collect::<Vec<_>>();
+                if restored.as_slice() != editor.selections.disjoint_anchors() {
+                    editor.change_selections(
+                        SelectionEffects::no_scroll(),
+                        window,
+                        cx,
+                        |selections| selections.select_anchors(restored),
+                    );
+                }
+            }
+
+            let cursor_row = editor
+                .selections
+                .newest_anchor()
+                .head()
+                .to_display_point(&snapshot.display_snapshot)
+                .row()
+                .as_f64();
+            editor.set_scroll_position(gpui::point(offset.x, cursor_row + offset.y), window, cx);
+        });
         cx.notify();
+    }
+
+    fn source_position(
+        snapshot: &MultiBufferSnapshot,
+        anchor: Anchor,
+    ) -> Option<(language::BufferId, Point)> {
+        let (anchor, buffer) = snapshot.anchor_to_buffer_anchor(anchor)?;
+        Some((anchor.buffer_id, anchor.to_point(buffer)))
+    }
+
+    fn nearest_changed_line(
+        snapshot: &MultiBufferSnapshot,
+        buffer_id: language::BufferId,
+        point: Point,
+        unified: bool,
+    ) -> Option<Anchor> {
+        let buffer = snapshot.buffer_for_id(buffer_id)?;
+        let start = snapshot.anchor_in_buffer(buffer.anchor_before(Point::zero()))?;
+        let end = snapshot.anchor_in_buffer(buffer.anchor_after(buffer.max_point()))?;
+
+        snapshot
+            .diff_hunks_in_range(start..end)
+            .filter(|hunk| hunk.buffer_id == buffer_id)
+            .filter_map(|hunk| {
+                let range = hunk.buffer_range.to_point(buffer);
+                let (row, anchor) = if range.is_empty() {
+                    if !unified || hunk.diff_base_byte_range.is_empty() {
+                        return None;
+                    }
+
+                    let diff = snapshot.diff_for_buffer_id(buffer_id)?;
+                    let base_anchor = diff
+                        .base_text()
+                        .anchor_before(hunk.diff_base_byte_range.start.0);
+                    (
+                        range.start.row,
+                        hunk.multi_buffer_range
+                            .start
+                            .with_diff_base_anchor(base_anchor),
+                    )
+                } else {
+                    let last_row = range.end.row - u32::from(range.end.column == 0);
+                    let row = point.row.clamp(range.start.row, last_row);
+                    let anchor =
+                        snapshot.anchor_in_excerpt(buffer.anchor_before(Point::new(row, 0)))?;
+                    (row, anchor)
+                };
+
+                anchor.is_valid(snapshot).then_some((row, anchor))
+            })
+            .min_by_key(|(row, _)| (row.abs_diff(point.row), *row))
+            .map(|(_, anchor)| anchor)
     }
 
     pub fn update_excerpts(&mut self, reset: bool, cx: &mut Context<Self>) {
@@ -1147,8 +1247,7 @@ mod tests {
     use gpui::TestAppContext;
 
     #[gpui::test]
-    async fn kk_diff_full_file_expansion_preserves_cursor_and_viewport(cx: &mut TestAppContext) {
-        use editor::SelectionEffects;
+    async fn kk_diff_display_modes_preserve_cursor_and_viewport(cx: &mut TestAppContext) {
         use fs::FakeFs;
         use gpui::VisualContext as _;
         use language::{Capability, Selection};
@@ -1191,9 +1290,15 @@ mod tests {
                 (settings::DiffViewStyle::Split, false, false),
                 (settings::DiffViewStyle::Split, true, false),
             ] {
-                let buffers = (0..file_count)
-                    .map(|_| {
-                        let buffer = cx.new(|cx| Buffer::local(modified.clone(), cx));
+                let unchanged_file = file_count > 1;
+                let buffers = (0..file_count + usize::from(unchanged_file))
+                    .map(|index| {
+                        let contents = if index == file_count {
+                            &original
+                        } else {
+                            &modified
+                        };
+                        let buffer = cx.new(|cx| Buffer::local(contents.clone(), cx));
                         let diff = cx.new(|cx| {
                             BufferDiff::new_with_base_text(
                                 &original,
@@ -1204,7 +1309,8 @@ mod tests {
                         (buffer, diff, true)
                     })
                     .collect::<Vec<_>>();
-                let (target, target_diff, _) = buffers.last().expect("last file").clone();
+                let (target, target_diff, _) = buffers[file_count - 1].clone();
+                let unchanged = buffers.get(file_count).cloned();
                 let editor = cx.new_window_entity(|window, cx| {
                     let multibuffer = cx.new(|cx| {
                         let mut buffer = MultiBuffer::new(Capability::ReadOnly);
@@ -1338,34 +1444,147 @@ mod tests {
                                 .as_f64();
                             (selections, cursor_row - editor.scroll_position(cx).y)
                         });
+                        for full_file in [true, false] {
+                            controls.update_in(cx, |controls, window, cx| {
+                                controls.set_full_file(full_file, window, cx)
+                            });
+                            cx.run_until_parked();
+                            cx.update(|window, cx| window.draw(cx).clear(cx));
+                            focused.update_in(cx, |editor, window, cx| {
+                                let snapshot = editor.snapshot(window, cx);
+                                assert_eq!(editor.selections.all_anchors(&snapshot.display_snapshot), before.0, "{style:?}, full_file={full_file}, left={left}, deleted={deleted}, files={file_count}, row={row}, reversed={reversed}");
+                                let cursor_row = editor.selections.newest_anchor().head().to_display_point(&snapshot.display_snapshot).row().as_f64();
+                                assert!((cursor_row - editor.scroll_position(cx).y - before.1).abs() < 0.01, "cursor moved on screen: {style:?}, full_file={full_file}, left={left}, deleted={deleted}, files={file_count}, row={row}");
+                            });
+                            if full_file {
+                                let expanded = controls.read_with(cx, |controls, cx| {
+                                    controls.capture_excerpt_layout(cx)
+                                });
+                                assert_eq!(
+                                    expanded.len(),
+                                    file_count + usize::from(unchanged_file)
+                                );
+                                assert!(
+                                    expanded.iter().all(|(_, ranges)| ranges
+                                        == &[Point::zero()..Point::new(240, 0)])
+                                );
+                                controls.update_in(cx, |controls, window, cx| {
+                                    controls.set_full_file(true, window, cx)
+                                });
+                                assert_eq!(
+                                    controls.read_with(cx, |controls, cx| controls
+                                        .capture_excerpt_layout(cx)),
+                                    expanded
+                                );
+                            }
+                        }
+                    }
+                }
+                if !deleted {
+                    let focused = editor.read_with(cx, |editor, _| editor.focused_editor().clone());
+                    let source_id = cx.update(|_, cx| {
+                        if left {
+                            target_diff.read(cx).base_text(cx).remote_id()
+                        } else {
+                            target.read(cx).remote_id()
+                        }
+                    });
+                    for (row, expected) in [(134, 120), (135, 120), (136, 150)] {
                         controls.update_in(cx, |controls, window, cx| {
-                            controls.toggle_full_file(window, cx)
+                            controls.set_full_file(true, window, cx)
+                        });
+                        focused.update_in(cx, |editor, window, cx| {
+                            let snapshot = editor.snapshot(window, cx);
+                            let source = snapshot.buffer_snapshot();
+                            let buffer = source.buffer_for_id(source_id).expect("selected file");
+                            let anchor = source
+                                .anchor_in_excerpt(buffer.anchor_before(Point::new(row, 1)))
+                                .expect("cursor in full file");
+                            let tail = source
+                                .anchor_in_excerpt(buffer.anchor_before(Point::new(row, 4)))
+                                .expect("selection in full file");
+                            editor.change_selections(
+                                SelectionEffects::no_scroll(),
+                                window,
+                                cx,
+                                |selections| selections.select_ranges([tail..anchor]),
+                            );
+                            let cursor_row = anchor
+                                .to_display_point(&snapshot.display_snapshot)
+                                .row()
+                                .as_f64();
+                            editor.set_scroll_position(
+                                gpui::point(0., cursor_row - 5.25),
+                                window,
+                                cx,
+                            );
+                        });
+                        controls.update_in(cx, |controls, window, cx| {
+                            controls.set_full_file(false, window, cx)
                         });
                         cx.run_until_parked();
                         cx.update(|window, cx| window.draw(cx).clear(cx));
                         focused.update_in(cx, |editor, window, cx| {
                             let snapshot = editor.snapshot(window, cx);
-                            assert_eq!(editor.selections.all_anchors(&snapshot.display_snapshot), before.0, "{style:?}, left={left}, deleted={deleted}, files={file_count}, row={row}, reversed={reversed}");
-                            let cursor_row = editor.selections.newest_anchor().head().to_display_point(&snapshot.display_snapshot).row().as_f64();
-                            assert!((cursor_row - editor.scroll_position(cx).y - before.1).abs() < 0.01, "cursor moved on screen: {style:?}, left={left}, deleted={deleted}, files={file_count}, row={row}");
+                            let selection = editor.selections.newest_anchor();
+                            assert_eq!(selection.start, selection.end);
+                            let cursor = selection.head();
+                            let (anchor, buffer) = snapshot
+                                .buffer_snapshot()
+                                .anchor_to_buffer_anchor(cursor)
+                                .expect("cursor on a changed line");
+                            assert_eq!(buffer.remote_id(), source_id);
+                            assert_eq!(anchor.to_point(buffer), Point::new(expected, 0));
+                            let cursor_row = cursor
+                                .to_display_point(&snapshot.display_snapshot)
+                                .row()
+                                .as_f64();
+                            assert!(
+                                (cursor_row - editor.scroll_position(cx).y - 5.25).abs() < 0.01
+                            );
                         });
-                        let expanded = controls
-                            .read_with(cx, |controls, cx| controls.capture_excerpt_layout(cx));
-                        assert_eq!(expanded.len(), file_count);
-                        assert!(
-                            expanded
-                                .iter()
-                                .all(|(_, ranges)| ranges == &[Point::zero()..Point::new(240, 0)])
-                        );
-                        controls.update_in(cx, |controls, window, cx| {
-                            controls.set_full_file(true, window, cx)
-                        });
-                        assert_eq!(
-                            controls
-                                .read_with(cx, |controls, cx| controls.capture_excerpt_layout(cx)),
-                            expanded
-                        );
                     }
+                }
+                if let Some((unchanged, diff, _)) = unchanged {
+                    controls.update_in(cx, |controls, window, cx| {
+                        controls.set_full_file(true, window, cx)
+                    });
+                    let focused = editor.read_with(cx, |editor, _| editor.focused_editor().clone());
+                    let unchanged_id = focused.update_in(cx, |editor, window, cx| {
+                        let snapshot = editor.snapshot(window, cx);
+                        let source = snapshot.buffer_snapshot();
+                        let id = if left {
+                            diff.read(cx).base_text(cx).remote_id()
+                        } else {
+                            unchanged.read(cx).remote_id()
+                        };
+                        let buffer = source
+                            .buffer_for_id(id)
+                            .expect("unchanged file in full view");
+                        let anchor = source
+                            .anchor_in_excerpt(buffer.anchor_before(buffer.max_point()))
+                            .expect("cursor at the end of the unchanged file");
+                        editor.change_selections(
+                            SelectionEffects::no_scroll(),
+                            window,
+                            cx,
+                            |selections| selections.select_ranges([anchor..anchor]),
+                        );
+                        id
+                    });
+                    controls.update_in(cx, |controls, window, cx| {
+                        controls.set_full_file(false, window, cx)
+                    });
+                    cx.run_until_parked();
+                    focused.update_in(cx, |editor, window, cx| {
+                        let snapshot = editor.snapshot(window, cx);
+                        assert!(
+                            snapshot
+                                .buffer_snapshot()
+                                .buffer_for_id(unchanged_id)
+                                .is_none()
+                        );
+                    });
                 }
             }
         }
