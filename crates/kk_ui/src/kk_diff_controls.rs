@@ -496,10 +496,6 @@ impl KkDiffControls {
                 );
             });
         }
-        let right = self.editor.read(cx).rhs_editor().clone();
-        right.update(cx, |editor, cx| {
-            editor.set_allow_diff_scrollbar_markers(self.showing_full_file, cx);
-        });
         cx.notify();
     }
 

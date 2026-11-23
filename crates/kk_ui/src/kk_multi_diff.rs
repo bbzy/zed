@@ -523,7 +523,7 @@ impl KkMultiDiff {
                 editor.set_double_click_in_multibuffer(settings::DoubleClickInMultibuffer::Select);
                 editor.set_read_only(!working_copy);
                 editor.set_show_diff_review_button(true, cx);
-                editor.set_allow_diff_scrollbar_markers(showing_full_file, cx);
+                editor.set_allow_diff_scrollbar_markers(true, cx);
             });
             editor
         });

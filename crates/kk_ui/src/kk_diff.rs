@@ -1533,7 +1533,7 @@ impl KkDiff {
             );
             editor.rhs_editor().update(cx, |editor, cx| {
                 editor.set_double_click_in_multibuffer(settings::DoubleClickInMultibuffer::Select);
-                editor.set_allow_diff_scrollbar_markers(showing_full_file, cx);
+                editor.set_allow_diff_scrollbar_markers(true, cx);
                 editor.set_show_diff_review_button(true, cx);
             });
             editor
@@ -4207,6 +4207,17 @@ mod tests {
             });
         });
         assert_diff_navigation_controls(&editor, cx);
+        let controls = view.read_with(cx, |view, _| view.controls.clone());
+        controls.update_in(cx, |controls, window, cx| {
+            controls.toggle_full_file(window, cx)
+        });
+        assert!(!controls.read_with(cx, |controls, _| controls.showing_full_file));
+        let deletion_markers =
+            scrollbar_diff_marker_positions(cx, |colors| colors.version_control_deleted);
+        assert_eq!(deletion_markers.len(), 1);
+        controls.update_in(cx, |controls, window, cx| {
+            controls.toggle_full_file(window, cx)
+        });
         editor.update_in(cx, |editor, window, cx| {
             editor.rhs_editor().update(cx, |right, cx| {
                 right.change_selections(
@@ -4505,14 +4516,13 @@ mod tests {
                     .map(|(_, ranges)| ranges)
                     .collect::<Vec<_>>()
             );
-            assert_eq!(
+            assert!(
                 clone
                     .editor
                     .read(cx)
                     .rhs_editor()
                     .read(cx)
-                    .diff_scrollbar_markers_enabled(cx),
-                clone.controls.read(cx).showing_full_file
+                    .diff_scrollbar_markers_enabled(cx)
             );
             assert_ne!(view.editor, clone.editor);
             assert_ne!(view.buffer, clone.buffer);
@@ -4722,6 +4732,39 @@ mod tests {
         }
     }
 
+    fn scrollbar_diff_marker_positions(
+        cx: &mut gpui::VisualTestContext,
+        color: impl FnOnce(&theme::ThemeColors) -> gpui::Hsla,
+    ) -> Vec<gpui::ScaledPixels> {
+        cx.update(|window, cx| {
+            window.refresh();
+            window.draw(cx).clear(cx);
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            let colors = cx.theme().colors();
+            let quads = window.painted_quads();
+            let track = quads
+                .iter()
+                .filter(|quad| {
+                    quad.background == colors.scrollbar_track_background.into()
+                        && quad.border_color == colors.scrollbar_track_border
+                        && quad.bounds.size.width < quad.bounds.size.height
+                })
+                .max_by(|left, right| left.bounds.right().0.total_cmp(&right.bounds.right().0))
+                .expect("vertical scrollbar track");
+            let color = color(colors);
+            quads
+                .iter()
+                .filter(|quad| {
+                    quad.background == color.into() && track.bounds.contains(&quad.bounds.center())
+                })
+                .map(|quad| quad.bounds.origin.y - track.bounds.origin.y)
+                .collect()
+        })
+    }
+
     #[gpui::test(iterations = 3)]
     async fn kk_diff_native_controls_restore_and_multifile(cx: &mut TestAppContext) {
         cx.executor().allow_parking();
@@ -4853,6 +4896,11 @@ mod tests {
             window.refresh();
             window.draw(cx).clear(cx);
         });
+        let modified_marker_positions = |cx: &mut gpui::VisualTestContext| {
+            scrollbar_diff_marker_positions(cx, |colors| colors.version_control_modified)
+        };
+        let full_file_markers = modified_marker_positions(cx);
+        assert!(!full_file_markers.is_empty());
         assert!(cx.debug_bounds("solo-diff-style-controls").is_some());
         let toggle = cx
             .debug_bounds("ICON-ChevronDownUp")
@@ -4861,6 +4909,9 @@ mod tests {
         cx.run_until_parked();
         cx.update(|window, cx| window.draw(cx).clear(cx));
         assert!(!controls.read_with(cx, |controls, _| controls.showing_full_file));
+        let changes_only_markers = modified_marker_positions(cx);
+        assert!(!changes_only_markers.is_empty());
+        assert_ne!(changes_only_markers, full_file_markers);
         editor.update_in(cx, |editor, window, cx| {
             editor.rhs_editor().update(cx, |right, cx| {
                 let prompt = right
@@ -4922,6 +4973,7 @@ mod tests {
                 });
             });
             cx.update(|window, cx| window.draw(cx).clear(cx));
+            assert!(!modified_marker_positions(cx).is_empty(), "{style:?}");
             let cursor = editor.read_with(cx, |editor, cx| {
                 let selected = if style == DiffViewStyle::Split {
                     editor.lhs_editor().expect("rendered left editor")
@@ -5059,6 +5111,7 @@ mod tests {
             .await
             .expect("multi-file diff");
         cx.condition(&multi, |view, _| !view.loading).await;
+        assert!(!modified_marker_positions(cx).is_empty());
         let editor = cx
             .read(|cx| (&multi as &dyn workspace::ItemHandle).act_as::<SplittableEditor>(cx))
             .expect("native multi-file editor");
@@ -5214,6 +5267,12 @@ mod tests {
             1
         );
         assert_ne!(original, modified);
+        cx.update_global::<SettingsStore, _>(|store, cx| {
+            store
+                .set_user_settings(r#"{"scrollbar":{"show":"always","diff":false}}"#, cx)
+                .expect("disabled scrollbar diff markers");
+        });
+        assert!(modified_marker_positions(cx).is_empty());
     }
 
     #[gpui::test]
