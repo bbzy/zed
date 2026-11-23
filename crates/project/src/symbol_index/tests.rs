@@ -1046,6 +1046,54 @@ fn scheduled_prebuild(project: &Entity<Project>, cx: &mut TestAppContext) -> Sha
     })
 }
 
+fn set_tree_sitter(enabled: bool, cx: &mut TestAppContext) {
+    cx.update(|cx| {
+        SettingsStore::update(cx, |settings, cx| {
+            settings.update_user_settings(cx, |content| {
+                content.enable_tree_sitter = Some(enabled);
+            });
+        });
+    });
+    cx.run_until_parked();
+}
+
+#[gpui::test]
+async fn syntax_index_global_setting_cancels_prebuild_and_resumes(cx: &mut TestAppContext) {
+    let (_, project, buffer) = setup(cx).await;
+    let store = project.read_with(cx, |project, _| project.lsp_store());
+    let build_lock = store.read_with(cx, |store, _| store.syntax_index_build_lock_for_test());
+    let guard = build_lock.lock().await;
+    let pending = scheduled_prebuild(&project, cx);
+    assert!(store.read_with(cx, |store, _| store.syntax_index_progress().is_some()));
+
+    set_tree_sitter(false, cx);
+    assert!(store.read_with(cx, |store, _| store.syntax_index_progress().is_none()));
+    assert!(store.read_with(cx, |store, _| store.symbol_index.scans.lock().is_empty()));
+    assert!(!project.read_with(cx, |project, cx| {
+        project.supports_syntax_symbols(&buffer, cx)
+    }));
+    let offset = buffer.read_with(cx, |buffer, _| buffer.text().find("reset").unwrap());
+    assert!(
+        project
+            .update(cx, |project, cx| project.definitions(&buffer, offset, cx))
+            .await
+            .unwrap()
+            .is_none_or(|locations| locations.is_empty())
+    );
+    assert!(pending.await.is_err());
+    drop(guard);
+
+    set_tree_sitter(true, cx);
+    assert!(scheduled_prebuild(&project, cx).await.is_ok());
+    assert!(
+        project
+            .update(cx, |project, cx| project.definitions(&buffer, offset, cx))
+            .await
+            .unwrap()
+            .is_some_and(|locations| !locations.is_empty())
+    );
+}
+
 #[gpui::test]
 async fn syntax_index_uses_rkyv_postings_for_definitions_and_references(cx: &mut TestAppContext) {
     cx.executor().allow_parking();
@@ -1123,8 +1171,18 @@ async fn syntax_index_uses_rkyv_postings_for_definitions_and_references(cx: &mut
     drop((definitions, references, buffer, project, cold));
     cx.run_until_parked();
 
+    set_tree_sitter(false, cx);
     let reopened = Project::test(fs::RealFs::new(cx.executor()), [root.as_path()], cx).await;
     reopened.read_with(cx, |project, _| project.languages().add(cpp_language()));
+    cx.executor().advance_clock(Duration::from_millis(250));
+    cx.run_until_parked();
+    reopened.read_with(cx, |project, cx| {
+        let store = project.lsp_store.read(cx);
+        assert!(store.symbol_index.disk_build.lock().is_none());
+        assert!(store.symbol_index.scans.lock().is_empty());
+    });
+
+    set_tree_sitter(true, cx);
     let warm = scheduled_prebuild(&reopened, cx).await.unwrap();
     assert_eq!(warm.source_reads, 0);
     assert!(!warm.archives.is_empty());

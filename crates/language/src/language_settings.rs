@@ -28,12 +28,12 @@ use std::{num::NonZeroU32, path::Path, sync::Arc, time::Duration};
 use text::ToOffset;
 
 #[derive(RegisterSetting)]
-pub(crate) struct TreeSitterSettings {
+pub struct TreeSitterSettings {
     enabled: bool,
 }
 
 impl TreeSitterSettings {
-    pub(crate) fn enabled(cx: &App) -> bool {
+    pub fn enabled(cx: &App) -> bool {
         Self::try_get(cx).is_none_or(|settings| settings.enabled)
     }
 }

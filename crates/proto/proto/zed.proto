@@ -452,7 +452,8 @@ message Envelope {
     CancelSyntaxSymbols cancel_syntax_symbols = 509;
     UpdateSyntaxIndexProgress update_syntax_index_progress = 510;
     GetRemoteServerVersion get_remote_server_version = 511;
-    GetRemoteServerVersionResponse get_remote_server_version_response = 512; // current max
+    GetRemoteServerVersionResponse get_remote_server_version_response = 512;
+    UpdateTreeSitterSettings update_tree_sitter_settings = 513; // current max
   }
 
   reserved 87 to 88;
@@ -535,6 +536,7 @@ message RemoteStarted {
   bool supports_syntax_symbols = 1;
   bool supports_server_version = 2;
   bool supports_syntax_definition_source = 3;
+  bool supports_tree_sitter_settings = 4;
 }
 
 message SpawnKernel {

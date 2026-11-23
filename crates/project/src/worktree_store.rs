@@ -285,6 +285,7 @@ pub struct WorktreeStore {
         HashMap<Arc<SanitizedPath>, Shared<Task<Result<Entity<Worktree>, Arc<anyhow::Error>>>>>,
     initial_scan_complete: (watch::Sender<bool>, watch::Receiver<bool>),
     state: WorktreeStoreState,
+    tree_sitter_settings: Option<proto::UpdateTreeSitterSettings>,
 }
 
 #[derive(Debug)]
@@ -322,6 +323,7 @@ impl WorktreeStore {
     ) -> Self {
         Self {
             next_entry_id: Default::default(),
+            tree_sitter_settings: None,
             next_worktree_id,
             loading_worktrees: Default::default(),
             downstream_client: None,
@@ -342,6 +344,7 @@ impl WorktreeStore {
     ) -> Self {
         Self {
             next_entry_id: Default::default(),
+            tree_sitter_settings: None,
             next_worktree_id,
             loading_worktrees: Default::default(),
             downstream_client: None,
@@ -924,6 +927,40 @@ impl WorktreeStore {
         cx.background_spawn(async move { task.await.map_err(|error| (*error).cloned()) })
     }
 
+    pub(super) fn sync_tree_sitter_settings(&mut self, force: bool, cx: &App) {
+        let Some((client, _)) = self.upstream_client() else {
+            return;
+        };
+        if !client.supports_tree_sitter_settings() {
+            return;
+        }
+
+        let enabled = language::language_settings::TreeSitterSettings::enabled(cx);
+        if force
+            || self
+                .tree_sitter_settings
+                .as_ref()
+                .is_none_or(|state| state.enabled != enabled)
+        {
+            let settings = self.tree_sitter_settings(enabled);
+            client.send(settings).log_err();
+        }
+    }
+
+    fn tree_sitter_settings(&mut self, enabled: bool) -> proto::UpdateTreeSitterSettings {
+        let revision = self
+            .tree_sitter_settings
+            .as_ref()
+            .map_or(1, |state| state.revision + 1);
+        let settings = proto::UpdateTreeSitterSettings {
+            project_id: REMOTE_SERVER_PROJECT_ID,
+            revision,
+            enabled,
+        };
+        self.tree_sitter_settings = Some(settings.clone());
+        settings
+    }
+
     fn create_remote_worktree(
         &mut self,
         client: AnyProtoClient,
@@ -944,6 +981,13 @@ impl WorktreeStore {
             abs_path = "~/".to_string();
         }
 
+        let tree_sitter_settings = if client.supports_tree_sitter_settings() {
+            let enabled = language::language_settings::TreeSitterSettings::enabled(cx);
+            Some(self.tree_sitter_settings(enabled))
+        } else {
+            None
+        };
+
         cx.spawn(async move |this, cx| {
             let this = this.upgrade().context("Dropped worktree store")?;
 
@@ -953,6 +997,7 @@ impl WorktreeStore {
                     project_id: REMOTE_SERVER_PROJECT_ID,
                     path: path.to_proto(),
                     visible,
+                    tree_sitter_settings,
                 })
                 .await?;
 

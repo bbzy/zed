@@ -502,6 +502,103 @@ async fn syntax_symbols_remote_prebuild_keeps_heartbeat_and_file_requests_respon
     }));
 }
 
+#[gpui::test(iterations = 5)]
+async fn syntax_symbols_remote_global_setting_controls_server_prebuild(
+    cx: &mut TestAppContext,
+    server_cx: &mut TestAppContext,
+) {
+    cx.update(|cx| {
+        let settings = settings::SettingsStore::test(cx);
+        cx.set_global(settings);
+    });
+    let set_tree_sitter = |enabled, cx: &mut TestAppContext| {
+        cx.update(|cx| {
+            settings::SettingsStore::update(cx, |settings, cx| {
+                settings.update_user_settings(cx, |content| {
+                    content.enable_tree_sitter = Some(enabled);
+                });
+            });
+        });
+    };
+    set_tree_sitter(false, cx);
+    let (project, buffer, headless) = setup(cx, server_cx).await;
+    let store = headless.read_with(server_cx, |project, _| project.lsp_store.clone());
+    let remote = project.read_with(cx, |project, _| project.remote_client().unwrap());
+    let client = remote.read_with(cx, |remote, _| remote.proto_client());
+    assert!(client.supports_tree_sitter_settings());
+    server_cx
+        .executor()
+        .advance_clock(std::time::Duration::from_millis(250));
+    cx.run_until_parked();
+    let log = store.read_with(server_cx, |store, _| store.syntax_index_log_since(0).2);
+    assert!(log.is_empty(), "{log:?}");
+
+    let build_lock = store.read_with(server_cx, |store, _| {
+        store.syntax_index_build_lock_for_test()
+    });
+    let guard = build_lock.lock().await;
+    set_tree_sitter(true, cx);
+    cx.run_until_parked();
+    server_cx
+        .executor()
+        .advance_clock(std::time::Duration::from_millis(250));
+    cx.run_until_parked();
+    assert!(store.read_with(server_cx, |store, _| {
+        store.syntax_index_progress().is_some()
+    }));
+
+    set_tree_sitter(false, cx);
+    cx.run_until_parked();
+    drop(guard);
+    cx.run_until_parked();
+    assert!(store.read_with(server_cx, |store, _| {
+        store.syntax_index_progress().is_none()
+    }));
+    let log = store.read_with(server_cx, |store, _| store.syntax_index_log_since(0).2);
+    assert!(
+        log.iter().any(|line| line.contains("indexing disabled")),
+        "{log:?}"
+    );
+
+    let (reconnected, wait_for_reconnect) = futures::channel::oneshot::channel();
+    let _subscription = cx.update(|cx| {
+        let mut reconnected = Some(reconnected);
+        cx.subscribe(&remote, move |_, event, _| {
+            if matches!(event, remote::RemoteClientEvent::Reconnected)
+                && let Some(reconnected) = reconnected.take()
+            {
+                reconnected.send(()).unwrap();
+            }
+        })
+    });
+    remote
+        .update(cx, |remote, cx| remote.simulate_disconnect(cx))
+        .await;
+    set_tree_sitter(true, cx);
+    set_tree_sitter(false, cx);
+    set_tree_sitter(true, cx);
+    wait_for_reconnect.await.unwrap();
+    cx.run_until_parked();
+
+    // A delayed update from the original open must not restore the old disabled value.
+    client
+        .send(rpc::proto::UpdateTreeSitterSettings {
+            project_id: rpc::proto::REMOTE_SERVER_PROJECT_ID,
+            revision: 1,
+            enabled: false,
+        })
+        .unwrap();
+    cx.run_until_parked();
+    let offset = buffer.read_with(cx, |buffer, _| buffer.text().rfind("reset").unwrap());
+    assert!(
+        project
+            .update(cx, |project, cx| project.definitions(&buffer, offset, cx))
+            .await
+            .unwrap()
+            .is_some_and(|locations| !locations.is_empty())
+    );
+}
+
 #[gpui::test]
 async fn syntax_symbols_remote_disconnect_finishes_progress_and_keeps_logs(
     cx: &mut TestAppContext,

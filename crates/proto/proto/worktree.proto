@@ -33,10 +33,17 @@ message Entry {
   bool is_unloaded = 14;
 }
 
+message UpdateTreeSitterSettings {
+  uint64 project_id = 1;
+  uint64 revision = 2;
+  bool enabled = 3;
+}
+
 message AddWorktree {
   string path = 1;
   uint64 project_id = 2;
   bool visible = 3;
+  UpdateTreeSitterSettings tree_sitter_settings = 4;
 }
 
 message AddWorktreeResponse {

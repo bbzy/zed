@@ -20,7 +20,7 @@ use gpui::{App, AppContext as _, Context, Entity, FutureExt as _, Global, Priori
 use language::{
     Buffer, BufferSnapshot, CodeLabel, Language, LanguageRegistry, Location, ToOffset,
     ToPointUtf16,
-    language_settings::AllLanguageSettings,
+    language_settings::{AllLanguageSettings, TreeSitterSettings},
     symbol_index::{Document, Index, IndexFile, IndexSource, SymbolLanguage, SymbolLocation},
 };
 use parking_lot::Mutex;
@@ -168,11 +168,13 @@ struct DiskBuild {
     generation: DiskGeneration,
     task: Shared<DiskTask>,
     obsolete: Arc<AtomicBool>,
+    abort: AbortHandle,
 }
 
 impl Drop for DiskBuild {
     fn drop(&mut self) {
         self.obsolete.store(true, Ordering::Relaxed);
+        self.abort.abort();
     }
 }
 
@@ -193,12 +195,15 @@ pub(super) struct SymbolIndexStore {
     progress_build: Mutex<Option<u64>>,
     refresh: Mutex<Option<Task<()>>>,
     refresh_pending: Arc<AtomicBool>,
+    enabled: Cell<bool>,
+    remote_settings: RefCell<Option<proto::UpdateTreeSitterSettings>>,
 }
 
 impl SymbolIndexStore {
     pub(super) fn local(cx: &mut App) -> Self {
         Self {
             build_lock: cx.default_global::<SymbolIndexBuildQueue>().0.clone(),
+            enabled: Cell::new(TreeSitterSettings::enabled(cx)),
             ..Self::default()
         }
     }
@@ -1283,10 +1288,11 @@ impl LspStore {
     }
 
     pub(super) fn syntax_language_supported(&self, buffer: &Entity<Buffer>, cx: &App) -> bool {
-        buffer.read(cx).language().is_some_and(|language| {
-            SymbolLanguage::for_name(language.name().as_ref()).is_some()
-                && language.grammar().is_some()
-        })
+        self.tree_sitter_enabled(cx)
+            && buffer.read(cx).language().is_some_and(|language| {
+                SymbolLanguage::for_name(language.name().as_ref()).is_some()
+                    && language.grammar().is_some()
+            })
     }
 
     fn supports_syntax_symbols(&self, buffer: &Entity<Buffer>, cx: &App) -> bool {
@@ -1370,7 +1376,7 @@ impl LspStore {
     }
 
     pub(super) fn refresh_symbol_index(&self, cx: &mut Context<Self>) {
-        if self.as_local().is_none() {
+        if self.as_local().is_none() || !self.tree_sitter_enabled(cx) {
             return;
         }
 
@@ -1398,6 +1404,10 @@ impl LspStore {
                 .await;
             pending.store(false, Ordering::Relaxed);
             this.update(cx, |store, cx| {
+                if !store.tree_sitter_enabled(cx) {
+                    return;
+                }
+
                 let Some(fs) = store.symbol_index_fs() else {
                     return;
                 };
@@ -1779,7 +1789,107 @@ impl LspStore {
         cx.background_spawn(async move { task.await.map_err(|error| anyhow::anyhow!("{error:#}")) })
     }
 
+    fn tree_sitter_enabled(&self, cx: &App) -> bool {
+        TreeSitterSettings::enabled(cx)
+            && self
+                .symbol_index
+                .remote_settings
+                .borrow()
+                .as_ref()
+                .is_none_or(|settings| settings.enabled)
+    }
+
+    pub fn apply_remote_tree_sitter_settings(
+        &self,
+        settings: proto::UpdateTreeSitterSettings,
+        cx: &mut Context<Self>,
+    ) {
+        if self.as_local().is_none()
+            || !self.downstream_client().is_some_and(|(client, id)| {
+                !client.is_via_collab()
+                    && id == proto::REMOTE_SERVER_PROJECT_ID
+                    && settings.project_id == id
+            })
+        {
+            return;
+        }
+        {
+            let mut current = self.symbol_index.remote_settings.borrow_mut();
+            // Worktree requests and live updates run independently on the server.
+            if current
+                .as_ref()
+                .is_some_and(|current| current.revision >= settings.revision)
+            {
+                return;
+            }
+            *current = Some(settings);
+        }
+
+        self.update_symbol_index_settings(cx);
+    }
+
+    pub(super) async fn handle_update_tree_sitter_settings(
+        this: Entity<Self>,
+        envelope: TypedEnvelope<proto::UpdateTreeSitterSettings>,
+        mut cx: gpui::AsyncApp,
+    ) -> Result<()> {
+        this.update(&mut cx, |store, cx| {
+            store.apply_remote_tree_sitter_settings(envelope.payload, cx);
+        });
+        Ok(())
+    }
+
+    fn stop_symbol_index(&self, cx: &mut Context<Self>) {
+        let index = &self.symbol_index;
+        let refresh = index.refresh.lock().take();
+        index.refresh_pending.store(false, Ordering::Relaxed);
+        let build = index.disk_build.lock().take();
+        if let Some(build) = &build {
+            build.obsolete.store(true, Ordering::Relaxed);
+        }
+        let scans = std::mem::take(&mut *index.scans.lock());
+        let disk = {
+            let mut jobs = index.jobs.lock();
+            jobs.settings_generation = jobs.settings_generation.wrapping_add(1);
+            jobs.pending.clear();
+            jobs.disk.take()
+        };
+        for query in index.remote_queries.lock().active.values() {
+            query.abort();
+        }
+        *index.progress_build.lock() = None;
+        if self.syntax_index_progress().is_some() {
+            let message = "Tree-sitter indexing disabled".to_owned();
+            self.publish_syntax_index_progress(
+                proto::UpdateSyntaxIndexProgress {
+                    status: Some(message.clone()),
+                    log_lines: vec![message],
+                    ..Default::default()
+                },
+                self.as_local().is_none(),
+                cx,
+            );
+        }
+        drop((refresh, scans, build));
+        cx.background_spawn(async move { drop(disk) }).detach();
+    }
+
     pub(super) fn update_symbol_index_settings(&self, cx: &mut Context<Self>) {
+        let enabled = self.tree_sitter_enabled(cx);
+        let was_enabled = self.symbol_index.enabled.replace(enabled);
+        if !enabled {
+            if was_enabled || self.syntax_index_progress().is_some() {
+                self.stop_symbol_index(cx);
+            }
+            return;
+        }
+        if !was_enabled {
+            self.refresh_symbol_index(cx);
+        }
+        if self.as_local().is_none() {
+            return;
+        }
+
         let jobs = &self.symbol_index.jobs;
         if jobs.lock().settings.is_none() {
             return;
@@ -1871,7 +1981,7 @@ impl LspStore {
         mut cx: gpui::AsyncApp,
     ) -> Result<()> {
         this.update(&mut cx, |store, cx| {
-            if store.upstream_client().is_some() {
+            if store.upstream_client().is_some() && store.tree_sitter_enabled(cx) {
                 store.publish_syntax_index_progress(envelope.payload, true, cx);
             }
         });
@@ -1996,13 +2106,23 @@ impl LspStore {
         // handle so that a foreground waiter cannot run the inner future.
         let obsolete = Arc::new(AtomicBool::new(false));
         let obsolete_for_worker = obsolete.clone();
+        let (abort, cancellation) = AbortHandle::new_pair();
         let task = cx
             .background_executor()
             .spawn_with_priority(
                 Priority::Low,
                 async move {
-                    let (worktrees, mut progress) = snapshots.await?;
-                    let guard = build_lock.lock_owned().await;
+                    let preflight = async move {
+                        let (worktrees, progress) = snapshots.await?;
+                        Ok::<_, Arc<anyhow::Error>>((
+                            worktrees,
+                            progress,
+                            build_lock.lock_owned().await,
+                        ))
+                    };
+                    let (worktrees, mut progress, guard) = Abortable::new(preflight, cancellation)
+                        .await
+                        .map_err(|_| Arc::new(anyhow::anyhow!("Syntax index build cancelled")))??;
                     let current = || {
                         let jobs = jobs.lock();
                         !obsolete_for_worker.load(Ordering::Relaxed)
@@ -2077,6 +2197,7 @@ impl LspStore {
             generation,
             task: task.clone(),
             obsolete,
+            abort,
         });
         task
     }
@@ -2089,6 +2210,9 @@ impl LspStore {
         trace: SymbolQueryTrace,
         cx: &mut Context<Self>,
     ) -> Task<Result<Option<Vec<LocationLink>>>> {
+        if !self.tree_sitter_enabled(cx) {
+            return Task::ready(Ok(None));
+        }
         if self.upstream_client().is_some() {
             let kind = if declarations {
                 proto::get_syntax_symbols::Kind::Declaration
@@ -2312,6 +2436,9 @@ impl LspStore {
         trace: SymbolQueryTrace,
         cx: &mut Context<Self>,
     ) -> Task<Result<Option<Vec<Location>>>> {
+        if !self.tree_sitter_enabled(cx) {
+            return Task::ready(Ok(None));
+        }
         if self.upstream_client().is_some() {
             let point = offset.to_point_utf16(&buffer.read(cx).snapshot());
             let task = self.request_remote_syntax_symbols(
@@ -2524,6 +2651,9 @@ impl LspStore {
         trace: SymbolQueryTrace,
         cx: &mut Context<Self>,
     ) -> Task<Result<Vec<CompletionResponse>>> {
+        if !self.tree_sitter_enabled(cx) {
+            return Task::ready(Ok(Vec::new()));
+        }
         if self.upstream_client().is_some() {
             let point = offset.to_point_utf16(&buffer.read(cx).snapshot());
             let task = self.request_remote_syntax_symbols(
@@ -2862,6 +2992,9 @@ async fn build_disk_index(
         let archive = if let Some(archive) = archive {
             match archive.lock() {
                 Ok(guard) => {
+                    if obsolete.load(Ordering::Relaxed) {
+                        return None;
+                    }
                     if let Some((old, _)) =
                         previous.and_then(|index| index.archives.get(&worktree.id()))
                     {

@@ -9810,8 +9810,22 @@ fn language_settings_data() -> Box<[SettingsPageItem]> {
         ]
     }
 
-    fn global_only_miscellaneous_sub_section() -> [SettingsPageItem; 4] {
+    fn global_only_miscellaneous_sub_section() -> [SettingsPageItem; 5] {
         [
+            SettingsPageItem::SettingItem(SettingItem {
+                title: "Enable Tree-sitter",
+                description: "Enable Tree-sitter syntax parsing and project symbol indexing.",
+                field: Box::new(SettingField {
+                    organization_override: None,
+                    json_path: Some("enable_tree_sitter"),
+                    pick: |settings_content| settings_content.enable_tree_sitter.as_ref(),
+                    write: |settings_content, value, _| {
+                        settings_content.enable_tree_sitter = value;
+                    },
+                }),
+                metadata: None,
+                files: USER,
+            }),
             SettingsPageItem::SettingItem(SettingItem {
                 title: "Image Viewer",
                 description: "The unit for image file sizes.",

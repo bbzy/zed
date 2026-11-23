@@ -1701,6 +1701,7 @@ pub(crate) struct ChannelClient {
     remote_started: Signal<()>,
     peer_supports_syntax_symbols: AtomicBool,
     peer_supports_syntax_definition_source: AtomicBool,
+    peer_supports_tree_sitter_settings: AtomicBool,
     peer_supports_server_version: AtomicBool,
     has_wsl_interop: bool,
     executor: BackgroundExecutor,
@@ -1732,6 +1733,7 @@ impl ChannelClient {
             remote_started: Signal::new(cx),
             peer_supports_syntax_symbols: AtomicBool::new(false),
             peer_supports_syntax_definition_source: AtomicBool::new(false),
+            peer_supports_tree_sitter_settings: AtomicBool::new(false),
             peer_supports_server_version: AtomicBool::new(false),
             has_wsl_interop,
         })
@@ -1746,6 +1748,7 @@ impl ChannelClient {
         let envelope = proto::RemoteStarted {
             supports_syntax_symbols: true,
             supports_syntax_definition_source: true,
+            supports_tree_sitter_settings: true,
             supports_server_version: true,
         }
         .into_envelope(handshake_id, None, None);
@@ -1823,6 +1826,8 @@ impl ChannelClient {
                 .store(started.supports_syntax_symbols, SeqCst);
             this.peer_supports_syntax_definition_source
                 .store(started.supports_syntax_definition_source, SeqCst);
+            this.peer_supports_tree_sitter_settings
+                .store(started.supports_tree_sitter_settings, SeqCst);
             this.peer_supports_server_version
                 .store(started.supports_server_version, SeqCst);
             this.remote_started.set(());
@@ -2134,6 +2139,10 @@ impl ChannelClient {
 }
 
 impl ProtoClient for ChannelClient {
+    fn supports_tree_sitter_settings(&self) -> bool {
+        self.peer_supports_tree_sitter_settings.load(SeqCst)
+    }
+
     fn supports_syntax_definition_source(&self) -> bool {
         self.peer_supports_syntax_definition_source.load(SeqCst)
     }
@@ -2298,6 +2307,9 @@ mod tests {
         assert!(!remote.read_with(cx, |remote, _| {
             remote.proto_client().supports_syntax_definition_source()
         }));
+        assert!(!remote.read_with(cx, |remote, _| {
+            remote.proto_client().supports_tree_sitter_settings()
+        }));
 
         remote.update(cx, |remote, _| {
             remote.client.send(proto::Test { id: 1 }).unwrap();
@@ -2334,6 +2346,7 @@ mod tests {
                 proto::RemoteStarted {
                     supports_syntax_symbols: true,
                     supports_syntax_definition_source: true,
+                    supports_tree_sitter_settings: true,
                     supports_server_version: true,
                 }
                 .into_envelope(server_greeting_id, None, None),
@@ -2346,6 +2359,9 @@ mod tests {
         }));
         assert!(remote.read_with(cx, |remote, _| {
             remote.proto_client().supports_syntax_definition_source()
+        }));
+        assert!(remote.read_with(cx, |remote, _| {
+            remote.proto_client().supports_tree_sitter_settings()
         }));
 
         assert!(matches!(

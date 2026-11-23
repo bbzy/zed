@@ -624,6 +624,14 @@ impl HeadlessProject {
         mut cx: AsyncApp,
     ) -> Result<proto::AddWorktreeResponse> {
         use client::ErrorCodeExt;
+        if let Some(settings) = message.payload.tree_sitter_settings {
+            this.update(&mut cx, |project, cx| {
+                project.lsp_store.update(cx, |store, cx| {
+                    store.apply_remote_tree_sitter_settings(settings, cx);
+                });
+            });
+        }
+
         let fs = this.read_with(&cx, |this, _| this.fs.clone());
         let path = PathBuf::from(shellexpand::tilde(&message.payload.path).to_string());
 
