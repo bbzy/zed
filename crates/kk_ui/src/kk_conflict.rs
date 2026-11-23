@@ -1033,6 +1033,7 @@ impl KkConflict {
                         let compare = weak.clone();
                         let accept_all = weak.clone();
                         let version = version.clone();
+                        let compare_version = version.clone();
                         let all_sides_version = version.clone();
                         h_flex()
                             .ml(cx.margins.gutter.width)
@@ -1060,15 +1061,26 @@ impl KkConflict {
                                     }),
                             )
                             .when(matches!(choice, ConflictChoice::Input(role, index) if role != ConflictRole::Base || index != 0), |row| {
-                                row.child(Button::new(("compare-input", offset), "Compare")
+                                row.child(div().debug_selector(move || format!("compare-input-{offset}"))
+                                    .child(Button::new(("compare-input", offset), "Compare")
                                     .style(ButtonStyle::Outlined)
                                     .size(ButtonSize::Compact)
                                     .label_size(LabelSize::Small)
                                     .on_click(move |_, window, cx| {
-                                    if let ConflictChoice::Input(role, index) = choice {
-                                        compare.update(cx, |view, cx| view.compare_input(role, index, window, cx)).log_err();
-                                    }
-                                }))
+                                        if let ConflictChoice::Input(role, index) = choice {
+                                            compare.update(cx, |view, cx| {
+                                                if view.buffer.read(cx).version() != compare_version
+                                                    || view.synchronized_version != compare_version
+                                                {
+                                                    view.error = Some("This conflict changed. Select the action again.".into());
+                                                    cx.notify();
+                                                    return;
+                                                }
+
+                                                view.compare_input(role, index, Some(start), window, cx);
+                                            }).log_err();
+                                        }
+                                    })))
                             })
                             .when_some(all_sides_label, |row, label| {
                                 row.child(div().debug_selector(move || format!("{label}-{start}"))
@@ -1222,7 +1234,7 @@ impl KkConflict {
                     VersionPicker::new(inputs.clone(), window, cx, move |index, window, cx| {
                         if let Some(input) = inputs.get(index) {
                             weak.update(cx, |view, cx| {
-                                view.compare_input(input.role, input.index, window, cx)
+                                view.compare_input(input.role, input.index, None, window, cx)
                             })
                             .log_err();
                         }
@@ -1236,21 +1248,10 @@ impl KkConflict {
         &mut self,
         role: ConflictRole,
         index: usize,
+        hunk_start: Option<usize>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let inputs = &self.draft.conflict.inputs;
-        let Some(base) = inputs.iter().find(|input| input.role == ConflictRole::Base) else {
-            return;
-        };
-        let Some(input) = inputs
-            .iter()
-            .find(|input| input.role == role && input.index == index)
-        else {
-            return;
-        };
-        let text = std::str::from_utf8(&input.bytes).map(str::to_owned);
-        let base = std::str::from_utf8(&base.bytes).map(Arc::<str>::from);
         let title = format!("Base 1 ↔ {}", self.input_title(role, index));
         let path = self.draft.conflict.path.clone();
         let source = self.buffer.clone();
@@ -1263,8 +1264,61 @@ impl KkConflict {
             .head()
             .to_offset(&self.editor.read(cx).buffer().read(cx).read(cx))
             .0;
-        let source_position = source_snapshot.offset_to_point(source_position);
-        let source_text = Arc::<str>::from(source_snapshot.text());
+        let comparison = (|| {
+            if let Some(start) = hunk_start {
+                let hunk = self
+                    .draft
+                    .conflicts
+                    .iter()
+                    .find(|hunk| hunk.range.start == start && !hunk.edited)
+                    .context("The selected conflict block is no longer available")?;
+                let section = |role, index| {
+                    hunk.sections
+                        .iter()
+                        .find(|section| section.role == role && section.index == index)
+                        .context("The selected conflict version is no longer available")
+                };
+                let base = &section(ConflictRole::Base, 0)?.range;
+                let target = &section(role, index)?.range;
+                let section_text = |range: &std::ops::Range<usize>| {
+                    ensure!(
+                        range.start <= range.end
+                            && [range.start, range.end].into_iter().all(|offset| {
+                                source_snapshot.clip_offset(offset, editor::Bias::Left) == offset
+                            }),
+                        "Invalid conflict input position"
+                    );
+                    Ok::<String, anyhow::Error>(
+                        source_snapshot.text_for_range(range.clone()).collect(),
+                    )
+                };
+                let base = Arc::<str>::from(section_text(base)?);
+                let text = section_text(target)?;
+                let position = if target.start <= source_position && source_position <= target.end {
+                    source_snapshot.offset_to_point(source_position)
+                        - source_snapshot.offset_to_point(target.start)
+                } else {
+                    language::Point::zero()
+                };
+                return anyhow::Ok((base, text, position, None));
+            }
+
+            let inputs = &self.draft.conflict.inputs;
+            let base = inputs
+                .iter()
+                .find(|input| input.role == ConflictRole::Base)
+                .context("The base conflict version is no longer available")?;
+            let input = inputs
+                .iter()
+                .find(|input| input.role == role && input.index == index)
+                .context("The selected conflict version is no longer available")?;
+            anyhow::Ok((
+                Arc::<str>::from(std::str::from_utf8(&base.bytes)?),
+                std::str::from_utf8(&input.bytes)?.to_owned(),
+                source_snapshot.offset_to_point(source_position),
+                Some(Arc::<str>::from(source_snapshot.text())),
+            ))
+        })();
         let project = self.project.clone();
         let workspace = self.workspace.clone();
         cx.spawn_in(window, async move |this, cx| {
@@ -1272,8 +1326,7 @@ impl KkConflict {
                 let workspace = workspace
                     .upgrade()
                     .ok_or_else(|| anyhow::anyhow!("Workspace was closed"))?;
-                let text = text?;
-                let base = base?;
+                let (base, text, mut position, source_text) = comparison?;
                 let buffer = cx.new(|cx| {
                     let mut buffer = Buffer::local(text, cx);
                     buffer.set_language_registry(project.read(cx).languages().clone());
@@ -1289,16 +1342,19 @@ impl KkConflict {
                         cx,
                     )
                 });
-                diff.update(cx, |diff, cx| {
-                    diff.set_base_text(Some(source_text), buffer.read(cx).snapshot().text, cx)
-                })
-                .await;
-                let position = cx.read_entity(&diff, |diff, cx| {
-                    diff.snapshot(cx).base_text_point_to_buffer_point(
-                        source_position,
-                        &buffer.read(cx).snapshot().text,
-                    )
-                });
+                if let Some(source_text) = source_text {
+                    diff.update(cx, |diff, cx| {
+                        diff.set_base_text(Some(source_text), buffer.read(cx).snapshot().text, cx)
+                    })
+                    .await;
+                    position = cx.read_entity(&diff, |diff, cx| {
+                        diff.snapshot(cx).base_text_point_to_buffer_point(
+                            position,
+                            &buffer.read(cx).snapshot().text,
+                        )
+                    });
+                }
+
                 diff.update(cx, |diff, cx| {
                     diff.set_base_text(Some(base.clone()), buffer.read(cx).snapshot().text, cx)
                 })
@@ -2097,7 +2153,7 @@ mod tests {
     use super::*;
     use editor::SplittableEditor;
     use gpui::{TestAppContext, VisualContext, VisualTestContext};
-    use language::Point;
+    use language::{Point, ToPoint as _};
     use project::FakeFs;
     use settings::SettingsStore;
     use std::path::Path;
@@ -3210,7 +3266,7 @@ mod tests {
             assert!(scroll.y > 0., "conflict must be scrolled before comparison");
             let text = buffer.read_with(cx, |buffer, _| buffer.text());
             view.update_in(cx, |view, window, cx| {
-                view.compare_input(ConflictRole::Side, 1, window, cx);
+                view.compare_input(ConflictRole::Side, 1, None, window, cx);
             });
             cx.run_until_parked();
             let comparison = workspace.read_with(cx, |workspace, cx| {
@@ -3433,7 +3489,7 @@ mod tests {
                 );
             });
             view.update_in(cx, |view, window, cx| {
-                view.compare_input(ConflictRole::Side, 1, window, cx);
+                view.compare_input(ConflictRole::Side, 1, None, window, cx);
             });
             editor.update_in(cx, |editor, window, cx| {
                 editor.change_selections(
@@ -3469,6 +3525,147 @@ mod tests {
                 if expected.row > 100 {
                     assert!(editor.scroll_position(cx).y > 0., "{name}");
                 }
+            });
+        }
+    }
+
+    #[gpui::test]
+    async fn kk_conflict_compare_button_opens_only_the_clicked_hunk(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            let settings = SettingsStore::test(cx);
+            cx.set_global(settings);
+            theme_settings::init(theme::LoadThemes::JustBase, cx);
+            editor::init(cx);
+        });
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree("/repository", serde_json::json!({})).await;
+        let project = Project::test(fs, [Path::new("/repository")], cx).await;
+        let (multi_workspace, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let workspace = multi_workspace.read_with(cx, |workspace, _| workspace.workspace().clone());
+
+        for (base, side, edit, selector) in [
+            (
+                "second base\n",
+                "second right\n",
+                Some("新 "),
+                "compare-input-73",
+            ),
+            ("", "second addition\n", None, "compare-input-61"),
+            ("second removal\n", "", None, "compare-input-76"),
+        ] {
+            let materialized = format!(
+                "before\n<<<<<<< conflict 1\n+++++++ left\nfirst left\n------- base\nfirst base\n+++++++ right\nfirst right\n>>>>>>> conflict 1\nbetween\n<<<<<<< conflict 2\n+++++++ left\nsecond left\n------- base\n{base}+++++++ right\n{side}>>>>>>> conflict 2\nafter\n"
+            );
+            let draft = ConflictDraft::open(FileConflict {
+                repository_root: "/repository".into(),
+                path: "file.txt".into(),
+                change_id: "change".into(),
+                commit_id: "commit".into(),
+                immutable: true,
+                inputs: [
+                    (
+                        ConflictRole::Base,
+                        0,
+                        format!("before\nfirst base\nbetween\n{base}after\n"),
+                    ),
+                    (
+                        ConflictRole::Side,
+                        0,
+                        "before\nfirst left\nbetween\nsecond left\nafter\n".into(),
+                    ),
+                    (
+                        ConflictRole::Side,
+                        1,
+                        format!("before\nfirst right\nbetween\n{side}after\n"),
+                    ),
+                ]
+                .into_iter()
+                .map(|(role, index, text)| ConflictInput {
+                    role,
+                    index,
+                    id: None,
+                    executable: false,
+                    bytes: text.into_bytes(),
+                    source: None,
+                })
+                .collect(),
+                materialized: materialized.into_bytes(),
+                marker_length: 7,
+                binary: false,
+            })
+            .expect("draft");
+            let target_start = draft.conflicts[1].sections[2].range.start;
+            let buffer = cx.new(|cx| Buffer::local(draft.editor_text(), cx));
+            let view = cx.new_window_entity(|window, cx| {
+                KkConflict::new(
+                    None,
+                    draft,
+                    format!("compare-hunk-{base}-{side}"),
+                    buffer,
+                    project.clone(),
+                    workspace.downgrade(),
+                    None,
+                    window,
+                    cx,
+                )
+            });
+            workspace.update_in(cx, |workspace, window, cx| {
+                workspace.add_item_to_active_pane(Box::new(view.clone()), None, true, window, cx);
+            });
+            let editor = view.read_with(cx, |view, _| view.editor.clone());
+            editor.update_in(cx, |editor, window, cx| {
+                let position = MultiBufferOffset(if edit.is_some() { target_start } else { 0 });
+                editor.change_selections(
+                    editor::SelectionEffects::no_scroll(),
+                    window,
+                    cx,
+                    |selections| selections.select_ranges([position..position]),
+                );
+                if let Some(edit) = edit {
+                    editor.insert(edit, window, cx);
+                    editor.finalize_last_transaction(cx);
+                }
+            });
+            cx.run_until_parked();
+            view.update_in(cx, |view, window, cx| view.refresh_blocks(window, cx));
+            cx.update(|window, cx| window.draw(cx).clear(cx));
+            let bounds = cx
+                .debug_bounds(selector)
+                .expect("second hunk's right-side Compare button");
+            cx.simulate_click(bounds.center(), gpui::Modifiers::none());
+            cx.run_until_parked();
+
+            cx.update(|_, cx| {
+                let comparison = workspace
+                    .read(cx)
+                    .active_item_as::<super::super::kk_diff::KkDiff>(cx)
+                    .expect("comparison");
+                let split = (&comparison as &dyn workspace::ItemHandle)
+                    .act_as::<SplittableEditor>(cx)
+                    .expect("comparison editor");
+                let editor = split.read(cx).rhs_editor().read(cx);
+                let multibuffer = editor.buffer().read(cx);
+                let target = multibuffer
+                    .all_buffers_iter()
+                    .next()
+                    .expect("target buffer");
+                let target = target.read(cx);
+                assert_eq!(target.text(), format!("{}{side}", edit.unwrap_or_default()));
+                assert_eq!(target.capability(), Capability::ReadOnly);
+                let diff = multibuffer
+                    .diff_for(target.remote_id())
+                    .expect("comparison diff");
+                assert_eq!(diff.read(cx).base_text_buffer().read(cx).text(), base);
+
+                let snapshot = multibuffer.snapshot(cx);
+                let (anchor, buffer) = snapshot
+                    .anchor_to_buffer_anchor(editor.selections.newest_anchor().head())
+                    .expect("comparison cursor");
+                assert_eq!(
+                    anchor.to_point(buffer),
+                    Point::new(0, edit.unwrap_or_default().len() as u32)
+                );
             });
         }
     }
@@ -4037,7 +4234,7 @@ mod tests {
             })
         });
         view.update_in(cx, |view, window, cx| {
-            view.compare_input(ConflictRole::Side, 1, window, cx);
+            view.compare_input(ConflictRole::Side, 1, None, window, cx);
         });
         cx.run_until_parked();
         view.read_with(cx, |view, _| {
