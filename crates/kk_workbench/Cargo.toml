@@ -19,6 +19,7 @@ chrono = { workspace = true, features = ["clock"] }
 diffy.workspace = true
 rquickjs.workspace = true
 futures.workspace = true
+kk_embedded.workspace = true
 log.workspace = true
 regex.workspace = true
 serde = { workspace = true, features = ["derive", "rc"] }

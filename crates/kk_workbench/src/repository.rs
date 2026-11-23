@@ -1,6 +1,7 @@
 use crate::history::{HISTORY_PAGE_SIZE, HistoryMode, HistoryPage, Revision};
 use crate::{Diagnostics, PerformanceContext};
 use anyhow::{Context as _, Result, bail, ensure};
+use kk_embedded::embedded;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 #[cfg(not(target_os = "macos"))]
 use smol::process::{Command, Stdio};
@@ -20,7 +21,10 @@ use util::command::{Command, Stdio};
 const FILE_TEMPLATE: &str = r#""{\"path\":" ++ json(path) ++ ",\"changeType\":" ++ json(status_char) ++ ",\"renamedFrom\":" ++ if(status_char == "R" || status_char == "C", json(source.path()), "null") ++ "}\n""#;
 
 pub fn is_stale_workspace(error: &anyhow::Error) -> bool {
-    format!("{error:#}").contains("workspace update-stale")
+    error
+        .downcast_ref::<embedded::Error>()
+        .is_some_and(embedded::Error::is_stale_working_copy)
+        || format!("{error:#}").contains("workspace update-stale")
 }
 
 #[derive(Clone, Debug)]
@@ -201,20 +205,32 @@ impl Repository {
         diagnostics: Diagnostics,
         performance_context: Option<PerformanceContext>,
     ) -> Result<Self> {
-        let output = run_output(
-            executable,
-            directory,
-            &["root", "--ignore-working-copy"],
-            &diagnostics,
-            performance_context.as_ref(),
-        )
-        .await?
-        .stdout;
-        let root = PathBuf::from(std::str::from_utf8(&output)?.trim_end_matches(['\r', '\n']));
-        ensure!(
-            root.is_absolute(),
-            "KK returned a non-absolute repository root"
-        );
+        let root = if executable == Path::new("kk") {
+            run_embedded(
+                directory,
+                "open",
+                &diagnostics,
+                performance_context.as_ref(),
+                |repository| Ok(repository.root().to_owned()),
+            )
+            .await?
+        } else {
+            let output = run_output(
+                executable,
+                directory,
+                &["root", "--ignore-working-copy"],
+                &diagnostics,
+                performance_context.as_ref(),
+            )
+            .await?
+            .stdout;
+            let root = PathBuf::from(std::str::from_utf8(&output)?.trim_end_matches(['\r', '\n']));
+            ensure!(
+                root.is_absolute(),
+                "KK returned a non-absolute repository root"
+            );
+            root
+        };
         let marker = root.join(".kk");
         ensure!(
             smol::fs::metadata(&marker).await.is_ok(),
@@ -452,7 +468,7 @@ impl Repository {
                 .await;
         }
 
-        let _write_guard = if capture_working_copy {
+        let write_guard = if capture_working_copy {
             self.check_lifetime()?;
             let guard = crate::transaction::write_lock(self.root()).await?;
             self.check_lifetime()?;
@@ -461,6 +477,31 @@ impl Repository {
             None
         };
         let capture_working_copy = capture_working_copy && !crate::saved::is_deferred(self.root())?;
+        if self.uses_embedded_reads() {
+            let lifetime = self.lifetime.clone();
+            let query = if capture_working_copy {
+                "captureWorkingCopy"
+            } else {
+                "latestOperation"
+            };
+            let operation = self
+                .query_embedded(query, move |repository| {
+                    // Cancelling the UI wait must not release the write queue before capture finishes.
+                    let _write_guard = write_guard;
+                    if capture_working_copy {
+                        if let Some(lifetime) = lifetime {
+                            lifetime.check()?;
+                        }
+                        Ok(repository.capture_working_copy()?)
+                    } else {
+                        Ok(repository.latest_operation()?)
+                    }
+                })
+                .await?;
+            return Snapshot::from_operation(self.clone(), operation);
+        }
+
+        let _write_guard = write_guard;
         self.snapshot_unlocked(capture_working_copy).await
     }
 
@@ -548,6 +589,25 @@ impl Repository {
         let operation = String::from_utf8(output)?.trim().to_owned();
         Snapshot::from_operation(self.clone(), operation)
             .context("KK returned an invalid operation ID")
+    }
+
+    fn uses_embedded_reads(&self) -> bool {
+        self.remote.is_none() && self.executable() == Path::new("kk")
+    }
+
+    async fn query_embedded<T: Send + 'static>(
+        &self,
+        query: &'static str,
+        read: impl FnOnce(embedded::Repository) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        run_embedded(
+            self.root(),
+            query,
+            &self.diagnostics,
+            self.performance_context(),
+            read,
+        )
+        .await
     }
 
     pub(crate) async fn command(&self, arguments: &[&str]) -> Result<Output> {
@@ -682,6 +742,19 @@ impl Snapshot {
         Ok(self.repository.command(&command_arguments).await?.stdout)
     }
 
+    async fn query_embedded<T: Send + 'static>(
+        &self,
+        query: &'static str,
+        read: impl FnOnce(embedded::ReadSnapshot) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        let operation = self.operation.clone();
+        self.repository
+            .query_embedded(query, move |repository| {
+                read(repository.snapshot_at(&operation)?)
+            })
+            .await
+    }
+
     pub(crate) async fn revisions_uncached(
         &self,
         revset: Option<&str>,
@@ -699,19 +772,47 @@ impl Snapshot {
                 .await;
         }
 
+        parse_records(
+            &self
+                .revision_records(revset, Some(limit), LOG_TEMPLATE)
+                .await?,
+        )
+    }
+
+    pub(crate) async fn revision_records(
+        &self,
+        revset: Option<&str>,
+        limit: Option<usize>,
+        template: &str,
+    ) -> Result<Vec<u8>> {
+        if self.repository.uses_embedded_reads() {
+            let revset = revset.map(str::to_owned);
+            let template = template.to_owned();
+            return self
+                .query_embedded("revisions", move |snapshot| {
+                    Ok(snapshot.revisions(
+                        revset.as_deref(),
+                        limit.unwrap_or(usize::MAX),
+                        &template,
+                    )?)
+                })
+                .await;
+        }
+
         let mut arguments = vec![
             "log".into(),
             "--no-graph".into(),
-            "--limit".into(),
-            limit.to_string(),
             "-T".into(),
-            LOG_TEMPLATE.into(),
+            template.into(),
         ];
+        if let Some(limit) = limit {
+            arguments.extend(["--limit".into(), limit.to_string()]);
+        }
         if let Some(revset) = revset {
             arguments.extend(["-r".into(), revset.into()]);
         }
 
-        parse_records(&self.read(&arguments).await?)
+        self.read(&arguments).await
     }
 
     pub(crate) async fn history_uncached(
@@ -1101,6 +1202,43 @@ impl Snapshot {
                 .await;
         }
 
+        if self.repository.uses_embedded_reads() {
+            let scope = scope.clone();
+            return self
+                .query_embedded("changedFiles", move |snapshot| {
+                    let scope = match &scope {
+                        DiffScope::Change(revision) => embedded::DiffScope::Change(revision),
+                        DiffScope::Comparison { base, target } => {
+                            embedded::DiffScope::Comparison { base, target }
+                        }
+                    };
+                    snapshot
+                        .changed_files(scope, None)?
+                        .into_iter()
+                        .map(|file| {
+                            validate_path(&file.path)?;
+                            if let Some(source) = &file.source {
+                                validate_path(source)?;
+                            }
+
+                            Ok(ChangedFile {
+                                path: file.path,
+                                change_type: match file.status {
+                                    embedded::FileStatus::Modified => ChangeKind::Modified,
+                                    embedded::FileStatus::Added => ChangeKind::Added,
+                                    embedded::FileStatus::Deleted => ChangeKind::Deleted,
+                                    embedded::FileStatus::Renamed => ChangeKind::Renamed,
+                                    embedded::FileStatus::Copied => ChangeKind::Copied,
+                                },
+                                renamed_from: file.source,
+                                has_conflict: file.has_conflict,
+                            })
+                        })
+                        .collect()
+                })
+                .await;
+        }
+
         let mut arguments = vec!["diff".into()];
         arguments.extend(scope.args());
         arguments.extend(["-T".into(), FILE_TEMPLATE.into()]);
@@ -1170,6 +1308,13 @@ impl Snapshot {
                 .await;
         }
 
+        if self.repository.uses_embedded_reads() {
+            return self
+                .embedded_file(revision, path)
+                .await?
+                .with_context(|| format!("No such path: {path}"));
+        }
+
         self.read(&[
             "file".into(),
             "show".into(),
@@ -1198,6 +1343,10 @@ impl Snapshot {
                 .await;
         }
 
+        if self.repository.uses_embedded_reads() {
+            return self.embedded_file(revision, path).await;
+        }
+
         match self.file_content(revision, path).await {
             Ok(bytes) => Ok(Some(bytes)),
             Err(error) => {
@@ -1218,6 +1367,14 @@ impl Snapshot {
                 }
             }
         }
+    }
+
+    async fn embedded_file(&self, revision: &str, path: &str) -> Result<Option<Vec<u8>>> {
+        validate_path(path)?;
+        let revision = revision.to_owned();
+        let path = path.to_owned();
+        self.query_embedded("file", move |snapshot| Ok(snapshot.file(&revision, &path)?))
+            .await
     }
 
     pub(crate) async fn search_data_uncached(
@@ -1316,6 +1473,35 @@ pub(crate) fn parse_records<T: DeserializeOwned>(output: &[u8]) -> Result<Vec<T>
                 .context("Invalid structured KK output")
         })
         .collect()
+}
+
+async fn run_embedded<T: Send + 'static>(
+    directory: &Path,
+    query: &'static str,
+    diagnostics: &Diagnostics,
+    parent: Option<&PerformanceContext>,
+    read: impl FnOnce(embedded::Repository) -> Result<T> + Send + 'static,
+) -> Result<T> {
+    let directory = directory.to_owned();
+    diagnostics.log(format!(
+        "[REPOSITORY] KK {query} in {}",
+        directory.display()
+    ));
+    let span = diagnostics.start(
+        "repository.kk",
+        parent,
+        serde_json::json!({ "query": query, "root": directory }),
+    );
+    let result = smol::unblock(move || read(embedded::Repository::open(&directory)?)).await;
+    if let Err(error) = &result {
+        diagnostics.error(format!("KK {query}: {error:#}"));
+    }
+    span.finish(
+        if result.is_ok() { "completed" } else { "error" },
+        serde_json::Value::Null,
+    );
+
+    result
 }
 
 async fn run_output(

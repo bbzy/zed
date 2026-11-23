@@ -381,14 +381,7 @@ impl Snapshot {
             r#""{{\"commit\":" ++ json(commit_id) ++ ",\"time\":" ++ json(committer.timestamp().format("%Y-%m-%dT%H:%M:%S%z")) ++ ",\"entries\":[" ++ self.files({fileset}).map(|file| "{{\"kind\":" ++ json(file.file_type()) ++ ",\"object\":\"" ++ file.normal_value() ++ "\"}}").join(",") ++ "]}}""#
         );
         let metadata = self
-            .read(&[
-                "log".into(),
-                "-r".into(),
-                revision.into(),
-                "--no-graph".into(),
-                "-T".into(),
-                template,
-            ])
+            .revision_records(Some(revision), None, &template)
             .await?;
         let metadata: Metadata =
             serde_json::from_slice(&metadata).context("Invalid file information from KK")?;

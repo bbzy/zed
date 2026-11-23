@@ -518,7 +518,7 @@ fn remote_diagnostics_wait_for_output_and_reset_after_reconnect() -> Result<()> 
         client.configure_diagnostics(vec!["perf".into()]).await?;
         let repository = transport.open().await?;
         let initial = client.diagnostics(None, false).await?;
-        assert!(initial.text.contains("[COMMAND]"));
+        assert!(initial.text.contains("[REPOSITORY]"));
         assert!(
             client
                 .diagnostics(Some(initial.cursor), false)
@@ -531,7 +531,7 @@ fn remote_diagnostics_wait_for_output_and_reset_after_reconnect() -> Result<()> 
         repository.snapshot(true).await?;
         assert!(!waiting.await?.text.is_empty());
         let last = client.diagnostics(None, false).await?;
-        assert!(last.text.contains("process.kk"));
+        assert!(last.text.contains("repository.kk"));
         let mut closing = Box::pin(client.diagnostics(Some(last.cursor), true));
         assert!(futures::poll!(&mut closing).is_pending());
         transport.service.close()?;
@@ -551,7 +551,7 @@ fn remote_diagnostics_wait_for_output_and_reset_after_reconnect() -> Result<()> 
             anyhow::bail!("Expected new diagnostic stream");
         };
         let output: remote::DiagnosticOutput = remote::decode(&bytes)?;
-        assert!(output.text.contains("[COMMAND]"));
+        assert!(output.text.contains("[REPOSITORY]"));
         assert_ne!(output.cursor, last.cursor);
         reconnected.close()?;
         Ok(())

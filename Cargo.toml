@@ -396,6 +396,7 @@ install_cli = { path = "crates/install_cli" }
 journal = { path = "crates/journal" }
 json_schema_store = { path = "crates/json_schema_store" }
 keymap_editor = { path = "crates/keymap_editor" }
+kk_embedded = { package = "jj-cli", git = "file:///data/workspace/cargo-git/kk/6a3dfe9bab7be194d59cff654d4bce772828da78.git", rev = "fe505d82f769708f063f43036f5a83eb29573051", default-features = false, features = ["git", "watchman"] }
 kk_workbench = { path = "crates/kk_workbench" }
 kk_ui = { path = "crates/kk_ui" }
 language = { path = "crates/language" }
@@ -699,7 +700,7 @@ jsonwebtoken = { version = "10.0", default-features = false }
 jupyter-protocol = "2.0.3"
 jupyter-websocket-client = "3.0.0"
 libc = "0.2"
-libsqlite3-sys = { version = "0.30.1", features = ["bundled"] }
+libsqlite3-sys = { version = "0.39.1", features = ["bundled"] }
 libwebrtc = "0.3.26"
 linkify = "0.10.0"
 livekit = { version = "0.7.32", features = ["tokio", "rustls-tls-native-roots"] }
@@ -1049,6 +1050,8 @@ features = [
 ]
 
 [patch.crates-io]
+gix-path = { git = "file:///data/workspace/cargo-git/kk/6a3dfe9bab7be194d59cff654d4bce772828da78.git", rev = "fe505d82f769708f063f43036f5a83eb29573051" }
+sqlx-sqlite = { path = "sqlx-sqlite-0.8.6" }
 cpal = { git = "https://github.com/RustAudio/cpal", rev = "e1612d5d98152f8dc2a62e1b51ef7cbf4f7f26b7" }
 # Unify `tree_sitter_language::LanguageFn` between crates.io grammar crates and
 # the git tree-sitter above; two instances of the crate would make grammar
@@ -1063,7 +1066,7 @@ livekit = { git = "https://github.com/zed-industries/livekit-rust-sdks", rev = "
 libwebrtc = { git = "https://github.com/zed-industries/livekit-rust-sdks", rev = "fbda05eb278b4a7c5be8fc9b2a92e9b62e732236" }
 notify = { git = "https://github.com/zed-industries/notify", rev = "d842f16b2716bd60f09caf3ae3a894237ab38f54" }
 notify-types = { git = "https://github.com/zed-industries/notify", rev = "d842f16b2716bd60f09caf3ae3a894237ab38f54" }
-webrtc-sys = { git = "https://github.com/zed-industries/livekit-rust-sdks", rev = "fbda05eb278b4a7c5be8fc9b2a92e9b62e732236" }
+webrtc-sys = { path = "webrtc-sys-appkit" }
 # Avoid panicking when a failed EGL call reports EGL_SUCCESS.
 # https://github.com/timothee-haudebourg/khronos-egl/pull/37
 khronos-egl = { git = "https://github.com/zed-industries/khronos-egl", rev = "42214b36347b108fd9630ca6254b96dde59e04fe" }
@@ -1233,3 +1236,6 @@ nonminimal_bool = "allow"
 # this workspace on purpose.
 [workspace.metadata.dylint]
 libraries = [{ path = "tooling/lints" }]
+
+[patch."https://github.com/zed-industries/livekit-rust-sdks"]
+webrtc-sys = { path = "webrtc-sys-appkit" }

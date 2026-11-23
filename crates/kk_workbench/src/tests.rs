@@ -216,12 +216,12 @@ fn diagnostic_commands_report_failures_without_logging_file_contents() -> Result
         );
         let text = diagnostics.read_since(0).1;
         assert!(!text.contains(secret));
-        assert!(text.contains("[COMMAND]") && text.contains("[COMMAND END]"));
+        assert!(text.contains("repository.kk") && text.contains("[COMMAND]"));
         assert!(text.contains("[ERROR]") && text.contains("Failed to launch"));
         assert!(
             text.contains("\"outcome\":\"error\"") && text.contains("\"outcome\":\"completed\"")
         );
-        assert!(text.contains("\"stdoutBytes\"") && text.contains("\"elapsedMs\""));
+        assert!(text.contains("\"query\":\"file\"") && text.contains("\"elapsedMs\""));
         Ok(())
     })
 }
@@ -506,6 +506,61 @@ fn subdirectories_resolve_to_the_same_repository_without_snapshotting() -> Resul
                 .await?
                 .is_empty()
         );
+
+        Ok(())
+    })
+}
+
+#[test]
+fn embedded_reads_keep_their_operation_after_the_cli_advances() -> Result<()> {
+    smol::block_on(async {
+        let fixture = Fixture::create()?;
+        let diagnostics = Diagnostics::default();
+        diagnostics.configure(&["perf".into()]);
+        let repository = Repository::open_with_diagnostics(
+            fixture.root(),
+            Path::new("kk"),
+            diagnostics.clone(),
+            None,
+        )
+        .await?;
+        fs::write(fixture.root().join("history.txt"), b"original")?;
+        fs::write(fixture.root().join("empty.txt"), b"")?;
+        let previous = repository.snapshot(true).await?;
+        fixture.run(&["new"])?;
+        fs::write(fixture.root().join("history.txt"), b"modified")?;
+        let current = repository.snapshot(true).await?;
+        assert_ne!(current.operation(), previous.operation());
+
+        assert_eq!(
+            previous.file_content("@", "history.txt").await?,
+            b"original"
+        );
+        assert_eq!(current.file_content("@", "history.txt").await?, b"modified");
+        assert_eq!(
+            previous.file_content_if_exists("@", "empty.txt").await?,
+            Some(Vec::new()),
+        );
+        assert_eq!(
+            previous.file_content_if_exists("@", "missing.txt").await?,
+            None
+        );
+        assert_eq!(
+            previous
+                .changed_files(&DiffScope::Change("@".into()))
+                .await?
+                .len(),
+            2,
+        );
+        assert_eq!(current.revisions(Some("@"), 1).await?.len(), 1);
+        assert_eq!(
+            current.file_information("@", "history.txt").await?.size,
+            Some(b"modified".len() as u64),
+        );
+
+        let trace = diagnostics.read_since(0).1;
+        assert!(trace.contains("repository.kk"));
+        assert!(!trace.contains("process.kk") && !trace.contains("[COMMAND]"));
 
         Ok(())
     })
