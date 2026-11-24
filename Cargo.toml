@@ -396,7 +396,7 @@ install_cli = { path = "crates/install_cli" }
 journal = { path = "crates/journal" }
 json_schema_store = { path = "crates/json_schema_store" }
 keymap_editor = { path = "crates/keymap_editor" }
-kk_embedded = { package = "jj-cli", git = "file:///data/workspace/cargo-git/kk/6a3dfe9bab7be194d59cff654d4bce772828da78.git", rev = "fe505d82f769708f063f43036f5a83eb29573051", default-features = false, features = ["git", "watchman"] }
+kk_embedded = { package = "kk-core", git = "file:///data/workspace/cargo-git/kk/7dcc1e0525af17116508f06599a4720e2d1d05c7.git", rev = "666a60328c32947c5460300f1a90c3ae6a9c7570", default-features = false, features = ["git", "watchman"] }
 kk_workbench = { path = "crates/kk_workbench" }
 kk_ui = { path = "crates/kk_ui" }
 language = { path = "crates/language" }
@@ -1050,7 +1050,7 @@ features = [
 ]
 
 [patch.crates-io]
-gix-path = { git = "file:///data/workspace/cargo-git/kk/6a3dfe9bab7be194d59cff654d4bce772828da78.git", rev = "fe505d82f769708f063f43036f5a83eb29573051" }
+gix-path = { git = "file:///data/workspace/cargo-git/kk/7dcc1e0525af17116508f06599a4720e2d1d05c7.git", rev = "666a60328c32947c5460300f1a90c3ae6a9c7570" }
 sqlx-sqlite = { path = "sqlx-sqlite-0.8.6" }
 cpal = { git = "https://github.com/RustAudio/cpal", rev = "e1612d5d98152f8dc2a62e1b51ef7cbf4f7f26b7" }
 # Unify `tree_sitter_language::LanguageFn` between crates.io grammar crates and
