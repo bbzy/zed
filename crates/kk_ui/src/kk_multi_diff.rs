@@ -537,6 +537,7 @@ impl KkMultiDiff {
                 editor.set_read_only(!working_copy);
                 editor.set_show_diff_review_button(true, cx);
                 editor.set_allow_diff_scrollbar_markers(true, cx);
+                editor.set_allow_selected_text_scrollbar_markers(true, cx);
             });
             editor
         });

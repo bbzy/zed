@@ -1580,6 +1580,7 @@ impl KkDiff {
             editor.rhs_editor().update(cx, |editor, cx| {
                 editor.set_double_click_in_multibuffer(settings::DoubleClickInMultibuffer::Select);
                 editor.set_allow_diff_scrollbar_markers(true, cx);
+                editor.set_allow_selected_text_scrollbar_markers(true, cx);
                 editor.set_show_diff_review_button(true, cx);
             });
             editor
@@ -4819,6 +4820,13 @@ mod tests {
         cx: &mut gpui::VisualTestContext,
         color: impl FnOnce(&theme::ThemeColors) -> gpui::Hsla,
     ) -> Vec<gpui::ScaledPixels> {
+        scrollbar_marker_positions(cx, |theme| color(theme.colors()))
+    }
+
+    fn scrollbar_marker_positions(
+        cx: &mut gpui::VisualTestContext,
+        color: impl FnOnce(&theme::Theme) -> gpui::Hsla,
+    ) -> Vec<gpui::ScaledPixels> {
         cx.update(|window, cx| {
             window.refresh();
             window.draw(cx).clear(cx);
@@ -4835,9 +4843,21 @@ mod tests {
                         && quad.border_color == colors.scrollbar_track_border
                         && quad.bounds.size.width < quad.bounds.size.height
                 })
-                .max_by(|left, right| left.bounds.right().0.total_cmp(&right.bounds.right().0))
+                .max_by(|left, right| {
+                    left.bounds
+                        .right()
+                        .0
+                        .total_cmp(&right.bounds.right().0)
+                        .then_with(|| {
+                            left.bounds
+                                .size
+                                .height
+                                .0
+                                .total_cmp(&right.bounds.size.height.0)
+                        })
+                })
                 .expect("vertical scrollbar track");
-            let color = color(colors);
+            let color = color(cx.theme());
             quads
                 .iter()
                 .filter(|quad| {
@@ -4846,6 +4866,52 @@ mod tests {
                 .map(|quad| quad.bounds.origin.y - track.bounds.origin.y)
                 .collect()
         })
+    }
+
+    fn select_diff_scrollbar_text(
+        editor: &Entity<Editor>,
+        query: &str,
+        occurrence: usize,
+        cx: &mut gpui::VisualTestContext,
+    ) {
+        editor.update_in(cx, |editor, window, cx| {
+            let text = editor.buffer().read(cx).snapshot(cx).text();
+            let (start, matched) = text
+                .match_indices(query)
+                .nth(occurrence)
+                .expect("match in diff");
+            let range = multi_buffer::MultiBufferOffset(start)
+                ..multi_buffer::MultiBufferOffset(start + matched.len());
+            window.focus(&editor.focus_handle(cx), cx);
+            editor.change_selections(SelectionEffects::no_scroll(), window, cx, |selections| {
+                selections.select_ranges([range]);
+            });
+        });
+        cx.run_until_parked();
+        cx.executor()
+            .advance_clock(editor::SELECTION_HIGHLIGHT_DEBOUNCE_TIMEOUT);
+        cx.run_until_parked();
+        editor.update_in(cx, |editor, window, cx| {
+            let snapshot = editor.snapshot(window, cx);
+            let selection = editor
+                .selections
+                .newest::<Point>(&snapshot.display_snapshot);
+            let selected_text: String = snapshot
+                .buffer_snapshot()
+                .text_for_range(selection.range())
+                .collect();
+            assert_eq!(selected_text, query);
+            assert!(
+                editor.has_background_highlights(
+                    editor::display_map::HighlightKey::SelectedTextHighlight
+                ),
+                "expected a text occurrence highlight for {query:?}",
+            );
+        });
+    }
+
+    fn selection_marker_positions(cx: &mut gpui::VisualTestContext) -> Vec<gpui::ScaledPixels> {
+        scrollbar_marker_positions(cx, |theme| theme.status().info)
     }
 
     #[gpui::test(iterations = 3)]
@@ -4873,11 +4939,14 @@ mod tests {
                 )
                 .await?;
                 let original = (0..80)
-                    .map(|line| format!("line {line}\n"))
+                    .map(|line| match line {
+                        20 | 60 => format!("line {line} oldmatch\n"),
+                        _ => format!("line {line}\n"),
+                    })
                     .collect::<String>();
                 let modified = original
-                    .replace("line 20\n", "changed 20\n")
-                    .replace("line 60\n", "changed 60\n");
+                    .replace("line 20 oldmatch\n", "changed 20 newmatch\n")
+                    .replace("line 60 oldmatch\n", "changed 60 newmatch\n");
                 std::fs::write(root.join("one.txt"), &original)?;
                 std::fs::write(root.join("two.txt"), "old\n")?;
                 run_kk(root, &["new", "-m", "changes"]).await?;
@@ -4893,7 +4962,10 @@ mod tests {
             .await
             .expect("prepare native diff controls");
         cx.update(|cx| {
-            let store = SettingsStore::test(cx);
+            let mut store = SettingsStore::test(cx);
+            store
+                .set_user_settings(r#"{"diff_view_style":"unified"}"#, cx)
+                .expect("initial unified diff");
             cx.set_global(store);
             theme_settings::init(theme::LoadThemes::JustBase, cx);
             editor::init(cx);
@@ -4982,6 +5054,11 @@ mod tests {
         let modified_marker_positions = |cx: &mut gpui::VisualTestContext| {
             scrollbar_diff_marker_positions(cx, |colors| colors.version_control_modified)
         };
+        let right = editor.read_with(cx, |editor, _| editor.rhs_editor().clone());
+        select_diff_scrollbar_text(&right, "newmatch", 0, cx);
+        let full_file_selection_markers = selection_marker_positions(cx);
+        assert!(!full_file_selection_markers.is_empty());
+
         let full_file_markers = modified_marker_positions(cx);
         assert!(!full_file_markers.is_empty());
         assert!(cx.debug_bounds("solo-diff-style-controls").is_some());
@@ -4995,6 +5072,13 @@ mod tests {
         let changes_only_markers = modified_marker_positions(cx);
         assert!(!changes_only_markers.is_empty());
         assert_ne!(changes_only_markers, full_file_markers);
+        select_diff_scrollbar_text(&right, "newmatch", 0, cx);
+        let changes_only_selection_markers = selection_marker_positions(cx);
+        assert!(!changes_only_selection_markers.is_empty());
+        assert_ne!(changes_only_selection_markers, full_file_selection_markers);
+
+        select_diff_scrollbar_text(&right, "oldmatch", 0, cx);
+        assert!(!selection_marker_positions(cx).is_empty());
         editor.update_in(cx, |editor, window, cx| {
             editor.rhs_editor().update(cx, |right, cx| {
                 let prompt = right
@@ -5057,6 +5141,59 @@ mod tests {
             });
             cx.update(|window, cx| window.draw(cx).clear(cx));
             assert!(!modified_marker_positions(cx).is_empty(), "{style:?}");
+            if style == DiffViewStyle::Split {
+                let left = editor.read_with(cx, |editor, _| {
+                    editor.lhs_editor().expect("rendered left editor").clone()
+                });
+                select_diff_scrollbar_text(&right, "newmatch", 1, cx);
+                let right_markers = selection_marker_positions(cx);
+                assert!(!right_markers.is_empty());
+                select_diff_scrollbar_text(&left, "oldmatch", 0, cx);
+                let left_markers = selection_marker_positions(cx);
+                assert!(!left_markers.is_empty());
+                assert_ne!(left_markers, right_markers);
+
+                right.update_in(cx, |right, window, cx| {
+                    window.focus(&right.focus_handle(cx), cx)
+                });
+                assert!(selection_marker_positions(cx).is_empty());
+                left.update_in(cx, |left, window, cx| {
+                    window.focus(&left.focus_handle(cx), cx);
+                });
+                assert_eq!(selection_marker_positions(cx), left_markers);
+                left.update_in(cx, |left, window, cx| {
+                    let anchor = left.selections.newest_anchor().head();
+                    left.change_selections(
+                        SelectionEffects::no_scroll(),
+                        window,
+                        cx,
+                        |selections| {
+                            selections.select_ranges([anchor..anchor]);
+                        },
+                    );
+                });
+                assert!(selection_marker_positions(cx).is_empty());
+                left.update_in(cx, |left, window, cx| {
+                    let anchor = left
+                        .buffer()
+                        .read(cx)
+                        .snapshot(cx)
+                        .text()
+                        .find("line 20")
+                        .map(multi_buffer::MultiBufferOffset)
+                        .expect("original line");
+                    left.change_selections(
+                        SelectionEffects::no_scroll(),
+                        window,
+                        cx,
+                        |selections| {
+                            selections.select_ranges([anchor..anchor]);
+                        },
+                    );
+                });
+                cx.update(|window, cx| window.draw(cx).clear(cx));
+            }
+
             let cursor = editor.read_with(cx, |editor, cx| {
                 let selected = if style == DiffViewStyle::Split {
                     editor.lhs_editor().expect("rendered left editor")
@@ -5107,7 +5244,7 @@ mod tests {
             cx.run_until_parked();
             assert_eq!(
                 buffer.read_with(cx, |buffer, _| buffer.text()),
-                modified.replace("changed 20\n", "line 20\n"),
+                modified.replace("changed 20 newmatch\n", "line 20 oldmatch\n"),
                 "{style:?} restore"
             );
             editor.update_in(cx, |editor, window, cx| {
@@ -5350,12 +5487,35 @@ mod tests {
             1
         );
         assert_ne!(original, modified);
+        let right = editor.read_with(cx, |editor, _| editor.rhs_editor().clone());
+        select_diff_scrollbar_text(&right, "new", 0, cx);
+        assert!(!selection_marker_positions(cx).is_empty());
+        controls.update_in(cx, |controls, window, cx| {
+            controls.toggle_full_file(window, cx)
+        });
+        select_diff_scrollbar_text(&right, "new", 0, cx);
+        assert!(!selection_marker_positions(cx).is_empty());
         cx.update_global::<SettingsStore, _>(|store, cx| {
             store
-                .set_user_settings(r#"{"scrollbar":{"show":"always","diff":false}}"#, cx)
+                .set_user_settings(
+                    r#"{"diff_view_style":"unified","scrollbar":{"show":"always","selected_text":false}}"#,
+                    cx,
+                )
+                .expect("disabled scrollbar selected text markers");
+        });
+        assert!(selection_marker_positions(cx).is_empty());
+        assert!(!modified_marker_positions(cx).is_empty());
+
+        cx.update_global::<SettingsStore, _>(|store, cx| {
+            store
+                .set_user_settings(
+                    r#"{"diff_view_style":"unified","scrollbar":{"show":"auto","diff":false}}"#,
+                    cx,
+                )
                 .expect("disabled scrollbar diff markers");
         });
         assert!(modified_marker_positions(cx).is_empty());
+        assert!(!selection_marker_positions(cx).is_empty());
     }
 
     #[gpui::test]

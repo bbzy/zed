@@ -1458,6 +1458,33 @@ impl EditorElement {
         ));
     }
 
+    fn selected_text_scrollbar_highlights<'a>(
+        editor: &Editor,
+        snapshot: &'a DisplaySnapshot,
+        cx: &App,
+    ) -> Option<(&'a DisplaySnapshot, Arc<[Range<Anchor>]>)> {
+        if editor.allow_selected_text_scrollbar_markers
+            && let Some(source) = editor
+                .scrollbar_selection_source
+                .as_ref()
+                .and_then(|source| source.upgrade())
+            && let Some(companion) = snapshot.companion_snapshot()
+        {
+            return Some((
+                companion,
+                source.read(cx).selected_text_highlight_ranges()?.clone(),
+            ));
+        }
+
+        if editor.allow_selected_text_scrollbar_markers
+            || editor.buffer_kind(cx) == ItemBufferKind::Singleton
+        {
+            return Some((snapshot, editor.selected_text_highlight_ranges()?.clone()));
+        }
+
+        None
+    }
+
     fn layout_scrollbars(
         &self,
         snapshot: &EditorSnapshot,
@@ -1498,7 +1525,8 @@ impl EditorElement {
                 (is_singleton && scrollbar_settings.search_results && editor.has_background_highlights(HighlightKey::BufferSearchHighlights))
                 ||
                 // Selected Text Occurrences
-                (is_singleton && scrollbar_settings.selected_text && editor.has_background_highlights(HighlightKey::SelectedTextHighlight))
+                (scrollbar_settings.selected_text
+                    && Self::selected_text_scrollbar_highlights(editor, &snapshot.display_snapshot, cx).is_some())
                 ||
                 // Selected Symbol Occurrences
                 (is_singleton && scrollbar_settings.selected_symbol && (editor.has_background_highlights(HighlightKey::DocumentHighlightRead) || editor.has_background_highlights(HighlightKey::DocumentHighlightWrite)))
@@ -6147,28 +6175,51 @@ impl EditorElement {
             let is_singleton = editor.buffer_kind(cx) == ItemBufferKind::Singleton;
             let scrollbar_settings = EditorSettings::get_global(cx).scrollbar;
             let show_diff_markers = editor.diff_scrollbar_markers_enabled(cx);
-            if !is_singleton && !show_diff_markers {
-                editor.scrollbar_marker_state.dirty = true;
-                editor.scrollbar_marker_state.markers = Default::default();
-                editor.scrollbar_marker_state.pending_refresh = None;
+            let snapshot = &layout.position_map.snapshot;
+            let selected_text_highlights = scrollbar_settings
+                .selected_text
+                .then(|| {
+                    Self::selected_text_scrollbar_highlights(editor, &snapshot.display_snapshot, cx)
+                })
+                .flatten();
+            let marker_state = &mut editor.scrollbar_marker_state;
+            if !is_singleton && !show_diff_markers && selected_text_highlights.is_none() {
+                marker_state.invalidate();
+                marker_state.markers = Default::default();
                 return;
             }
-            if !editor
-                .scrollbar_marker_state
-                .should_refresh(scrollbar_layout.hitbox.size)
-            {
+
+            let layout_and_settings = (
+                scrollbar_layout.hitbox.size,
+                scrollbar_layout.text_unit_size,
+                scrollbar_settings,
+            );
+            if marker_state.layout_and_settings != Some(layout_and_settings) {
+                if marker_state
+                    .layout_and_settings
+                    .is_some_and(|(_, _, settings)| settings != scrollbar_settings)
+                {
+                    marker_state.markers = Default::default();
+                }
+
+                marker_state.invalidate();
+                marker_state.layout_and_settings = Some(layout_and_settings);
+            }
+
+            if marker_state.pending_refresh.is_some() || !marker_state.dirty {
                 return;
             }
 
             let scrollbar_layout = scrollbar_layout.clone();
             let background_highlights = editor.background_highlights.clone();
-            let snapshot = layout.position_map.snapshot.clone();
+            let selected_text_highlights =
+                selected_text_highlights.map(|(display, ranges)| (display.clone(), ranges));
+            let snapshot = snapshot.clone();
             let theme = cx.theme().clone();
 
-            editor.scrollbar_marker_state.dirty = false;
+            marker_state.dirty = false;
             editor.scrollbar_marker_state.pending_refresh =
                 Some(cx.spawn_in(window, async move |editor, cx| {
-                    let scrollbar_size = scrollbar_layout.hitbox.size;
                     let scrollbar_markers = cx
                         .background_spawn(async move {
                             let max_point = snapshot.display_snapshot.buffer_snapshot().max_point();
@@ -6211,19 +6262,28 @@ impl EditorElement {
                                 );
                             }
 
+                            if let Some((display, ranges)) = selected_text_highlights {
+                                let marker_row_ranges = ranges.iter().map(|range| ColoredRange {
+                                    start: range.start.to_display_point(&display).row(),
+                                    end: range.end.to_display_point(&display).row(),
+                                    color: theme.status().info,
+                                });
+                                marker_quads.extend(
+                                    scrollbar_layout
+                                        .marker_quads_for_ranges(marker_row_ranges, Some(1)),
+                                );
+                            }
+
                             for (background_highlight_id, (_, background_ranges)) in
                                 background_highlights.iter().filter(|_| is_singleton)
                             {
                                 let is_search_highlights = *background_highlight_id
                                     == HighlightKey::BufferSearchHighlights;
-                                let is_text_highlights =
-                                    *background_highlight_id == HighlightKey::SelectedTextHighlight;
                                 let is_symbol_occurrences = *background_highlight_id
                                     == HighlightKey::DocumentHighlightRead
                                     || *background_highlight_id
                                         == HighlightKey::DocumentHighlightWrite;
                                 if (is_search_highlights && scrollbar_settings.search_results)
-                                    || (is_text_highlights && scrollbar_settings.selected_text)
                                     || (is_symbol_occurrences && scrollbar_settings.selected_symbol)
                                 {
                                     let mut color = theme.status().info;
@@ -6318,7 +6378,6 @@ impl EditorElement {
 
                     editor.update(cx, |editor, cx| {
                         editor.scrollbar_marker_state.markers = scrollbar_markers;
-                        editor.scrollbar_marker_state.scrollbar_size = scrollbar_size;
                         editor.scrollbar_marker_state.pending_refresh = None;
                         cx.notify();
                     })?;

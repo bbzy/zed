@@ -668,6 +668,9 @@ impl SplittableEditor {
             cx.on_release(|this, cx| {
                 if let Some(lhs) = &this.lhs {
                     Self::unshare_scroll_anchors(&lhs.editor, &this.rhs_editor, cx);
+                    this.rhs_editor.update(cx, |editor, cx| {
+                        editor.set_scrollbar_selection_source(None, cx);
+                    });
                 }
             }),
         ];
@@ -830,12 +833,42 @@ impl SplittableEditor {
             }),
         );
 
+        if self
+            .rhs_editor
+            .read(cx)
+            .allow_selected_text_scrollbar_markers
+        {
+            let mut previous_ranges = None;
+            subscriptions.push(cx.observe(&lhs_editor, move |this, lhs, cx| {
+                let ranges = lhs.read(cx).selected_text_highlight_ranges().cloned();
+                let changed = match (&previous_ranges, &ranges) {
+                    (Some(previous), Some(current)) => !Arc::ptr_eq(previous, current),
+                    (None, None) => false,
+                    _ => true,
+                };
+                previous_ranges = ranges;
+
+                if changed && this.focused_side() == SplitSide::Left {
+                    this.rhs_editor.update(cx, |editor, cx| {
+                        editor.scrollbar_marker_state.invalidate();
+                        cx.notify();
+                    });
+                }
+            }));
+        }
+
         let lhs_focus_handle = lhs_editor.read(cx).focus_handle(cx);
         subscriptions.push(
             cx.on_focus_in(&lhs_focus_handle, window, |this, _window, cx| {
                 if let Some(lhs) = &mut this.lhs {
                     if !lhs.was_last_focused {
                         lhs.was_last_focused = true;
+                        let source = lhs.editor.downgrade();
+                        this.rhs_editor.update(cx, |editor, cx| {
+                            if editor.allow_selected_text_scrollbar_markers {
+                                editor.set_scrollbar_selection_source(Some(source), cx);
+                            }
+                        });
                         cx.notify();
                     }
                 }
@@ -848,6 +881,9 @@ impl SplittableEditor {
                 if let Some(lhs) = &mut this.lhs {
                     if lhs.was_last_focused {
                         lhs.was_last_focused = false;
+                        this.rhs_editor.update(cx, |editor, cx| {
+                            editor.set_scrollbar_selection_source(None, cx);
+                        });
                         cx.notify();
                     }
                 }
@@ -1181,6 +1217,7 @@ impl SplittableEditor {
 
         self.rhs_editor.update(cx, |rhs, cx| {
             rhs.set_on_local_selections_changed(None);
+            rhs.set_scrollbar_selection_source(None, cx);
             rhs.set_delegate_expand_excerpts(false);
             rhs.buffer().update(cx, |buffer, cx| {
                 buffer.set_show_deleted_hunks(true, cx);

@@ -642,15 +642,16 @@ type GutterHighlight = (fn(&App) -> Hsla, Vec<Range<Anchor>>);
 
 #[derive(Default)]
 struct ScrollbarMarkerState {
-    scrollbar_size: Size<Pixels>,
+    layout_and_settings: Option<(Size<Pixels>, Pixels, editor_settings::Scrollbar)>,
     dirty: bool,
     markers: Arc<[PaintQuad]>,
     pending_refresh: Option<Task<Result<()>>>,
 }
 
 impl ScrollbarMarkerState {
-    fn should_refresh(&self, scrollbar_size: Size<Pixels>) -> bool {
-        self.pending_refresh.is_none() && (self.scrollbar_size != scrollbar_size || self.dirty)
+    fn invalidate(&mut self) {
+        self.pending_refresh = None;
+        self.dirty = true;
     }
 }
 
@@ -1088,6 +1089,8 @@ pub struct Editor {
     navigation_overlays: HashMap<NavigationOverlayKey, Arc<[NavigationTargetOverlay]>>,
     gutter_highlights: TypeIdHashMap<GutterHighlight>,
     allow_diff_scrollbar_markers: bool,
+    allow_selected_text_scrollbar_markers: bool,
+    scrollbar_selection_source: Option<WeakEntity<Editor>>,
     scrollbar_marker_state: ScrollbarMarkerState,
     active_indent_guides_state: ActiveIndentGuidesState,
     nav_history: Option<ItemNavHistory>,
@@ -2437,6 +2440,8 @@ impl Editor {
             navigation_overlays: HashMap::default(),
             gutter_highlights: Default::default(),
             allow_diff_scrollbar_markers: false,
+            allow_selected_text_scrollbar_markers: false,
+            scrollbar_selection_source: None,
             scrollbar_marker_state: ScrollbarMarkerState::default(),
             active_indent_guides_state: ActiveIndentGuidesState::default(),
             nav_history: None,
@@ -3921,6 +3926,7 @@ impl Editor {
         window: &mut Window,
         cx: &mut Context<Editor>,
     ) -> Task<()> {
+        let include_deleted_hunks = self.allow_selected_text_scrollbar_markers;
         cx.spawn_in(window, async move |editor, cx| {
             if use_debounce {
                 cx.background_executor()
@@ -3928,12 +3934,19 @@ impl Editor {
                     .await;
             }
             let match_task = cx.background_spawn(async move {
-                let buffer_ranges = multi_buffer_snapshot
-                    .range_to_buffer_ranges(
-                        multi_buffer_range_to_query.start..multi_buffer_range_to_query.end,
+                let buffer_ranges = if include_deleted_hunks {
+                    Either::Left(
+                        multi_buffer_snapshot
+                            .range_to_buffer_ranges_with_deleted_hunks(multi_buffer_range_to_query),
                     )
-                    .into_iter()
-                    .filter(|(_, excerpt_visible_range, _)| !excerpt_visible_range.is_empty());
+                } else {
+                    Either::Right(
+                        multi_buffer_snapshot
+                            .range_to_buffer_ranges(multi_buffer_range_to_query)
+                            .into_iter()
+                            .map(|(buffer, range, _)| (buffer, range, None)),
+                    )
+                };
                 let mut match_ranges = Vec::new();
                 let Ok(regex) = project::search::SearchQuery::text(
                     query_text,
@@ -3948,7 +3961,9 @@ impl Editor {
                     return Vec::default();
                 };
                 let query_range = query_range.to_anchors(&multi_buffer_snapshot);
-                for (buffer_snapshot, search_range, _) in buffer_ranges {
+                for (buffer_snapshot, search_range, deleted_hunk_anchor) in
+                    buffer_ranges.filter(|(_, range, _)| !range.is_empty())
+                {
                     match_ranges.extend(
                         regex
                             .search(
@@ -3962,14 +3977,15 @@ impl Editor {
                                     .anchor_after(search_range.start + match_range.start);
                                 let match_end = buffer_snapshot
                                     .anchor_before(search_range.start + match_range.end);
-                                {
-                                    let range = multi_buffer_snapshot
-                                        .anchor_in_buffer(match_start)?
-                                        ..multi_buffer_snapshot.anchor_in_buffer(match_end)?;
-                                    Some(range).filter(|match_anchor_range| {
-                                        match_anchor_range != &query_range
-                                    })
-                                }
+                                let range = if let Some(anchor) = deleted_hunk_anchor {
+                                    anchor.with_diff_base_anchor(match_start)
+                                        ..anchor.with_diff_base_anchor(match_end)
+                                } else {
+                                    multi_buffer_snapshot
+                                        .anchor_range_in_buffer(match_start..match_end)?
+                                };
+                                Some(range)
+                                    .filter(|match_anchor_range| match_anchor_range != &query_range)
                             }),
                     );
                 }
@@ -9558,7 +9574,12 @@ impl Editor {
     ) {
         self.background_highlights
             .insert(key, (Arc::new(color_fetcher), Arc::from(ranges)));
-        self.scrollbar_marker_state.dirty = true;
+        if self.allow_selected_text_scrollbar_markers && key == HighlightKey::SelectedTextHighlight
+        {
+            self.scrollbar_marker_state.invalidate();
+        } else {
+            self.scrollbar_marker_state.dirty = true;
+        }
         cx.notify();
     }
 
@@ -9569,7 +9590,13 @@ impl Editor {
     ) -> Option<BackgroundHighlight> {
         let text_highlights = self.background_highlights.remove(&key)?;
         if !text_highlights.1.is_empty() {
-            self.scrollbar_marker_state.dirty = true;
+            if self.allow_selected_text_scrollbar_markers
+                && key == HighlightKey::SelectedTextHighlight
+            {
+                self.scrollbar_marker_state.invalidate();
+            } else {
+                self.scrollbar_marker_state.dirty = true;
+            }
             cx.notify();
         }
         Some(text_highlights)
@@ -9723,6 +9750,13 @@ impl Editor {
         } else {
             vec![]
         }
+    }
+
+    fn selected_text_highlight_ranges(&self) -> Option<&Arc<[Range<Anchor>]>> {
+        self.background_highlights
+            .get(&HighlightKey::SelectedTextHighlight)
+            .map(|(_, ranges)| ranges)
+            .filter(|ranges| !ranges.is_empty())
     }
 
     pub fn has_background_highlights(&self, key: HighlightKey) -> bool {
@@ -10204,6 +10238,14 @@ impl Editor {
             }
             multi_buffer::Event::DiffHunksToggled => {
                 self.refresh_runnables(None, window, cx);
+                if self.allow_selected_text_scrollbar_markers {
+                    self.refresh_selected_text_highlights(
+                        &self.display_snapshot(cx),
+                        true,
+                        window,
+                        cx,
+                    );
+                }
             }
             multi_buffer::Event::LanguageChanged(buffer_id, is_fresh_language) => {
                 if !is_fresh_language {
@@ -10260,6 +10302,9 @@ impl Editor {
         cx: &mut Context<Self>,
     ) {
         self.inlay_hint_visibility_changed(cx);
+        if self.allow_selected_text_scrollbar_markers {
+            self.scrollbar_marker_state.invalidate();
+        }
         cx.notify();
     }
 

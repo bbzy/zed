@@ -196,6 +196,30 @@ impl Editor {
         }
     }
 
+    pub fn set_allow_selected_text_scrollbar_markers(
+        &mut self,
+        allow: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if self.allow_selected_text_scrollbar_markers != allow {
+            self.allow_selected_text_scrollbar_markers = allow;
+            self.scrollbar_marker_state.invalidate();
+            cx.notify();
+        }
+    }
+
+    pub(super) fn set_scrollbar_selection_source(
+        &mut self,
+        source: Option<WeakEntity<Editor>>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.scrollbar_selection_source != source {
+            self.scrollbar_selection_source = source;
+            self.scrollbar_marker_state.invalidate();
+            cx.notify();
+        }
+    }
+
     pub fn diff_scrollbar_markers_enabled(&self, cx: &App) -> bool {
         EditorSettings::get_global(cx).scrollbar.diff
             && (self.allow_diff_scrollbar_markers
