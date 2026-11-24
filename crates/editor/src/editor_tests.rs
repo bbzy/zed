@@ -33341,20 +33341,103 @@ async fn test_backspace_after_deletion_hunk(executor: BackgroundExecutor, cx: &m
 
     cx.update_editor(|editor, window, cx| {
         editor.backspace(&Backspace, window, cx);
+    });
+    executor.run_until_parked();
+    assert_backspace_working_copy_state(&mut cx, "one\ntwo\nˇour\nfive\n");
+
+    cx.update_editor(|editor, window, cx| {
         editor.backspace(&Backspace, window, cx);
     });
     executor.run_until_parked();
-    cx.assert_state_with_diff(
-        r#"
-          one
-          two
-        - threeˇ
-        - four
-        + our
-          five
-        "#
-        .unindent(),
-    );
+    assert_backspace_working_copy_state(&mut cx, "one\ntwoˇour\nfive\n");
+}
+
+#[gpui::test]
+async fn test_backspace_empty_line_after_deleted_rows(cx: &mut TestAppContext) {
+    init_test(cx, |_| {});
+
+    let mut cx = EditorTestContext::new(cx).await;
+    let initial_state = "keep\nˇ\nlasˇt\n";
+    cx.set_state(initial_state);
+    cx.set_diff_base("keep\nold first\nold second\n\nlast\n");
+    cx.dispatch_action(ExpandAllDiffHunks);
+    cx.assert_state_with_diff("  keep\n- old first\n- old second\n  ˇ\n  lasˇt\n".into());
+
+    cx.dispatch_action(Backspace);
+    assert_backspace_working_copy_state(&mut cx, "keepˇ\nlaˇt\n");
+
+    cx.dispatch_action(Undo);
+    assert_backspace_working_copy_state(&mut cx, initial_state);
+}
+
+#[gpui::test]
+async fn test_backspace_at_file_start_after_deleted_rows(cx: &mut TestAppContext) {
+    init_test(cx, |_| {});
+
+    let mut cx = EditorTestContext::new(cx).await;
+    let initial_state = "ˇ\nkeep\n";
+    cx.set_state(initial_state);
+    cx.set_diff_base("old\n\nkeep\n");
+    cx.dispatch_action(ExpandAllDiffHunks);
+    cx.assert_state_with_diff("- old\n  ˇ\n  keep\n".into());
+
+    cx.dispatch_action(Backspace);
+    assert_backspace_working_copy_state(&mut cx, initial_state);
+}
+
+#[gpui::test]
+fn test_backspace_at_excerpt_start_after_deleted_rows(cx: &mut TestAppContext) {
+    init_test(cx, |_| {});
+
+    let mut cx = EditorTestContext::new_multibuffer(cx, ["hidden\n«\nkeep\n»"]);
+    let buffer = cx
+        .multibuffer(|multibuffer, _| multibuffer.all_buffers_iter().next().expect("test buffer"));
+    cx.update_editor(|editor, _, cx| {
+        crate::test::editor_test_context::attach_diff(
+            &buffer,
+            editor.buffer(),
+            "hidden\nold\n\nkeep\n",
+            cx,
+        );
+    });
+    cx.dispatch_action(ExpandAllDiffHunks);
+    cx.set_selections_state("old\nˇ\nkeep\n");
+    cx.assert_state_with_diff("- old\n  ˇ\n  keep\n".into());
+
+    cx.dispatch_action(Backspace);
+    assert_backspace_working_copy_state(&mut cx, "hidden\nˇ\nkeep\n");
+}
+
+#[track_caller]
+fn assert_backspace_working_copy_state(cx: &mut EditorTestContext, expected: &str) {
+    let (expected_text, expected_cursors) = marked_text_ranges(expected, true);
+    let (text, cursors) = cx.editor(|editor, _, cx| {
+        let display = editor.display_snapshot(cx);
+        let snapshot = display.buffer_snapshot();
+        let buffer = editor
+            .buffer()
+            .read(cx)
+            .all_buffers_iter()
+            .next()
+            .expect("test buffer");
+        let buffer = buffer.read(cx);
+        let cursors = editor
+            .selections
+            .all::<MultiBufferPoint>(&display)
+            .into_iter()
+            .map(|selection| {
+                assert!(selection.is_empty());
+                let (cursor_buffer, offset) = snapshot
+                    .point_to_buffer_offset(selection.head())
+                    .expect("cursor buffer");
+                assert_eq!(cursor_buffer.remote_id(), buffer.remote_id());
+                offset.0..offset.0
+            })
+            .collect::<Vec<_>>();
+        (buffer.text(), cursors)
+    });
+    assert_eq!(text, expected_text);
+    assert_eq!(cursors, expected_cursors);
 }
 
 #[gpui::test]

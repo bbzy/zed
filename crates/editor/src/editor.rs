@@ -138,7 +138,7 @@ pub use text::Bias;
 use aho_corasick::{AhoCorasick, AhoCorasickBuilder, BuildError};
 use anyhow::{Context as _, Result, bail};
 use blink_manager::BlinkManager;
-use buffer_diff::FileStatus;
+use buffer_diff::{DiffHunkStatusKind, FileStatus};
 use client::{Collaborator, ParticipantIndex, parse_zed_link};
 use clock::ReplicaId;
 use code_context_menus::{
@@ -5256,9 +5256,23 @@ impl Editor {
                     let mut new_head =
                         movement::left(&display_map, old_head.to_display_point(&display_map))
                             .to_point(&display_map);
-                    if let Some((buffer, line_buffer_range)) = display_map
-                        .buffer_snapshot()
-                        .buffer_line_for_row(MultiBufferRow(old_head.row))
+                    let buffer = display_map.buffer_snapshot();
+                    if old_head.column == 0
+                        && new_head.row < old_head.row
+                        && buffer
+                            .row_infos(MultiBufferRow(new_head.row))
+                            .next()
+                            .and_then(|row| row.diff_status)
+                            .is_some_and(|status| status.kind == DiffHunkStatusKind::Deleted)
+                        && let Some(new_head) =
+                            Self::backspace_across_deleted_rows(buffer, old_head)
+                    {
+                        selection.set_head(new_head, SelectionGoal::None);
+                        continue;
+                    }
+
+                    if let Some((buffer, line_buffer_range)) =
+                        buffer.buffer_line_for_row(MultiBufferRow(old_head.row))
                     {
                         let indent_size = buffer.indent_size_for_line(line_buffer_range.start.row);
                         let indent_len = match indent_size.kind {
@@ -5295,6 +5309,36 @@ impl Editor {
             );
             refresh_linked_ranges(this, window, cx);
         });
+    }
+
+    fn backspace_across_deleted_rows(
+        snapshot: &MultiBufferSnapshot,
+        head: MultiBufferPoint,
+    ) -> Option<MultiBufferPoint> {
+        let (buffer, offset) = snapshot.point_to_buffer_offset(head)?;
+        let (excerpt_buffer, excerpt) = snapshot.excerpt_containing(head..head)?;
+        if buffer.remote_id() != excerpt_buffer.remote_id()
+            || buffer.capability != Capability::ReadWrite
+        {
+            return None;
+        }
+
+        // A displayed deletion can start an excerpt even if the file has text before it.
+        let excerpt_start = excerpt.context.start.to_offset(buffer);
+        if offset.0 <= excerpt_start {
+            return Some(head);
+        }
+
+        let newline = offset.0 - 1;
+        if buffer.bytes_in_range(newline..offset.0).next() != Some(b"\n".as_slice()) {
+            return Some(head);
+        }
+
+        Some(
+            snapshot
+                .anchor_in_buffer(buffer.anchor_after(newline))
+                .map_or(head, |anchor| anchor.to_point(snapshot)),
+        )
     }
 
     pub fn delete(&mut self, _: &Delete, window: &mut Window, cx: &mut Context<Self>) {
