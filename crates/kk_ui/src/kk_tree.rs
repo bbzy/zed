@@ -1,7 +1,7 @@
 use super::file_actions::FileRowId;
 use super::*;
 use file_icons::FileIcons;
-use std::{collections::HashSet, ops::Range};
+use std::{collections::HashSet, ops::Range, sync::Arc};
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(super) enum TreeRowId {
@@ -1846,8 +1846,11 @@ mod tests {
             let selected = TreeRowId::Repository(second_root.clone());
             panel.tree_selection.selected.insert(selected.clone());
             panel.tree_selection.anchor = Some(selected);
-            let first_cache = panel.tree_cache[&first_root].rows.clone();
-            let second_cache = panel.tree_cache[&second_root].rows.clone();
+            let cached_rows = |panel: &KkPanel, root: &Path| {
+                panel.tree_cache[root].rows.clone().expect("cached rows")
+            };
+            let first_cache = cached_rows(panel, &first_root);
+            let second_cache = cached_rows(panel, &second_root);
             let retained = panel.repositories[0].clone();
             let selection = panel.tree_selection.selected.clone();
             let anchor = panel.tree_selection.anchor.clone();
@@ -1866,11 +1869,11 @@ mod tests {
             );
             panel.update_tree(cx);
             assert!(std::sync::Arc::ptr_eq(
-                &panel.tree_cache[&first_root].rows,
+                &cached_rows(panel, &first_root),
                 &first_cache
             ));
             assert!(std::sync::Arc::ptr_eq(
-                &panel.tree_cache[&second_root].rows,
+                &cached_rows(panel, &second_root),
                 &second_cache
             ));
 
@@ -1897,11 +1900,11 @@ mod tests {
             );
             panel.update_tree(cx);
             assert!(!std::sync::Arc::ptr_eq(
-                &panel.tree_cache[&first_root].rows,
+                &cached_rows(panel, &first_root),
                 &first_cache
             ));
             assert!(std::sync::Arc::ptr_eq(
-                &panel.tree_cache[&second_root].rows,
+                &cached_rows(panel, &second_root),
                 &second_cache
             ));
             assert_eq!(panel.tree_selection.selected, selection);
@@ -1924,7 +1927,7 @@ mod tests {
             panel.update_tree(cx);
             assert!(panel.repositories[0].same_content(&changed));
             assert!(std::sync::Arc::ptr_eq(
-                &panel.tree_cache[&second_root].rows,
+                &cached_rows(panel, &second_root),
                 &second_cache
             ));
             assert_eq!(panel.tree_selection.selected, selection);
@@ -2018,6 +2021,90 @@ mod tests {
                 history_targets: Vec::new(),
             },
         ))
+    }
+
+    #[gpui::test]
+    async fn kk_tree_reuses_history_topology_across_change_expansion(cx: &mut TestAppContext) {
+        cx.background_executor.allow_parking();
+        let (_directory, repository) = cx
+            .background_spawn(async { category_repository().await })
+            .await
+            .expect("repository");
+        let root = repository.snapshot.repository().root().to_owned();
+        let revision = repository
+            .history
+            .revisions
+            .first()
+            .expect("history")
+            .clone();
+        let mut projection = TreeProjection {
+            cached: HashMap::new(),
+            repositories: vec![repository],
+            repository_paths: HashMap::new(),
+            tree_selection: TreeSelectionState::default(),
+            list_previews: ListPreviews::default(),
+            mutation_previews: MutationPreviews::default(),
+            file_order: cx.update(|cx| FileOrdering::new(None, cx).expect("file order").snapshot()),
+        };
+        projection
+            .tree_selection
+            .expanded
+            .insert(TreeRowId::History(root.clone()), true);
+        projection.cached = projection.build().cached;
+        let topology = projection.cached[&root]
+            .history_nodes
+            .clone()
+            .expect("history topology");
+        let expansion = &mut projection.repositories[0].expanded;
+        expansion.insert(revision.full_commit_id.clone(), RevisionFiles::Loading);
+
+        let loading = projection.build();
+        assert!(loading.rendered.iter().any(|row| matches!(
+            row,
+            TreeRenderRow::Message {
+                text: "Reading changed files…",
+                ..
+            }
+        )));
+        assert!(Arc::ptr_eq(
+            &topology,
+            loading.cached[&root]
+                .history_nodes
+                .as_ref()
+                .expect("topology")
+        ));
+
+        projection.cached = loading.cached;
+        projection.repositories[0].expanded.insert(
+            revision.full_commit_id.clone(),
+            RevisionFiles::Loaded(Vec::new()),
+        );
+        let loaded = projection.build();
+        assert!(Arc::ptr_eq(
+            &topology,
+            loaded.cached[&root]
+                .history_nodes
+                .as_ref()
+                .expect("topology")
+        ));
+
+        projection.cached = loaded.cached;
+        projection.repositories[0]
+            .expanded
+            .remove(&revision.full_commit_id);
+        let collapsed = projection.build();
+        assert!(Arc::ptr_eq(
+            &topology,
+            collapsed.cached[&root]
+                .history_nodes
+                .as_ref()
+                .expect("topology")
+        ));
+        assert!(collapsed.tree_rows.iter().any(|row| matches!(
+            &row.kind,
+            TreeRowKind::Revision(candidate, _) if candidate.full_commit_id == revision.full_commit_id
+                && row.expanded == Some(false)
+        )));
     }
 
     #[gpui::test]
@@ -4957,7 +5044,8 @@ pub(super) struct RepositoryTree {
     expanded: HashMap<TreeRowId, bool>,
     grouped: bool,
     file_order: FileOrder,
-    rows: std::sync::Arc<Vec<TreeRow>>,
+    rows: Option<Arc<Vec<TreeRow>>>,
+    history_nodes: Option<Arc<[(TreeRowId, kk_workbench::GraphRow)]>>,
 }
 
 struct TreeProjection {
@@ -5078,8 +5166,16 @@ impl TreeProjection {
             let paths = self.repository_paths.get(root).cloned().unwrap_or_default();
             let reusable = !self.list_previews.contains_root(root)
                 && !self.mutation_previews.contains_root(root);
-            let previous = self.cached.get(root).filter(|previous| {
+            let previous = self.cached.get(root);
+            let mut history_nodes = previous
+                .filter(|previous| {
+                    previous.repository.mode == repository.mode
+                        && previous.repository.history.revisions == repository.history.revisions
+                })
+                .and_then(|previous| previous.history_nodes.clone());
+            let previous_tree = previous.filter(|previous| {
                 reusable
+                    && previous.rows.is_some()
                     && previous.repository.same_content(repository)
                     && previous.repository.snapshot.repository().lifetime()
                         == repository.snapshot.repository().lifetime()
@@ -5088,11 +5184,11 @@ impl TreeProjection {
                     && previous.grouped == self.tree_selection.grouped
                     && previous.file_order == self.file_order.order()
             });
-            let section = if let Some(previous) = previous {
-                previous.rows.clone()
-            } else {
-                std::sync::Arc::new(self.repository_tree_rows(repository))
-            };
+            let section = previous_tree
+                .and_then(|previous| previous.rows.clone())
+                .unwrap_or_else(|| {
+                    Arc::new(self.repository_tree_rows(repository, &mut history_nodes))
+                });
             let mut current_rows = section.as_ref().clone();
             // Reuse presentation while advancing write preconditions to the latest snapshot.
             for row in &mut current_rows {
@@ -5100,27 +5196,31 @@ impl TreeProjection {
                     file.snapshot = repository.snapshot_for_target(&file.target);
                 }
             }
-            if reusable {
-                cached.insert(
-                    root.to_owned(),
-                    previous.cloned().unwrap_or_else(|| {
-                        std::sync::Arc::new(RepositoryTree {
-                            repository: repository.clone(),
-                            paths,
-                            expanded,
-                            grouped: self.tree_selection.grouped,
-                            file_order: self.file_order.order(),
-                            rows: section.clone(),
-                        })
-                    }),
-                );
-            }
+
+            cached.insert(
+                root.to_owned(),
+                previous_tree.cloned().unwrap_or_else(|| {
+                    Arc::new(RepositoryTree {
+                        repository: repository.clone(),
+                        paths,
+                        expanded,
+                        grouped: self.tree_selection.grouped,
+                        file_order: self.file_order.order(),
+                        rows: reusable.then_some(section),
+                        history_nodes,
+                    })
+                }),
+            );
             rows.extend(current_rows);
         }
         (rows, cached)
     }
 
-    fn repository_tree_rows(&self, repository: &RepositoryView) -> Vec<TreeRow> {
+    fn repository_tree_rows(
+        &self,
+        repository: &RepositoryView,
+        history_nodes: &mut Option<Arc<[(TreeRowId, kk_workbench::GraphRow)]>>,
+    ) -> Vec<TreeRow> {
         let mut rows = Vec::new();
         let depth = usize::from(self.tree_selection.grouped);
         let root = repository.snapshot.repository().root().to_owned();
@@ -5270,26 +5370,32 @@ impl TreeProjection {
             return rows;
         }
 
-        let graph = history_graph(&repository.history.revisions, repository.mode);
-        let revisions = repository.history.revisions.iter();
-        let mut change_counts = HashMap::new();
-        for revision in repository.history.revisions.iter() {
-            *change_counts
-                .entry(&revision.full_change_id)
-                .or_insert(0usize) += 1;
-        }
-        for (revision, prefix) in revisions.zip(graph) {
-            let identity = if change_counts
-                .get(&revision.full_change_id)
-                .copied()
-                .unwrap_or(0)
-                > 1
-            {
-                format!("{}:{}", revision.full_change_id, revision.full_commit_id)
-            } else {
-                revision.full_change_id.clone()
-            };
-            let id = TreeRowId::Revision(root.clone(), identity);
+        let revisions = &repository.history.revisions;
+        let history_nodes = history_nodes.get_or_insert_with(|| {
+            let mut change_counts = HashMap::new();
+            for revision in revisions {
+                *change_counts
+                    .entry(&revision.full_change_id)
+                    .or_insert(0usize) += 1;
+            }
+
+            revisions
+                .iter()
+                .zip(history_graph(revisions, repository.mode))
+                .map(|(revision, graph)| {
+                    let identity = if change_counts
+                        .get(&revision.full_change_id)
+                        .is_some_and(|count| *count > 1)
+                    {
+                        format!("{}:{}", revision.full_change_id, revision.full_commit_id)
+                    } else {
+                        revision.full_change_id.clone()
+                    };
+                    (TreeRowId::Revision(root.clone(), identity), graph)
+                })
+                .collect()
+        });
+        for (revision, (id, graph)) in revisions.iter().zip(history_nodes.iter()) {
             let expanded = repository.expanded.get(&revision.full_commit_id);
             rows.push(TreeRow {
                 id: id.clone(),
@@ -5297,7 +5403,7 @@ impl TreeProjection {
                 fallback: None,
                 depth: depth + 1,
                 expanded: Some(expanded.is_some()),
-                kind: TreeRowKind::Revision(revision.clone(), prefix),
+                kind: TreeRowKind::Revision(revision.clone(), graph.clone()),
                 render_index: 0,
             });
             if let Some(RevisionFiles::Loaded(files)) = expanded {

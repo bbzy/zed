@@ -474,6 +474,16 @@ impl editor::Addon for DiffAddon {
     }
 }
 
+async fn read_historical_diff_sides(
+    base_text: impl Future<Output = Result<Option<Arc<str>>>>,
+    historical_bytes: impl Future<Output = Result<Vec<u8>>>,
+) -> Result<(Option<Arc<str>>, Vec<u8>)> {
+    // Start both reads while letting a base error win even if the target fails first.
+    let (base, historical) =
+        futures::future::try_join(base_text, async { Ok(historical_bytes.await) }).await?;
+    Ok((base, historical?))
+}
+
 impl DiffContents {
     pub(super) async fn prefetch(
         snapshot: &Snapshot,
@@ -571,7 +581,7 @@ impl DiffContents {
         } else {
             None
         };
-        let text = async {
+        let base_text = async {
             let bytes = if let Some((information, bytes)) = &merged_parent {
                 ensure!(
                     information.unavailable.is_none(),
@@ -586,7 +596,7 @@ impl DiffContents {
             } else {
                 None
             };
-            let base = if let Some(bytes) = bytes {
+            let text = if let Some(bytes) = bytes {
                 Some(Arc::<str>::from(
                     Self::text(
                         snapshot,
@@ -601,6 +611,26 @@ impl DiffContents {
                 ))
             } else {
                 None
+            };
+            anyhow::Ok(text)
+        };
+        let historical_bytes = || async {
+            Ok(snapshot
+                .file_content_if_exists(&target_revision, &file.path)
+                .await?
+                .unwrap_or_default())
+        };
+        let text = async {
+            let (base, preloaded_bytes) = if !live
+                && revision
+                    .as_ref()
+                    .is_some_and(|revision| revision.parent_commit_ids.len() == 1)
+            {
+                let (base, bytes) =
+                    read_historical_diff_sides(base_text, historical_bytes()).await?;
+                (base, Some(bytes))
+            } else {
+                (base_text.await?, None)
             };
             let text = if live {
                 match &draft {
@@ -631,10 +661,10 @@ impl DiffContents {
                     }
                 }
             } else {
-                let bytes = snapshot
-                    .file_content_if_exists(&target_revision, &file.path)
-                    .await?
-                    .unwrap_or_default();
+                let bytes = match preloaded_bytes {
+                    Some(bytes) => bytes,
+                    None => historical_bytes().await?,
+                };
                 Self::text(snapshot, bytes, Some((&target_revision, &file.path, false))).await?
             };
             anyhow::Ok(Self {
@@ -3316,6 +3346,27 @@ mod tests {
     use settings::{DiffViewStyle, SettingsStore};
     use std::path::Path;
     use workspace::{MultiWorkspace, ToolbarItemView};
+
+    #[test]
+    fn kk_diff_historical_reads_overlap_and_prefer_base_errors() {
+        futures_lite::future::block_on(async {
+            let target_started = std::cell::Cell::new(false);
+            let base_text = async {
+                futures_lite::future::yield_now().await;
+                assert!(target_started.get());
+                anyhow::bail!("base read failed");
+            };
+            let historical_bytes = async {
+                target_started.set(true);
+                anyhow::bail!("target read failed");
+            };
+
+            let error = read_historical_diff_sides(base_text, historical_bytes)
+                .await
+                .expect_err("base error");
+            assert_eq!(error.to_string(), "base read failed");
+        });
+    }
 
     #[gpui::test]
     async fn diff_extension_suggestions_cover_kk_items(cx: &mut gpui::TestAppContext) {
