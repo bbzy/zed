@@ -10300,7 +10300,7 @@ dependencies = [
 [[package]]
 name = "jj-cli"
 version = "0.47.1"
-source = "git+file:///data/workspace/cargo-git/kk/7dcc1e0525af17116508f06599a4720e2d1d05c7.git?rev=666a60328c32947c5460300f1a90c3ae6a9c7570#666a60328c32947c5460300f1a90c3ae6a9c7570"
+source = "git+file:///data/workspace/cargo-git/kk/8f337015817c7273903412d8af06d6879aa80e15.git?rev=ce0d07e34c9212a265299910c2498f672f73e8ad#ce0d07e34c9212a265299910c2498f672f73e8ad"
 dependencies = [
  "ansi-to-tui",
  "anyhow",
@@ -10365,7 +10365,7 @@ dependencies = [
 [[package]]
 name = "jj-core"
 version = "0.47.1"
-source = "git+file:///data/workspace/cargo-git/kk/7dcc1e0525af17116508f06599a4720e2d1d05c7.git?rev=666a60328c32947c5460300f1a90c3ae6a9c7570#666a60328c32947c5460300f1a90c3ae6a9c7570"
+source = "git+file:///data/workspace/cargo-git/kk/8f337015817c7273903412d8af06d6879aa80e15.git?rev=ce0d07e34c9212a265299910c2498f672f73e8ad#ce0d07e34c9212a265299910c2498f672f73e8ad"
 dependencies = [
  "async-trait",
  "blake2",
@@ -10398,7 +10398,7 @@ dependencies = [
 [[package]]
 name = "jj-core-proc-macros"
 version = "0.47.1"
-source = "git+file:///data/workspace/cargo-git/kk/7dcc1e0525af17116508f06599a4720e2d1d05c7.git?rev=666a60328c32947c5460300f1a90c3ae6a9c7570#666a60328c32947c5460300f1a90c3ae6a9c7570"
+source = "git+file:///data/workspace/cargo-git/kk/8f337015817c7273903412d8af06d6879aa80e15.git?rev=ce0d07e34c9212a265299910c2498f672f73e8ad#ce0d07e34c9212a265299910c2498f672f73e8ad"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -10408,11 +10408,12 @@ dependencies = [
 [[package]]
 name = "jj-default-index"
 version = "0.47.1"
-source = "git+file:///data/workspace/cargo-git/kk/7dcc1e0525af17116508f06599a4720e2d1d05c7.git?rev=666a60328c32947c5460300f1a90c3ae6a9c7570#666a60328c32947c5460300f1a90c3ae6a9c7570"
+source = "git+file:///data/workspace/cargo-git/kk/8f337015817c7273903412d8af06d6879aa80e15.git?rev=ce0d07e34c9212a265299910c2498f672f73e8ad#ce0d07e34c9212a265299910c2498f672f73e8ad"
 dependencies = [
  "async-trait",
  "blake2",
  "bstr",
+ "clru",
  "digest 0.11.3",
  "either",
  "futures 0.3.34",
@@ -10432,7 +10433,7 @@ dependencies = [
 [[package]]
 name = "jj-dsl"
 version = "0.47.1"
-source = "git+file:///data/workspace/cargo-git/kk/7dcc1e0525af17116508f06599a4720e2d1d05c7.git?rev=666a60328c32947c5460300f1a90c3ae6a9c7570#666a60328c32947c5460300f1a90c3ae6a9c7570"
+source = "git+file:///data/workspace/cargo-git/kk/8f337015817c7273903412d8af06d6879aa80e15.git?rev=ce0d07e34c9212a265299910c2498f672f73e8ad#ce0d07e34c9212a265299910c2498f672f73e8ad"
 dependencies = [
  "itertools 0.15.0",
  "jj-core",
@@ -10445,7 +10446,7 @@ dependencies = [
 [[package]]
 name = "jj-frontend"
 version = "0.47.1"
-source = "git+file:///data/workspace/cargo-git/kk/7dcc1e0525af17116508f06599a4720e2d1d05c7.git?rev=666a60328c32947c5460300f1a90c3ae6a9c7570#666a60328c32947c5460300f1a90c3ae6a9c7570"
+source = "git+file:///data/workspace/cargo-git/kk/8f337015817c7273903412d8af06d6879aa80e15.git?rev=ce0d07e34c9212a265299910c2498f672f73e8ad#ce0d07e34c9212a265299910c2498f672f73e8ad"
 dependencies = [
  "jiff",
  "jj-lib",
@@ -10456,7 +10457,7 @@ dependencies = [
 [[package]]
 name = "jj-git-backend"
 version = "0.47.1"
-source = "git+file:///data/workspace/cargo-git/kk/7dcc1e0525af17116508f06599a4720e2d1d05c7.git?rev=666a60328c32947c5460300f1a90c3ae6a9c7570#666a60328c32947c5460300f1a90c3ae6a9c7570"
+source = "git+file:///data/workspace/cargo-git/kk/8f337015817c7273903412d8af06d6879aa80e15.git?rev=ce0d07e34c9212a265299910c2498f672f73e8ad#ce0d07e34c9212a265299910c2498f672f73e8ad"
 dependencies = [
  "async-trait",
  "blake2",
@@ -10482,7 +10483,7 @@ dependencies = [
 [[package]]
 name = "jj-lib"
 version = "0.47.1"
-source = "git+file:///data/workspace/cargo-git/kk/7dcc1e0525af17116508f06599a4720e2d1d05c7.git?rev=666a60328c32947c5460300f1a90c3ae6a9c7570#666a60328c32947c5460300f1a90c3ae6a9c7570"
+source = "git+file:///data/workspace/cargo-git/kk/8f337015817c7273903412d8af06d6879aa80e15.git?rev=ce0d07e34c9212a265299910c2498f672f73e8ad#ce0d07e34c9212a265299910c2498f672f73e8ad"
 dependencies = [
  "async-trait",
  "blake2",
@@ -10536,7 +10537,7 @@ dependencies = [
 [[package]]
 name = "jj-local-util"
 version = "0.47.1"
-source = "git+file:///data/workspace/cargo-git/kk/7dcc1e0525af17116508f06599a4720e2d1d05c7.git?rev=666a60328c32947c5460300f1a90c3ae6a9c7570#666a60328c32947c5460300f1a90c3ae6a9c7570"
+source = "git+file:///data/workspace/cargo-git/kk/8f337015817c7273903412d8af06d6879aa80e15.git?rev=ce0d07e34c9212a265299910c2498f672f73e8ad#ce0d07e34c9212a265299910c2498f672f73e8ad"
 dependencies = [
  "blake2",
  "futures 0.3.34",
@@ -10883,7 +10884,7 @@ checksum = "e2db585e1d738fc771bf08a151420d3ed193d9d895a36df7f6f8a9456b911ddc"
 [[package]]
 name = "kk-core"
 version = "0.47.1"
-source = "git+file:///data/workspace/cargo-git/kk/7dcc1e0525af17116508f06599a4720e2d1d05c7.git?rev=666a60328c32947c5460300f1a90c3ae6a9c7570#666a60328c32947c5460300f1a90c3ae6a9c7570"
+source = "git+file:///data/workspace/cargo-git/kk/8f337015817c7273903412d8af06d6879aa80e15.git?rev=ce0d07e34c9212a265299910c2498f672f73e8ad#ce0d07e34c9212a265299910c2498f672f73e8ad"
 dependencies = [
  "jj-cli",
 ]
@@ -25750,4 +25751,4 @@ dependencies = [
 [[patch.unused]]
 name = "gix-path"
 version = "0.14.1"
-source = "git+file:///data/workspace/cargo-git/kk/7dcc1e0525af17116508f06599a4720e2d1d05c7.git?rev=666a60328c32947c5460300f1a90c3ae6a9c7570#666a60328c32947c5460300f1a90c3ae6a9c7570"
+source = "git+file:///data/workspace/cargo-git/kk/8f337015817c7273903412d8af06d6879aa80e15.git?rev=ce0d07e34c9212a265299910c2498f672f73e8ad#ce0d07e34c9212a265299910c2498f672f73e8ad"
