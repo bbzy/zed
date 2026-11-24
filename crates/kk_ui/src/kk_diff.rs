@@ -1452,7 +1452,7 @@ impl KkDiff {
         })
     }
 
-    fn show(
+    pub(super) fn show(
         view: &Entity<Self>,
         mode: DiffOpenMode,
         workspace: &mut Workspace,
@@ -2126,6 +2126,29 @@ impl KkDiff {
                 )
             });
         }
+    }
+
+    pub(super) fn contains_search_hit(&self, line: &ChangedLine, cx: &App) -> bool {
+        if self.buffer.read(cx).is_dirty() {
+            return false;
+        }
+
+        let buffer = if line.kind == LineKind::Removed {
+            self.diff.read(cx).base_text_buffer()
+        } else {
+            &self.buffer
+        };
+        let snapshot = buffer.read(cx).snapshot();
+        let row = line.line_number.saturating_sub(1);
+        if row > snapshot.max_point().row {
+            return false;
+        }
+
+        let end = Point::new(row, snapshot.line_len(row));
+        let content = snapshot
+            .text_for_range(Point::new(row, 0)..end)
+            .collect::<String>();
+        content == line.content.strip_suffix('\r').unwrap_or(&line.content)
     }
 
     pub fn reveal_line(&self, line: &ChangedLine, window: &mut Window, cx: &mut App) {

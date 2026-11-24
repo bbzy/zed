@@ -3,6 +3,8 @@ use anyhow::{Context as _, Result, bail, ensure};
 use rquickjs::{Context as JavascriptContext, Function, Runtime};
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::HashMap,
+    ops::Range,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -55,7 +57,16 @@ impl Default for SearchOptions {
 pub struct SearchResults {
     pub indices: Vec<usize>,
     pub count: usize,
+    highlights: HashMap<usize, Range<usize>>,
 }
+
+impl SearchResults {
+    pub fn highlight(&self, line_index: usize) -> Option<Range<usize>> {
+        self.highlights.get(&line_index).cloned()
+    }
+}
+
+const SEARCH_RESULT_LIMIT: usize = 500;
 
 pub fn search_diff(
     lines: &[ChangedLine],
@@ -98,30 +109,51 @@ fn search_diff_with_timeout(
     context.with(|context| -> Result<()> {
         // Use the same non-Unicode ECMAScript RegExp flags as the reference worker.
         // Passing the query as data also preserves UTF-16 matching and empty matches.
-        let compile: Function = context.eval(r#"
+        let compile: Function = context
+            .eval(
+                r#"
             (query, regex, wholeWord, caseSensitive, multiline) => {
                 let body = regex ? query : query.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
                 if (wholeWord) body = '\\b(?:' + body + ')\\b';
-                const matcher = new RegExp(body, (caseSensitive ? '' : 'i') + (multiline ? 'g' : ''));
-                return text => multiline
-                    ? Array.from(text.matchAll(matcher), match => match.index)
-                    : (matcher.test(text) ? [0] : []);
+                const matcher = new RegExp(body, caseSensitive ? 'g' : 'gi');
+                return (text, highlight) => {
+                    if (!multiline && !highlight) {
+                        matcher.lastIndex = 0;
+                        const found = matcher.test(text);
+                        matcher.lastIndex = 0;
+                        return found ? [0, 0] : [];
+                    }
+
+                    if (!multiline) {
+                        matcher.lastIndex = 0;
+                        const match = matcher.exec(text);
+                        matcher.lastIndex = 0;
+                        return match ? [match.index, match.index + match[0].length] : [];
+                    }
+
+                    const ranges = [];
+                    for (const match of text.matchAll(matcher)) {
+                        ranges.push(match.index, match.index + match[0].length);
+                    }
+                    return ranges;
+                };
             }
-        "#).context("Could not initialize regular expression compiler")?;
+        "#,
+            )
+            .context("Could not initialize regular expression compiler")?;
         let multiline = query.contains('\n');
-        let matcher: rquickjs::Result<Function> = compile.call((query, options.regex, options.whole_word,
-            options.case_sensitive, multiline));
+        let matcher: rquickjs::Result<Function> = compile.call((
+            query,
+            options.regex,
+            options.whole_word,
+            options.case_sensitive,
+            multiline,
+        ));
         check_cancelled()?;
         let matcher = matcher.map_err(|error| {
-                let exception = context.catch();
-                anyhow::anyhow!("Invalid regular expression: {error}: {exception:?}")
-            })?;
-        let mut add = |index| {
-            results.count += 1;
-            if results.indices.len() < 500 {
-                results.indices.push(index);
-            }
-        };
+            let exception = context.catch();
+            anyhow::anyhow!("Invalid regular expression: {error}: {exception:?}")
+        })?;
         let mut start = 0;
         while let Some(first) = lines.get(start) {
             check_cancelled()?;
@@ -129,7 +161,8 @@ fn search_diff_with_timeout(
             if multiline {
                 while let Some(next) = lines.get(end) {
                     let previous = lines.get(end - 1).context("Missing previous search line")?;
-                    if next.path != first.path || next.edit_block != first.edit_block
+                    if next.path != first.path
+                        || next.edit_block != first.edit_block
                         || next.kind != first.kind
                         || previous.line_number.checked_add(1) != Some(next.line_number)
                     {
@@ -162,15 +195,35 @@ fn search_diff_with_timeout(
                 content.push_str(text);
             }
 
-            let found: rquickjs::Result<Vec<usize>> = matcher.call((content,));
+            let found: rquickjs::Result<Vec<usize>> =
+                matcher.call((content, results.indices.len() < SEARCH_RESULT_LIMIT));
             check_cancelled()?;
             let found = found.context("Regular expression search failed")?;
             let mut previous_row = None;
-            for position in found {
-                let row = offsets.partition_point(|offset| *offset <= position).saturating_sub(1);
+            for [match_start, match_end] in found.as_chunks::<2>().0 {
+                let row = offsets
+                    .partition_point(|offset| offset <= match_start)
+                    .saturating_sub(1);
+                let line_index = start + row;
                 if previous_row != Some(row) {
-                    add(start + row);
+                    results.count += 1;
+                    if results.indices.len() < SEARCH_RESULT_LIMIT {
+                        results.indices.push(line_index);
+                    }
+
                     previous_row = Some(row);
+                }
+
+                if match_start < match_end
+                    && results.indices.last() == Some(&line_index)
+                    && !results.highlights.contains_key(&line_index)
+                    && let Some((line, line_start)) = lines.get(line_index).zip(offsets.get(row))
+                {
+                    let text = line.content.strip_suffix('\r').unwrap_or(&line.content);
+                    let range = (match_start - line_start)..(match_end - line_start);
+                    if let Some(bytes) = utf16_highlight(text, range) {
+                        results.highlights.insert(line_index, bytes);
+                    }
                 }
             }
 
@@ -179,6 +232,24 @@ fn search_diff_with_timeout(
         Ok(())
     })?;
     Ok(results)
+}
+
+fn utf16_highlight(text: &str, range: Range<usize>) -> Option<Range<usize>> {
+    let mut units = 0;
+    let mut start = None;
+    for (byte, character) in text.char_indices() {
+        units += character.len_utf16();
+        if range.start < units {
+            // Non-Unicode JavaScript regexes can match one half of a surrogate pair.
+            // Highlight the whole UTF-8 character when the boundary falls inside it.
+            let start = *start.get_or_insert(byte);
+            if range.end <= units {
+                return Some(start..byte + character.len_utf8());
+            }
+        }
+    }
+
+    start.map(|start| start..text.len())
 }
 
 struct Hunk {
@@ -457,6 +528,70 @@ fn decode_path(raw: &str) -> Result<Option<String>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn highlights_use_the_matching_expression_and_utf8_boundaries() -> Result<()> {
+        let lines = parse_git_diff(
+            "diff --git a/f b/f\n--- /dev/null\n+++ b/f\n@@ -0,0 +1,3 @@\n+😀 ALPHA alpha\r\n+next\n+alphabet\n",
+        )?;
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let plain = search_diff(&lines, "alpha", SearchOptions::default(), &cancelled)?;
+        assert_eq!(plain.indices, [0, 2]);
+        assert_eq!(plain.highlight(0), Some(5..10));
+        assert_eq!(plain.highlight(2), Some(0..5));
+
+        let regex = SearchOptions {
+            regex: true,
+            ..SearchOptions::default()
+        };
+        let empty_match = search_diff(&lines, "(?=ALPHA)", regex, &cancelled)?;
+        assert_eq!(empty_match.indices, [0, 2]);
+        assert_eq!(empty_match.highlight(0), None);
+        let mixed_match = search_diff(&lines, "^|ALPHA", regex, &cancelled)?;
+        assert_eq!(mixed_match.highlight(0), None);
+        let surrogate_match = search_diff(&lines, r"^\uD83D", regex, &cancelled)?;
+        assert_eq!(surrogate_match.indices, [0]);
+        assert_eq!(surrogate_match.highlight(0), Some(0..4));
+
+        let multiline = search_diff(&lines, "alpha\nnext", SearchOptions::default(), &cancelled)?;
+        assert_eq!(multiline.indices, [0]);
+        assert_eq!(multiline.highlight(0), Some(11..16));
+
+        let word = search_diff(
+            &lines,
+            "alpha",
+            SearchOptions {
+                case_sensitive: true,
+                whole_word: true,
+                ..SearchOptions::default()
+            },
+            &cancelled,
+        )?;
+        assert_eq!(word.indices, [0]);
+        assert_eq!(word.highlight(0), Some(11..16));
+        Ok(())
+    }
+
+    #[test]
+    fn zero_width_hit_does_not_scan_for_an_optional_highlight() -> Result<()> {
+        let text = format!("{}!", "a".repeat(100));
+        let lines = parse_git_diff(&format!(
+            "diff --git a/f b/f\n--- /dev/null\n+++ b/f\n@@ -0,0 +1 @@\n+{text}\n"
+        ))?;
+        let options = SearchOptions {
+            regex: true,
+            ..SearchOptions::default()
+        };
+        let result = search_diff(
+            &lines,
+            "^|(?:a+)+$",
+            options,
+            &Arc::new(AtomicBool::new(false)),
+        )?;
+        assert_eq!(result.indices, [0]);
+        assert_eq!(result.highlight(0), None);
+        Ok(())
+    }
 
     #[test]
     fn ecmascript_search_preserves_character_classes_utf16_and_cr() -> Result<()> {

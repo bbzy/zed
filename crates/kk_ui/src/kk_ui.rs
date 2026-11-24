@@ -26,5 +26,4 @@ pub fn init(cx: &mut App) {
     kk_panel::init(cx);
     kk_conflict::init(cx);
     kk_diff::init(cx);
-    kk_search::init(cx);
 }

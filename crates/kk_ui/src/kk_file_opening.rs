@@ -5,7 +5,7 @@ use futures::{
     future::{BoxFuture, Either, Shared, select},
 };
 use gpui::{AppContext as _, Context, Task, Window};
-use kk_workbench::{RepositoryLifetime, Snapshot};
+use kk_workbench::{ChangedLine, RepositoryLifetime, Snapshot};
 use std::{
     collections::HashMap,
     path::PathBuf,
@@ -384,10 +384,11 @@ impl KkPanel {
         &mut self,
         snapshot: Snapshot,
         target: super::super::kk_diff::DiffTarget,
-        path: String,
+        line: ChangedLine,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> Task<anyhow::Result<Option<gpui::Entity<super::super::kk_diff::KkDiff>>>> {
+    ) -> Task<anyhow::Result<Option<(gpui::Entity<super::super::kk_diff::KkDiff>, ChangedLine)>>>
+    {
         let snapshot = match self.bind_snapshot(snapshot, cx) {
             Ok(snapshot) => snapshot,
             Err(error) => return Task::ready(Err(error)),
@@ -396,26 +397,45 @@ impl KkPanel {
         cx.spawn_in(window, async move |this, cx| {
             let resolved = cx.background_spawn(async move {
                 let _priority = snapshot.repository().begin_diff_opening().await?;
-                let snapshot = snapshot.repository().snapshot(false).await?;
-                let (target, working_copy) =
+                let current = snapshot.repository().snapshot(false).await?;
+                let (current_target, working_copy) =
                     if matches!(target.scope, kk_workbench::DiffScope::Comparison { .. })
                         && let Some(intent) = &target.comparison
                     {
                         (
-                            super::super::kk_comparison::Comparison::load(
-                                &snapshot,
-                                intent.clone(),
-                            )
-                            .await?
-                            .diff_target(),
+                            super::super::kk_comparison::Comparison::load(&current, intent.clone())
+                                .await?
+                                .diff_target(),
                             true,
                         )
                     } else {
-                        target.resolve(&snapshot).await?
+                        target.resolve(&current).await?
                     };
-                let file = snapshot
-                    .changed_files(&target.scope)
-                    .await?
+                let path = line.path.clone();
+                let (line, files) = if current.operation() == snapshot.operation()
+                    && current_target.scope == target.scope
+                {
+                    (line, current.changed_files(&current_target.scope).await?)
+                } else {
+                    let (lines, files) = current.search_data(&current_target.scope).await?;
+                    let mut matches = lines.into_iter().filter(|current_line| {
+                        current_line.path == path
+                            && current_line.kind == line.kind
+                            && current_line.content == line.content
+                    });
+                    let first = matches.next();
+                    let line = if let Some(first) = first
+                        && matches.next().is_none()
+                    {
+                        first
+                    } else {
+                        anyhow::bail!(
+                            "The match in {path} has moved or disappeared. Run the search again."
+                        );
+                    };
+                    (line, files)
+                };
+                let file = files
                     .into_iter()
                     .find(|file| file.path == path)
                     .ok_or_else(|| {
@@ -423,24 +443,27 @@ impl KkPanel {
                             "The current change no longer contains {path}. Run the search again."
                         )
                     })?;
-                anyhow::Ok((snapshot, target, file, working_copy))
+                anyhow::Ok((current, current_target, file, working_copy, line))
             });
-            let Some((snapshot, target, file, working_copy)) = opening.wait(resolved).await? else {
+            let Some((snapshot, target, file, working_copy, line)) = opening.wait(resolved).await?
+            else {
                 return Ok(None);
             };
-            this.update_in(cx, |this, window, cx| {
-                this.open_diff_with_token(
-                    snapshot,
-                    target,
-                    file,
-                    working_copy,
-                    super::super::kk_diff::DiffOpenMode::Open,
-                    opening,
-                    window,
-                    cx,
-                )
-            })?
-            .await
+            let view = this
+                .update_in(cx, |this, window, cx| {
+                    this.open_diff_with_token(
+                        snapshot,
+                        target,
+                        file,
+                        working_copy,
+                        super::super::kk_diff::DiffOpenMode::Hidden,
+                        opening,
+                        window,
+                        cx,
+                    )
+                })?
+                .await?;
+            Ok(view.map(|view| (view, line)))
         })
     }
 

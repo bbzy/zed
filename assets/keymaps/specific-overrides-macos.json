@@ -7,6 +7,21 @@
 // keymaps, giving it the highest precedence of all the bindings set by us.
 [
   {
+    "context": "KKDiffSearch > Editor",
+    "bindings": {
+      "up": "kk_workbench::PreviousSearchResult",
+      "down": "kk_workbench::NextSearchResult",
+    },
+  },
+  {
+    "context": "KKDiffSearch",
+    "bindings": {
+      "up": "kk_workbench::PreviousSearchResult",
+      "down": "kk_workbench::NextSearchResult",
+      "escape": "kk_workbench::FocusSearchQuery",
+    },
+  },
+  {
     "context": "Picker > Editor",
     "use_key_equivalents": true,
     "bindings": {
