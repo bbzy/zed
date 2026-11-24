@@ -1050,7 +1050,7 @@ fn set_tree_sitter(enabled: bool, cx: &mut TestAppContext) {
     cx.update(|cx| {
         SettingsStore::update(cx, |settings, cx| {
             settings.update_user_settings(cx, |content| {
-                content.enable_tree_sitter = Some(enabled);
+                content.project.enable_tree_sitter = Some(enabled);
             });
         });
     });
@@ -1092,6 +1092,137 @@ async fn syntax_index_global_setting_cancels_prebuild_and_resumes(cx: &mut TestA
             .unwrap()
             .is_some_and(|locations| !locations.is_empty())
     );
+}
+
+#[gpui::test]
+async fn syntax_index_uses_only_opened_root_settings(cx: &mut TestAppContext) {
+    let (fs, project, parent_buffer) = setup(cx).await;
+    set_tree_sitter(false, cx);
+    fs.insert_tree(
+        "/symbols/child",
+        json!({
+            ".zed": { "settings.json": r#"{ "enable_tree_sitter": false }"# },
+            "nested.cpp": "void nested() {}"
+        }),
+    )
+    .await;
+    fs.insert_tree(
+        "/symbols/.zed",
+        json!({ "settings.json": r#"{ "enable_tree_sitter": true }"# }),
+    )
+    .await;
+    fs.insert_tree("/other", json!({ "other.cpp": "void other() {}" }))
+        .await;
+    let other = project
+        .update(cx, |project, cx| {
+            project.create_worktree("/other", true, cx)
+        })
+        .await
+        .unwrap();
+    let other_id = other.read_with(cx, |worktree, _| worktree.id());
+    let other_buffer = project
+        .update(cx, |project, cx| {
+            project.open_buffer((other_id, rel_path("other.cpp")), cx)
+        })
+        .await
+        .unwrap();
+    let nested_buffer = project
+        .update(cx, |project, cx| {
+            project.open_local_buffer("/symbols/child/nested.cpp", cx)
+        })
+        .await
+        .unwrap();
+    cx.run_until_parked();
+
+    project.read_with(cx, |project, cx| {
+        assert!(project.supports_syntax_symbols(&parent_buffer, cx));
+        assert!(project.supports_syntax_symbols(&nested_buffer, cx));
+        assert!(!project.supports_syntax_symbols(&other_buffer, cx));
+    });
+
+    let child = project
+        .update(cx, |project, cx| {
+            project.create_worktree("/symbols/child", true, cx)
+        })
+        .await
+        .unwrap();
+    let child_id = child.read_with(cx, |worktree, _| worktree.id());
+    let child_buffer = project
+        .update(cx, |project, cx| {
+            project.open_buffer((child_id, rel_path("nested.cpp")), cx)
+        })
+        .await
+        .unwrap();
+    cx.run_until_parked();
+
+    project.read_with(cx, |project, cx| {
+        assert!(!project.supports_syntax_symbols(&child_buffer, cx));
+        assert!(project.supports_syntax_symbols(&nested_buffer, cx));
+    });
+    project.update(cx, |project, cx| {
+        let anchor = child_buffer.read(cx).snapshot().anchor_before(6);
+        assert!(
+            project
+                .diff_definitions(
+                    &child_buffer,
+                    anchor,
+                    DiffDefinitionSource {
+                        side: DiffDefinitionSide::Historical,
+                        path: Some((child_id, rel_path("nested.cpp")).into()),
+                    },
+                    cx,
+                )
+                .is_none()
+        );
+    });
+
+    other_buffer.update(cx, |buffer, cx| {
+        buffer.edit([(0..0, "void overlay_target() {}\n")], None, cx);
+    });
+    let prepared = project
+        .update(cx, |project, cx| {
+            project.lsp_store.update(cx, |store, cx| {
+                store.prepare_symbol_index(
+                    &parent_buffer,
+                    project_path(&parent_buffer, cx),
+                    None,
+                    None,
+                    cx,
+                )
+            })
+        })
+        .await
+        .unwrap();
+    let parent_id = project.read_with(cx, |_, cx| {
+        project_path(&parent_buffer, cx).unwrap().worktree_id
+    });
+    assert!(prepared.files.iter().all(|file| {
+        file.path
+            .as_ref()
+            .is_none_or(|path| path.worktree_id == parent_id)
+    }));
+    assert!(
+        prepared
+            .disk
+            .entries
+            .keys()
+            .all(|path| path.worktree_id == parent_id)
+    );
+    drop(prepared);
+
+    fs.insert_file("/symbols/.zed/settings.json", b"{}".to_vec())
+        .await;
+    cx.run_until_parked();
+    assert!(!project.read_with(cx, |project, cx| {
+        project.supports_syntax_symbols(&parent_buffer, cx)
+    }));
+
+    set_tree_sitter(true, cx);
+    project.read_with(cx, |project, cx| {
+        assert!(project.supports_syntax_symbols(&parent_buffer, cx));
+        assert!(project.supports_syntax_symbols(&other_buffer, cx));
+        assert!(!project.supports_syntax_symbols(&child_buffer, cx));
+    });
 }
 
 #[gpui::test]
@@ -1182,7 +1313,22 @@ async fn syntax_index_uses_rkyv_postings_for_definitions_and_references(cx: &mut
         assert!(store.symbol_index.scans.lock().is_empty());
     });
 
-    set_tree_sitter(true, cx);
+    let worktree_id = reopened.read_with(cx, |project, cx| {
+        project.visible_worktrees(cx).next().unwrap().read(cx).id()
+    });
+    cx.update(|cx| {
+        SettingsStore::update(cx, |settings, cx| {
+            settings
+                .set_local_settings(
+                    worktree_id,
+                    settings::LocalSettingsPath::InWorktree(RelPath::empty_arc()),
+                    settings::LocalSettingsKind::Settings,
+                    Some(r#"{ "enable_tree_sitter": true }"#),
+                    cx,
+                )
+                .unwrap();
+        });
+    });
     let warm = scheduled_prebuild(&reopened, cx).await.unwrap();
     assert_eq!(warm.source_reads, 0);
     assert!(!warm.archives.is_empty());

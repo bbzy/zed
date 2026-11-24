@@ -5776,20 +5776,21 @@ impl Project {
         this.update(&mut cx, |this, cx| {
             // Don't handle messages that were sent before the response to us joining the project
             if envelope.message_id > this.join_project_response_message_id {
-                let host_reconnected = match &mut this.client_state {
-                    ProjectClientState::Collab {
-                        host_reconnected, ..
-                    } => mem::take(host_reconnected),
-                    ProjectClientState::Local | ProjectClientState::Shared { .. } => false,
-                };
-                cx.update_global::<SettingsStore, _>(|store, cx| {
-                    for worktree_metadata in &envelope.payload.worktrees {
-                        let worktree_id = WorktreeId::from_proto(worktree_metadata.id);
-                        if host_reconnected || this.worktree_for_id(worktree_id, cx).is_none() {
-                            store.clear_local_settings(worktree_id, cx).log_err();
+                // SSH sends settings separately from worktree metadata.
+                if !this.is_via_remote_server() {
+                    let host_reconnected = match &mut this.client_state {
+                        ProjectClientState::Collab { host_reconnected, .. } => mem::take(host_reconnected),
+                        ProjectClientState::Local | ProjectClientState::Shared { .. } => false,
+                    };
+                    cx.update_global::<SettingsStore, _>(|store, cx| {
+                        for metadata in &envelope.payload.worktrees {
+                            let worktree_id = WorktreeId::from_proto(metadata.id);
+                            if host_reconnected || this.worktree_for_id(worktree_id, cx).is_none() {
+                                store.clear_local_settings(worktree_id, cx).log_err();
+                            }
                         }
-                    }
-                });
+                    });
+                }
 
                 this.set_worktrees_from_proto(envelope.payload.worktrees, cx)?;
             }

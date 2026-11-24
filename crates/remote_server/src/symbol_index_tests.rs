@@ -1,6 +1,6 @@
 use crate::remote_editing_tests::init_test_with_fs;
 use fs::FakeFs;
-use gpui::{AppContext as _, Entity, TestAppContext};
+use gpui::{AppContext as _, Entity, FutureExt as _, TestAppContext};
 use language::{Buffer, Language, LanguageConfig, LanguageMatcher, OffsetRangeExt};
 use project::Project;
 use serde_json::json;
@@ -515,7 +515,7 @@ async fn syntax_symbols_remote_global_setting_controls_server_prebuild(
         cx.update(|cx| {
             settings::SettingsStore::update(cx, |settings, cx| {
                 settings.update_user_settings(cx, |content| {
-                    content.enable_tree_sitter = Some(enabled);
+                    content.project.enable_tree_sitter = Some(enabled);
                 });
             });
         });
@@ -596,6 +596,155 @@ async fn syntax_symbols_remote_global_setting_controls_server_prebuild(
             .await
             .unwrap()
             .is_some_and(|locations| !locations.is_empty())
+    );
+}
+
+async fn wait_for_remote_root_setting(
+    id: project::WorktreeId,
+    enabled: Option<bool>,
+    cx: &mut TestAppContext,
+) {
+    let (sender, receiver) = futures::channel::oneshot::channel();
+    let _subscription = cx.update(|cx| {
+        let mut sender = Some(sender);
+        let mut check = move |cx: &mut gpui::App| {
+            let value = cx
+                .global::<settings::SettingsStore>()
+                .local_settings(id)
+                .find(|(path, _)| path.is_empty())
+                .and_then(|(_, root)| root.enable_tree_sitter);
+            if value == enabled
+                && let Some(sender) = sender.take()
+            {
+                sender.send(()).unwrap();
+            }
+        };
+        check(cx);
+        cx.observe_global::<settings::SettingsStore>(check)
+    });
+    receiver
+        .with_timeout(std::time::Duration::from_secs(3), &cx.executor())
+        .await
+        .expect("remote root setting should be synchronized")
+        .unwrap();
+}
+
+#[gpui::test(iterations = 5)]
+async fn syntax_symbols_remote_root_settings_override_global(
+    cx: &mut TestAppContext,
+    server_cx: &mut TestAppContext,
+) {
+    let (project, buffer, headless) = setup(cx, server_cx).await;
+    cx.update(|cx| {
+        settings::SettingsStore::update(cx, |settings, cx| {
+            settings.update_user_settings(cx, |content| {
+                content.project.enable_tree_sitter = Some(false);
+            });
+        });
+    });
+    let fs = headless.read_with(server_cx, |project, _| project.fs.clone());
+    let root = std::path::Path::new("/remote-symbols");
+    fs.create_dir(&root.join(".zed")).await.unwrap();
+    fs.write(
+        &root.join(".zed/settings.json"),
+        br#"{ "enable_tree_sitter": true }"#,
+    )
+    .await
+    .unwrap();
+    let other_root = std::path::Path::new("/remote-other");
+    fs.create_dir(other_root).await.unwrap();
+    fs.write(
+        &other_root.join("main.cpp"),
+        b"void other() {} void call() { other(); }",
+    )
+    .await
+    .unwrap();
+    let other_worktree = project
+        .update(cx, |project, cx| {
+            project.create_worktree(other_root, true, cx)
+        })
+        .await
+        .unwrap();
+    let other_id = other_worktree.read_with(cx, |worktree, _| worktree.id());
+    let other_buffer = project
+        .update(cx, |project, cx| {
+            project.open_buffer((other_id, rel_path("main.cpp")), cx)
+        })
+        .await
+        .unwrap();
+    cx.run_until_parked();
+
+    let root_id = buffer.read_with(cx, |buffer, cx| buffer.file().unwrap().worktree_id(cx));
+    wait_for_remote_root_setting(root_id, Some(true), cx).await;
+    let enabled_offset = buffer.read_with(cx, |buffer, _| buffer.text().rfind("reset").unwrap());
+    assert!(
+        project
+            .update(cx, |project, cx| project.definitions(
+                &buffer,
+                enabled_offset,
+                cx
+            ))
+            .await
+            .unwrap()
+            .is_some_and(|locations| !locations.is_empty())
+    );
+    let disabled_offset =
+        other_buffer.read_with(cx, |buffer, _| buffer.text().rfind("other").unwrap());
+    assert!(
+        project
+            .update(cx, |project, cx| project.definitions(
+                &other_buffer,
+                disabled_offset,
+                cx
+            ))
+            .await
+            .unwrap()
+            .is_none_or(|locations| locations.is_empty())
+    );
+
+    let remote = project.read_with(cx, |project, _| project.remote_client().unwrap());
+    let (reconnected, wait_for_reconnect) = futures::channel::oneshot::channel();
+    let _subscription = cx.update(|cx| {
+        let mut reconnected = Some(reconnected);
+        cx.subscribe(&remote, move |_, event, _| {
+            if matches!(event, remote::RemoteClientEvent::Reconnected)
+                && let Some(reconnected) = reconnected.take()
+            {
+                reconnected.send(()).unwrap();
+            }
+        })
+    });
+    remote
+        .update(cx, |remote, cx| remote.simulate_disconnect(cx))
+        .await;
+    wait_for_reconnect.await.unwrap();
+    cx.run_until_parked();
+    assert!(
+        project
+            .update(cx, |project, cx| project.definitions(
+                &buffer,
+                enabled_offset,
+                cx
+            ))
+            .await
+            .unwrap()
+            .is_some_and(|locations| !locations.is_empty())
+    );
+
+    fs.write(&root.join(".zed/settings.json"), b"{}")
+        .await
+        .unwrap();
+    wait_for_remote_root_setting(root_id, None, cx).await;
+    assert!(
+        project
+            .update(cx, |project, cx| project.definitions(
+                &buffer,
+                enabled_offset,
+                cx
+            ))
+            .await
+            .unwrap()
+            .is_none_or(|locations| locations.is_empty())
     );
 }
 

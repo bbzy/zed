@@ -1617,6 +1617,9 @@ impl std::fmt::Debug for FileMask {
         if self.contains(SERVER) {
             items.push("SERVER");
         }
+        if self.contains(PROJECT_ROOT) {
+            items.push("PROJECT_ROOT");
+        }
 
         write!(f, "{})", items.join(" | "))
     }
@@ -1625,6 +1628,7 @@ impl std::fmt::Debug for FileMask {
 const USER: FileMask = FileMask(1 << 0);
 const PROJECT: FileMask = FileMask(1 << 2);
 const SERVER: FileMask = FileMask(1 << 3);
+const PROJECT_ROOT: FileMask = FileMask(1 << 4);
 
 impl std::ops::BitAnd for FileMask {
     type Output = Self;
@@ -1765,6 +1769,7 @@ impl SettingsUiFile {
     fn mask(&self) -> FileMask {
         match self {
             SettingsUiFile::User => USER,
+            SettingsUiFile::Project((_, path)) if path.is_empty() => PROJECT | PROJECT_ROOT,
             SettingsUiFile::Project(_) => PROJECT,
             SettingsUiFile::Server(_) => SERVER,
         }
@@ -2608,10 +2613,17 @@ impl SettingsWindow {
 
         if self.original_window.is_some() {
             let mut missing_worktrees = Vec::new();
+            let configured_roots: HashSet<_> = ui_files
+                .iter()
+                .filter_map(|(file, _)| match file {
+                    SettingsUiFile::Project((id, path)) if path.is_empty() => Some(*id),
+                    _ => None,
+                })
+                .collect();
 
             for worktree in all_projects(self.original_window.as_ref(), cx)
                 .flat_map(|project| project.read(cx).visible_worktrees(cx))
-                .filter(|tree| !self.worktree_root_dirs.contains_key(&tree.read(cx).id()))
+                .filter(|tree| !configured_roots.contains(&tree.read(cx).id()))
             {
                 let worktree = worktree.read(cx);
                 let worktree_id = worktree.id();
@@ -3476,7 +3488,7 @@ impl SettingsWindow {
         let allowed_mask = self
             .sub_page_stack
             .iter()
-            .fold(USER | PROJECT | SERVER, |mask, sub_page| {
+            .fold(USER | PROJECT | PROJECT_ROOT | SERVER, |mask, sub_page| {
                 mask & sub_page.link.files
             });
         let allowed_file_indices: Vec<usize> = self
@@ -6085,7 +6097,7 @@ pub mod test {
     }
 
     #[gpui::test]
-    fn tree_sitter_setting_uses_global_json(cx: &mut gpui::TestAppContext) {
+    fn tree_sitter_setting_uses_global_and_project_json(cx: &mut gpui::TestAppContext) {
         let (settings_window, cx) = cx.add_window_view(|window, cx| {
             register_settings(cx);
             let app_state = AppState::test(cx);
@@ -6107,8 +6119,20 @@ pub mod test {
                     _ => None,
                 })
                 .unwrap();
-            assert_eq!(item.files, USER);
+            let worktree = WorktreeId::from_usize(1);
+            let root_file = SettingsUiFile::Project((worktree, RelPath::empty_arc()));
+            let nested_path = RelPath::from_unix_str("nested")
+                .unwrap()
+                .to_owned()
+                .into_arc();
+            let nested_file = SettingsUiFile::Project((worktree, nested_path));
+            assert!(item.files.contains(USER));
+            assert!(item.files.contains(root_file.mask()));
+            assert!(!item.files.contains(nested_file.mask()));
             assert_eq!(item.field.json_path(), Some("enable_tree_sitter"));
+            let project: settings::ProjectSettingsContent =
+                serde_json::from_value(serde_json::json!({"enable_tree_sitter": false})).unwrap();
+            assert_eq!(project.enable_tree_sitter, Some(false));
             let field = item
                 .field
                 .as_any()

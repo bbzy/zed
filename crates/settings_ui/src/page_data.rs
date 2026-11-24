@@ -10,8 +10,9 @@ use theme::SystemAppearance;
 use ui::IntoElement;
 
 use crate::{
-    ActionLink, DynamicItem, PROJECT, SettingField, SettingItem, SettingsFieldMetadata,
-    SettingsPage, SettingsPageItem, SubPageLink, USER, active_language, all_language_names,
+    ActionLink, DynamicItem, PROJECT, PROJECT_ROOT, SettingField, SettingItem,
+    SettingsFieldMetadata, SettingsPage, SettingsPageItem, SubPageLink, USER, active_language,
+    all_language_names,
     pages::{
         open_audio_test_window, render_edit_prediction_setup_page, render_external_agents_page,
         render_llm_providers_page, render_mcp_servers_page, render_sandbox_settings_page,
@@ -9675,9 +9676,23 @@ fn language_settings_data() -> Box<[SettingsPageItem]> {
         ]
     }
 
-    fn miscellaneous_section() -> [SettingsPageItem; 8] {
+    fn miscellaneous_section() -> [SettingsPageItem; 9] {
         [
             SettingsPageItem::SectionHeader("Miscellaneous"),
+            SettingsPageItem::SettingItem(SettingItem {
+                title: "Enable Tree-sitter Symbol Indexing",
+                description: "Index symbols with Tree-sitter. A project setting applies to the opened root directory.",
+                field: Box::new(SettingField {
+                    organization_override: None,
+                    json_path: Some("enable_tree_sitter"),
+                    pick: |settings_content| settings_content.project.enable_tree_sitter.as_ref(),
+                    write: |settings_content, value, _| {
+                        settings_content.project.enable_tree_sitter = value;
+                    },
+                }),
+                metadata: None,
+                files: USER | PROJECT_ROOT,
+            }),
             SettingsPageItem::SettingItem(SettingItem {
                 title: "Language Detection",
                 description: "Whether to enable automatic language detection in unsaved buffers.",
@@ -9810,22 +9825,8 @@ fn language_settings_data() -> Box<[SettingsPageItem]> {
         ]
     }
 
-    fn global_only_miscellaneous_sub_section() -> [SettingsPageItem; 5] {
+    fn global_only_miscellaneous_sub_section() -> [SettingsPageItem; 4] {
         [
-            SettingsPageItem::SettingItem(SettingItem {
-                title: "Enable Tree-sitter Symbol Indexing",
-                description: "Index project symbols with Tree-sitter. Editor syntax parsing and highlighting stay enabled.",
-                field: Box::new(SettingField {
-                    organization_override: None,
-                    json_path: Some("enable_tree_sitter"),
-                    pick: |settings_content| settings_content.enable_tree_sitter.as_ref(),
-                    write: |settings_content, value, _| {
-                        settings_content.enable_tree_sitter = value;
-                    },
-                }),
-                metadata: None,
-                files: USER,
-            }),
             SettingsPageItem::SettingItem(SettingItem {
                 title: "Image Viewer",
                 description: "The unit for image file sizes.",

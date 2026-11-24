@@ -5457,7 +5457,9 @@ async fn test_disabling_symbol_indexing_preserves_buffer_highlights(cx: &mut Tes
 
     cx.update(|cx| {
         cx.update_global::<SettingsStore, _>(|settings, cx| {
-            settings.update_user_settings(cx, |content| content.enable_tree_sitter = Some(false));
+            settings.update_user_settings(cx, |content| {
+                content.project.enable_tree_sitter = Some(false)
+            });
         });
     });
     cx.run_until_parked();

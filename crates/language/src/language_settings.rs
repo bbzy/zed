@@ -41,7 +41,7 @@ impl TreeSitterSettings {
 impl Settings for TreeSitterSettings {
     fn from_settings(content: &settings::SettingsContent) -> Self {
         Self {
-            symbol_index_enabled: content.enable_tree_sitter.unwrap_or(true),
+            symbol_index_enabled: content.project.enable_tree_sitter.unwrap_or(true),
         }
     }
 }

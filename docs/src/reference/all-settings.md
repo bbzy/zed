@@ -6099,7 +6099,9 @@ Run the {#action theme_selector::Toggle} action in the command palette to see a 
 - Setting: `enable_tree_sitter`
 - Default: `true`
 
-Set this at the top level of your global settings. Changes apply to local and supported SSH projects. Disabling indexing preserves the on-disk cache for reuse when enabled again.
+Set this at the top level of your global settings or of an opened root directory's `.zed/settings.json`. Each opened root uses its own value and inherits the global value when the field is absent. Zed reads this setting from a subdirectory's configuration only when that directory is opened as a root. This applies to local projects and SSH projects with an up-to-date server. Disabling indexing preserves the on-disk cache for reuse.
+
+To enable indexing only for selected projects, set `"enable_tree_sitter": false` globally and `"enable_tree_sitter": true` in each selected root's `.zed/settings.json`.
 
 ## Title Bar
 

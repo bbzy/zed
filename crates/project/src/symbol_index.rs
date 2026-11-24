@@ -195,7 +195,8 @@ pub(super) struct SymbolIndexStore {
     progress_build: Mutex<Option<u64>>,
     refresh: Mutex<Option<Task<()>>>,
     refresh_pending: Arc<AtomicBool>,
-    enabled: Cell<bool>,
+    scope: RefCell<SymbolIndexScope>,
+    scope_revision: Cell<usize>,
     remote_settings: RefCell<Option<proto::UpdateTreeSitterSettings>>,
 }
 
@@ -203,10 +204,19 @@ impl SymbolIndexStore {
     pub(super) fn local(cx: &mut App) -> Self {
         Self {
             build_lock: cx.default_global::<SymbolIndexBuildQueue>().0.clone(),
-            enabled: Cell::new(TreeSitterSettings::symbol_index_enabled(cx)),
+            scope: RefCell::new(SymbolIndexScope {
+                fallback_enabled: TreeSitterSettings::symbol_index_enabled(cx),
+                ..Default::default()
+            }),
             ..Self::default()
         }
     }
+}
+
+#[derive(Default, PartialEq, Eq)]
+struct SymbolIndexScope {
+    fallback_enabled: bool,
+    enabled_worktrees: HashSet<worktree::WorktreeId>,
 }
 
 #[derive(Default)]
@@ -808,7 +818,11 @@ impl Project {
         cx: &mut Context<Self>,
     ) -> Option<Task<Result<Option<Vec<LocationLink>>>>> {
         let store = self.lsp_store.clone();
-        if !store.read(cx).syntax_language_supported(buffer, cx) {
+        if !store
+            .read(cx)
+            .symbol_source_enabled(source.path.as_ref(), cx)
+            || !LspStore::supports_symbol_language(buffer, cx)
+        {
             return None;
         }
 
@@ -840,7 +854,7 @@ impl Project {
                 });
                 let point = offset.to_point_utf16(&snapshot);
                 let buffer = buffer.clone();
-                return cx.spawn(async move |store, cx| {
+                let task = cx.spawn(async move |store, cx| {
                     let request = proto::GetSyntaxSymbols {
                         project_id,
                         kind: proto::get_syntax_symbols::Kind::Definition.into(),
@@ -900,6 +914,7 @@ impl Project {
                         .await?;
                     Ok((!links.is_empty()).then_some(links))
                 });
+                return store.guard_symbol_query(task, cx);
             }
 
             store.local_syntax_definitions(
@@ -1288,11 +1303,15 @@ impl LspStore {
     }
 
     pub(super) fn syntax_language_supported(&self, buffer: &Entity<Buffer>, cx: &App) -> bool {
-        self.symbol_index_enabled(cx)
-            && buffer.read(cx).language().is_some_and(|language| {
-                SymbolLanguage::for_name(language.name().as_ref()).is_some()
-                    && language.grammar().is_some()
-            })
+        self.symbol_source_enabled(project_path(buffer, cx).as_ref(), cx)
+            && Self::supports_symbol_language(buffer, cx)
+    }
+
+    fn supports_symbol_language(buffer: &Entity<Buffer>, cx: &App) -> bool {
+        buffer.read(cx).language().is_some_and(|language| {
+            SymbolLanguage::for_name(language.name().as_ref()).is_some()
+                && language.grammar().is_some()
+        })
     }
 
     fn supports_syntax_symbols(&self, buffer: &Entity<Buffer>, cx: &App) -> bool {
@@ -1314,6 +1333,10 @@ impl LspStore {
             SymbolQuerySource::Buffer => project_path(buffer, cx),
             SymbolQuerySource::Diff(path) => path,
         };
+        if !self.symbol_source_enabled(path.as_ref(), cx) {
+            return Task::ready(Ok(None));
+        }
+
         let cache = self.symbol_index.cache.clone();
         let validation = cx.background_spawn({
             let snapshot = snapshot.clone();
@@ -1367,7 +1390,10 @@ impl LspStore {
         self.worktree_store()
             .read(cx)
             .worktrees()
-            .filter(|worktree| worktree.read(cx).is_local())
+            .filter(|worktree| {
+                let worktree = worktree.read(cx);
+                worktree.is_local() && self.symbol_worktree_enabled(worktree.id(), cx)
+            })
             .map(|worktree| {
                 let worktree = worktree.read(cx);
                 (worktree.snapshot(), worktree.full_path(RelPath::empty()))
@@ -1388,7 +1414,10 @@ impl LspStore {
 
         let opened_directory = worktree_store.worktrees().any(|worktree| {
             let worktree = worktree.read(cx);
-            worktree.is_local() && worktree.is_visible() && !worktree.is_single_file()
+            worktree.is_local()
+                && worktree.is_visible()
+                && !worktree.is_single_file()
+                && self.symbol_worktree_enabled(worktree.id(), cx)
         });
         if !opened_directory && self.symbol_index.jobs.lock().settings.is_none() {
             return;
@@ -1577,7 +1606,11 @@ impl LspStore {
             .buffer_store()
             .read(cx)
             .buffers()
-            .filter_map(|buffer| Some((project_path(&buffer, cx)?, buffer.read(cx).snapshot())))
+            .filter_map(|buffer| {
+                let path = project_path(&buffer, cx)?;
+                self.symbol_worktree_enabled(path.worktree_id, cx)
+                    .then(|| (path, buffer.read(cx).snapshot()))
+            })
             .collect();
         let worktrees = self.symbol_worktrees(cx);
         let languages = self.languages.clone();
@@ -1790,6 +1823,29 @@ impl LspStore {
     }
 
     fn symbol_index_enabled(&self, cx: &App) -> bool {
+        self.worktree_store()
+            .read(cx)
+            .worktrees()
+            .any(|worktree| self.symbol_worktree_enabled(worktree.read(cx).id(), cx))
+    }
+
+    fn symbol_source_enabled(&self, path: Option<&ProjectPath>, cx: &App) -> bool {
+        match path {
+            Some(path) => self.symbol_worktree_enabled(path.worktree_id, cx),
+            None => self.symbol_index_fallback_enabled(cx),
+        }
+    }
+
+    fn symbol_worktree_enabled(&self, id: worktree::WorktreeId, cx: &App) -> bool {
+        // With no explicit root value, the SSH client's global value also participates.
+        cx.try_global::<SettingsStore>()
+            .and_then(|settings| settings.local_settings(id).next())
+            .filter(|(path, _)| path.as_ref() == RelPath::empty())
+            .and_then(|(_, root)| root.enable_tree_sitter)
+            .unwrap_or_else(|| self.symbol_index_fallback_enabled(cx))
+    }
+
+    fn symbol_index_fallback_enabled(&self, cx: &App) -> bool {
         TreeSitterSettings::symbol_index_enabled(cx)
             && self
                 .symbol_index
@@ -1839,7 +1895,35 @@ impl LspStore {
         Ok(())
     }
 
-    fn stop_symbol_index(&self, cx: &mut Context<Self>) {
+    fn guard_symbol_query<T: Default + 'static>(
+        &self,
+        task: Task<Result<T>>,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<T>> {
+        let revision = self.symbol_index.scope_revision.get();
+        let transferred_buffers = self.upstream_client().is_some().then(|| {
+            // Target buffers can arrive before the query response has registered a waiter.
+            let mut buffers = Vec::new();
+            cx.subscribe(&self.buffer_store(), move |_, _, event, _| {
+                if let crate::buffer_store::BufferStoreEvent::BufferAdded(buffer) = event {
+                    buffers.push(buffer.clone());
+                }
+            })
+        });
+        cx.spawn(async move |store, cx| {
+            let _transferred_buffers = transferred_buffers;
+            let result = task.await;
+            let current =
+                store.read_with(cx, |store, _| store.symbol_index.scope_revision.get())?;
+            if revision != current {
+                return Ok(T::default());
+            }
+
+            result
+        })
+    }
+
+    fn reset_symbol_index(&self, disabled: bool, cx: &mut Context<Self>) {
         let index = &self.symbol_index;
         let refresh = index.refresh.lock().take();
         index.refresh_pending.store(false, Ordering::Relaxed);
@@ -1859,7 +1943,12 @@ impl LspStore {
         }
         *index.progress_build.lock() = None;
         if self.syntax_index_progress().is_some() {
-            let message = "Tree-sitter indexing disabled".to_owned();
+            let message = if disabled {
+                "Tree-sitter indexing disabled"
+            } else {
+                "Tree-sitter indexing directories changed"
+            }
+            .to_owned();
             self.publish_syntax_index_progress(
                 proto::UpdateSyntaxIndexProgress {
                     status: Some(message.clone()),
@@ -1875,18 +1964,27 @@ impl LspStore {
     }
 
     pub(super) fn update_symbol_index_settings(&self, cx: &mut Context<Self>) {
-        let enabled = self.symbol_index_enabled(cx);
-        let was_enabled = self.symbol_index.enabled.replace(enabled);
-        if !enabled {
-            if was_enabled || self.syntax_index_progress().is_some() {
-                self.stop_symbol_index(cx);
-            }
-            return;
-        }
-        if !was_enabled {
+        let scope = SymbolIndexScope {
+            fallback_enabled: self.symbol_index_fallback_enabled(cx),
+            enabled_worktrees: self
+                .worktree_store()
+                .read(cx)
+                .worktrees()
+                .map(|worktree| worktree.read(cx).id())
+                .filter(|id| self.symbol_worktree_enabled(*id, cx))
+                .collect(),
+        };
+        let disabled = scope.enabled_worktrees.is_empty();
+        let scope_changed = *self.symbol_index.scope.borrow() != scope;
+        if scope_changed {
+            self.symbol_index.scope.replace(scope);
+            let revision = &self.symbol_index.scope_revision;
+            revision.set(revision.get().wrapping_add(1));
+            self.reset_symbol_index(disabled, cx);
             self.refresh_symbol_index(cx);
         }
-        if self.as_local().is_none() {
+
+        if disabled || self.as_local().is_none() {
             return;
         }
 
@@ -1895,13 +1993,12 @@ impl LspStore {
             return;
         }
         let worktrees: Vec<_> = self
-            .worktree_store()
-            .read(cx)
-            .worktrees()
-            .filter_map(|worktree| {
-                let worktree = worktree.read(cx);
-                worktree.is_local().then_some(worktree.id())
-            })
+            .symbol_index
+            .scope
+            .borrow()
+            .enabled_worktrees
+            .iter()
+            .copied()
             .collect();
         let settings = DiskLanguageSettings::new(cx, &worktrees);
         let changed = {
@@ -2210,7 +2307,7 @@ impl LspStore {
         trace: SymbolQueryTrace,
         cx: &mut Context<Self>,
     ) -> Task<Result<Option<Vec<LocationLink>>>> {
-        if !self.symbol_index_enabled(cx) {
+        if !self.symbol_source_enabled(project_path(buffer, cx).as_ref(), cx) {
             return Task::ready(Ok(None));
         }
         if self.upstream_client().is_some() {
@@ -2222,7 +2319,7 @@ impl LspStore {
             let point = offset.to_point_utf16(&buffer.read(cx).snapshot());
             let task = self.request_remote_syntax_symbols(buffer, offset, kind, trace.clone(), cx);
             let buffer = buffer.clone();
-            return cx.spawn(async move |store, cx| {
+            let task = cx.spawn(async move |store, cx| {
                 let response = task.await?;
                 let store = store.upgrade().context("Symbol query store was released")?;
                 let locations = if declarations {
@@ -2252,6 +2349,7 @@ impl LspStore {
                 );
                 Ok((!locations.is_empty()).then_some(locations))
             });
+            return self.guard_symbol_query(task, cx);
         }
         self.local_syntax_definitions(
             buffer,
@@ -2272,7 +2370,7 @@ impl LspStore {
         trace: SymbolQueryTrace,
         cx: &mut Context<Self>,
     ) -> Task<Result<Option<Vec<LocationLink>>>> {
-        if !self.supports_syntax_symbols(buffer, cx) {
+        if self.as_local().is_none() || !Self::supports_symbol_language(buffer, cx) {
             trace.record(
                 "skipped",
                 format_args!(
@@ -2286,7 +2384,7 @@ impl LspStore {
         let is_diff = matches!(&source, SymbolQuerySource::Diff(_));
         let task = self.prepare_symbol_query(buffer, offset, false, source, trace.clone(), cx);
         let buffer = buffer.clone();
-        cx.spawn(async move |project, cx| {
+        let task = cx.spawn(async move |project, cx| {
             let Some(prepared) = task.await? else {
                 return Ok(None);
             };
@@ -2426,7 +2524,8 @@ impl LspStore {
                 return Ok(None);
             }
             Ok((!links.is_empty()).then_some(links))
-        })
+        });
+        self.guard_symbol_query(task, cx)
     }
 
     pub(super) fn syntax_references(
@@ -2436,7 +2535,7 @@ impl LspStore {
         trace: SymbolQueryTrace,
         cx: &mut Context<Self>,
     ) -> Task<Result<Option<Vec<Location>>>> {
-        if !self.symbol_index_enabled(cx) {
+        if !self.symbol_source_enabled(project_path(buffer, cx).as_ref(), cx) {
             return Task::ready(Ok(None));
         }
         if self.upstream_client().is_some() {
@@ -2449,7 +2548,7 @@ impl LspStore {
                 cx,
             );
             let buffer = buffer.clone();
-            return cx.spawn(async move |store, cx| {
+            let task = cx.spawn(async move |store, cx| {
                 let response = task.await?;
                 let store = store.upgrade().context("Symbol query store was released")?;
                 let locations = GetReferences { position: point }
@@ -2466,6 +2565,7 @@ impl LspStore {
                 );
                 Ok((!locations.is_empty()).then_some(locations))
             });
+            return self.guard_symbol_query(task, cx);
         }
         if !self.supports_syntax_symbols(buffer, cx) {
             trace.record(
@@ -2487,7 +2587,7 @@ impl LspStore {
             cx,
         );
         let buffer = buffer.clone();
-        cx.spawn(async move |project, cx| {
+        let task = cx.spawn(async move |project, cx| {
             let Some(prepared) = task.await? else {
                 return Ok(None);
             };
@@ -2641,7 +2741,8 @@ impl LspStore {
                 return Ok(None);
             }
             Ok((!locations.is_empty()).then_some(locations))
-        })
+        });
+        self.guard_symbol_query(task, cx)
     }
 
     pub(super) fn syntax_completions(
@@ -2651,7 +2752,7 @@ impl LspStore {
         trace: SymbolQueryTrace,
         cx: &mut Context<Self>,
     ) -> Task<Result<Vec<CompletionResponse>>> {
-        if !self.symbol_index_enabled(cx) {
+        if !self.symbol_source_enabled(project_path(buffer, cx).as_ref(), cx) {
             return Task::ready(Ok(Vec::new()));
         }
         if self.upstream_client().is_some() {
@@ -2664,7 +2765,7 @@ impl LspStore {
                 cx,
             );
             let buffer = buffer.clone();
-            return cx.spawn(async move |store, cx| {
+            let task = cx.spawn(async move |store, cx| {
                 let response = task.await?;
                 let store = store.upgrade().context("Symbol query store was released")?;
                 let core = GetCompletions {
@@ -2710,6 +2811,7 @@ impl LspStore {
                     display_options: Default::default(),
                 }])
             });
+            return self.guard_symbol_query(task, cx);
         }
         if !self.supports_syntax_symbols(buffer, cx) {
             trace.record(
@@ -2731,7 +2833,7 @@ impl LspStore {
             cx,
         );
         let buffer = buffer.clone();
-        cx.spawn(async move |project, cx| {
+        let task = cx.spawn(async move |project, cx| {
             let Some(prepared) = task.await? else {
                 return Ok(Vec::new());
             };
@@ -2816,7 +2918,8 @@ impl LspStore {
                 display_options: Default::default(),
                 is_incomplete: true,
             }])
-        })
+        });
+        self.guard_symbol_query(task, cx)
     }
 }
 

@@ -2508,8 +2508,9 @@ mod tests {
 
         cx.update(|_, cx| {
             SettingsStore::update_global(cx, |store, cx| {
-                store
-                    .update_user_settings(cx, |settings| settings.enable_tree_sitter = Some(false));
+                store.update_user_settings(cx, |settings| {
+                    settings.project.enable_tree_sitter = Some(false)
+                });
             });
         });
         cx.run_until_parked();

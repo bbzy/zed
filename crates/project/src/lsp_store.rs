@@ -5185,6 +5185,14 @@ impl LspStore {
             let mut jobs = self.symbol_index.jobs.lock();
             jobs.generation = jobs.generation.wrapping_add(1);
             drop(jobs);
+            if matches!(
+                event,
+                WorktreeStoreEvent::WorktreeAdded(..)
+                    | WorktreeStoreEvent::WorktreeRemoved(..)
+                    | WorktreeStoreEvent::WorktreeReleased(..)
+            ) {
+                self.update_symbol_index_settings(cx);
+            }
             self.refresh_symbol_index(cx);
         }
         match event {

@@ -48,6 +48,12 @@ pub struct ProjectSettingsContent {
     #[serde(flatten)]
     pub worktree: WorktreeSettingsContent,
 
+    /// Whether to index symbols with Tree-sitter. In project settings, this
+    /// applies only when the directory containing this setting is opened as a root.
+    ///
+    /// Default: true
+    pub enable_tree_sitter: Option<bool>,
+
     /// Configuration for language servers.
     ///
     /// The following settings can be overridden for specific language servers:
@@ -87,7 +93,7 @@ pub struct ProjectSettingsContent {
 crate::fallible_options::flattened_deserialize!(ProjectSettingsContent {
     sections: { all_languages, worktree },
     options: {
-        terminal, context_server_timeout, load_direnv, disable_ai,
+        enable_tree_sitter, terminal, context_server_timeout, load_direnv, disable_ai,
     },
     defaults: { lsp, dap, context_servers },
 });
