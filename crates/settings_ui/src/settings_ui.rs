@@ -6099,7 +6099,9 @@ pub mod test {
             let item = Vec::from(editor.items)
                 .into_iter()
                 .find_map(|item| match item {
-                    SettingsPageItem::SettingItem(item) if item.title == "Enable Tree-sitter" => {
+                    SettingsPageItem::SettingItem(item)
+                        if item.title == "Enable Tree-sitter Symbol Indexing" =>
+                    {
                         Some(item)
                     }
                     _ => None,

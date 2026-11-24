@@ -190,7 +190,7 @@ pub struct SettingsContent {
     #[serde(flatten)]
     pub remote: RemoteSettingsContent,
 
-    /// Whether to enable Tree-sitter syntax parsing and project symbol indexing.
+    /// Whether to enable Tree-sitter project symbol indexing.
     pub enable_tree_sitter: Option<bool>,
 
     /// Settings related to the command palette.

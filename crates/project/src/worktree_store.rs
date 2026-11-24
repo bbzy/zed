@@ -935,7 +935,7 @@ impl WorktreeStore {
             return;
         }
 
-        let enabled = language::language_settings::TreeSitterSettings::enabled(cx);
+        let enabled = language::language_settings::TreeSitterSettings::symbol_index_enabled(cx);
         if force
             || self
                 .tree_sitter_settings
@@ -982,7 +982,7 @@ impl WorktreeStore {
         }
 
         let tree_sitter_settings = if client.supports_tree_sitter_settings() {
-            let enabled = language::language_settings::TreeSitterSettings::enabled(cx);
+            let enabled = language::language_settings::TreeSitterSettings::symbol_index_enabled(cx);
             Some(self.tree_sitter_settings(enabled))
         } else {
             None

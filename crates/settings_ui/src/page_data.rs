@@ -9813,8 +9813,8 @@ fn language_settings_data() -> Box<[SettingsPageItem]> {
     fn global_only_miscellaneous_sub_section() -> [SettingsPageItem; 5] {
         [
             SettingsPageItem::SettingItem(SettingItem {
-                title: "Enable Tree-sitter",
-                description: "Enable Tree-sitter syntax parsing and project symbol indexing.",
+                title: "Enable Tree-sitter Symbol Indexing",
+                description: "Index project symbols with Tree-sitter. Editor syntax parsing and highlighting stay enabled.",
                 field: Box::new(SettingField {
                     organization_override: None,
                     json_path: Some("enable_tree_sitter"),

@@ -6093,13 +6093,13 @@ Run the {#action theme_selector::Toggle} action in the command palette to see a 
 
 Run the {#action theme_selector::Toggle} action in the command palette to see a current list of valid theme names.
 
-## Tree-sitter
+## Tree-sitter Symbol Indexing
 
-- Description: Controls Tree-sitter parsing and project symbol indexing across all projects and languages. Disabling it removes Tree-sitter syntax highlighting and syntax-based editor features such as structural selection. Language servers and their semantic highlighting follow their own settings.
+- Description: Controls Tree-sitter project symbol indexing. Editor syntax parsing, syntax highlighting, and structural selection stay available. Language servers follow their own settings.
 - Setting: `enable_tree_sitter`
 - Default: `true`
 
-Set this at the top level of your global settings. Changes apply to open buffers and local or supported SSH projects. Disabling indexing preserves the on-disk cache for reuse when enabled again.
+Set this at the top level of your global settings. Changes apply to local and supported SSH projects. Disabling indexing preserves the on-disk cache for reuse when enabled again.
 
 ## Title Bar
 

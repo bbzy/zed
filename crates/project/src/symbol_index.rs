@@ -203,7 +203,7 @@ impl SymbolIndexStore {
     pub(super) fn local(cx: &mut App) -> Self {
         Self {
             build_lock: cx.default_global::<SymbolIndexBuildQueue>().0.clone(),
-            enabled: Cell::new(TreeSitterSettings::enabled(cx)),
+            enabled: Cell::new(TreeSitterSettings::symbol_index_enabled(cx)),
             ..Self::default()
         }
     }
@@ -1288,7 +1288,7 @@ impl LspStore {
     }
 
     pub(super) fn syntax_language_supported(&self, buffer: &Entity<Buffer>, cx: &App) -> bool {
-        self.tree_sitter_enabled(cx)
+        self.symbol_index_enabled(cx)
             && buffer.read(cx).language().is_some_and(|language| {
                 SymbolLanguage::for_name(language.name().as_ref()).is_some()
                     && language.grammar().is_some()
@@ -1376,7 +1376,7 @@ impl LspStore {
     }
 
     pub(super) fn refresh_symbol_index(&self, cx: &mut Context<Self>) {
-        if self.as_local().is_none() || !self.tree_sitter_enabled(cx) {
+        if self.as_local().is_none() || !self.symbol_index_enabled(cx) {
             return;
         }
 
@@ -1404,7 +1404,7 @@ impl LspStore {
                 .await;
             pending.store(false, Ordering::Relaxed);
             this.update(cx, |store, cx| {
-                if !store.tree_sitter_enabled(cx) {
+                if !store.symbol_index_enabled(cx) {
                     return;
                 }
 
@@ -1789,8 +1789,8 @@ impl LspStore {
         cx.background_spawn(async move { task.await.map_err(|error| anyhow::anyhow!("{error:#}")) })
     }
 
-    fn tree_sitter_enabled(&self, cx: &App) -> bool {
-        TreeSitterSettings::enabled(cx)
+    fn symbol_index_enabled(&self, cx: &App) -> bool {
+        TreeSitterSettings::symbol_index_enabled(cx)
             && self
                 .symbol_index
                 .remote_settings
@@ -1875,7 +1875,7 @@ impl LspStore {
     }
 
     pub(super) fn update_symbol_index_settings(&self, cx: &mut Context<Self>) {
-        let enabled = self.tree_sitter_enabled(cx);
+        let enabled = self.symbol_index_enabled(cx);
         let was_enabled = self.symbol_index.enabled.replace(enabled);
         if !enabled {
             if was_enabled || self.syntax_index_progress().is_some() {
@@ -1981,7 +1981,7 @@ impl LspStore {
         mut cx: gpui::AsyncApp,
     ) -> Result<()> {
         this.update(&mut cx, |store, cx| {
-            if store.upstream_client().is_some() && store.tree_sitter_enabled(cx) {
+            if store.upstream_client().is_some() && store.symbol_index_enabled(cx) {
                 store.publish_syntax_index_progress(envelope.payload, true, cx);
             }
         });
@@ -2210,7 +2210,7 @@ impl LspStore {
         trace: SymbolQueryTrace,
         cx: &mut Context<Self>,
     ) -> Task<Result<Option<Vec<LocationLink>>>> {
-        if !self.tree_sitter_enabled(cx) {
+        if !self.symbol_index_enabled(cx) {
             return Task::ready(Ok(None));
         }
         if self.upstream_client().is_some() {
@@ -2436,7 +2436,7 @@ impl LspStore {
         trace: SymbolQueryTrace,
         cx: &mut Context<Self>,
     ) -> Task<Result<Option<Vec<Location>>>> {
-        if !self.tree_sitter_enabled(cx) {
+        if !self.symbol_index_enabled(cx) {
             return Task::ready(Ok(None));
         }
         if self.upstream_client().is_some() {
@@ -2651,7 +2651,7 @@ impl LspStore {
         trace: SymbolQueryTrace,
         cx: &mut Context<Self>,
     ) -> Task<Result<Vec<CompletionResponse>>> {
-        if !self.tree_sitter_enabled(cx) {
+        if !self.symbol_index_enabled(cx) {
             return Task::ready(Ok(Vec::new()));
         }
         if self.upstream_client().is_some() {

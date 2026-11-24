@@ -29,19 +29,19 @@ use text::ToOffset;
 
 #[derive(RegisterSetting)]
 pub struct TreeSitterSettings {
-    enabled: bool,
+    symbol_index_enabled: bool,
 }
 
 impl TreeSitterSettings {
-    pub fn enabled(cx: &App) -> bool {
-        Self::try_get(cx).is_none_or(|settings| settings.enabled)
+    pub fn symbol_index_enabled(cx: &App) -> bool {
+        Self::try_get(cx).is_none_or(|settings| settings.symbol_index_enabled)
     }
 }
 
 impl Settings for TreeSitterSettings {
     fn from_settings(content: &settings::SettingsContent) -> Self {
         Self {
-            enabled: content.enable_tree_sitter.unwrap_or(true),
+            symbol_index_enabled: content.enable_tree_sitter.unwrap_or(true),
         }
     }
 }

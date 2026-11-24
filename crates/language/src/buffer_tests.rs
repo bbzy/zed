@@ -5433,78 +5433,72 @@ fn init_settings(cx: &mut App, f: fn(&mut AllLanguageSettingsContent)) {
 }
 
 #[gpui::test]
-async fn test_global_tree_sitter_setting(cx: &mut TestAppContext) {
+async fn test_disabling_symbol_indexing_preserves_buffer_highlights(cx: &mut TestAppContext) {
     cx.update(|cx| init_settings(cx, |_| {}));
-    let rust = cx.new(|cx| Buffer::local("fn original() {}", cx).with_language(rust_lang(), cx));
-    let json = cx.new(|cx| Buffer::local("{}", cx).with_language(crate::json_lang(), cx));
-    cx.run_until_parked();
-    for buffer in [&rust, &json] {
-        buffer.read_with(cx, |buffer, _| {
-            assert!(!buffer.snapshot().syntax.is_empty())
-        });
-    }
 
-    let edited = rust
-        .update(cx, |buffer, cx| {
-            buffer.snapshot_with_edits([(0..buffer.len(), "fn edited() {}")], cx)
-        })
-        .await;
-    assert!(!edited.snapshot().syntax.is_empty());
+    let language = keyword_and_function_lang();
+    let theme = keyword_and_function_theme();
+    language.set_theme(&theme);
+    let keyword = theme_highlight_id(&theme, "keyword");
+    let function = theme_highlight_id(&theme, "function");
+    let assert_highlights = |snapshot: &BufferSnapshot, name: &str| {
+        assert_eq!(
+            merged_highlight_runs(snapshot, 0..snapshot.len()),
+            vec![("fn".to_string(), keyword), (name.to_string(), function)]
+        );
+    };
+
+    let buffer =
+        cx.new(|cx| Buffer::local("fn original() {}", cx).with_language(language.clone(), cx));
+    cx.run_until_parked();
+    buffer.read_with(cx, |buffer, _| {
+        assert_highlights(&buffer.snapshot(), "original");
+    });
 
     cx.update(|cx| {
-        rust.update(cx, |buffer, cx| {
-            buffer.set_sync_parse_timeout(None);
-            buffer.reparse(cx, false);
-            assert!(buffer.is_parsing());
-        });
         cx.update_global::<SettingsStore, _>(|settings, cx| {
             settings.update_user_settings(cx, |content| content.enable_tree_sitter = Some(false));
         });
     });
-    for buffer in [&rust, &json] {
-        buffer.read_with(cx, |buffer, _| {
-            assert!(buffer.snapshot().syntax.is_empty());
-            assert!(!buffer.is_parsing());
-            assert!(buffer.language().is_some());
-        });
-    }
-
-    rust.update(cx, |buffer, cx| buffer.fast_forward(edited, cx));
-    let branch = rust.update(cx, |buffer, cx| buffer.branch(cx));
     cx.run_until_parked();
-    for buffer in [&rust, &branch] {
-        buffer.read_with(cx, |buffer, _| {
-            assert_eq!(buffer.text(), "fn edited() {}");
-            assert!(buffer.snapshot().syntax.is_empty());
-            assert!(!buffer.is_parsing());
-        });
-    }
+    buffer.read_with(cx, |buffer, _| {
+        assert_highlights(&buffer.snapshot(), "original");
+    });
 
-    let opened = cx.new(|cx| Buffer::local("fn opened() {}", cx).with_language(rust_lang(), cx));
-    let edited_while_disabled = opened
-        .update(cx, |buffer, cx| {
-            assert!(buffer.snapshot().syntax.is_empty());
-            buffer.snapshot_with_edits([(0..buffer.len(), "struct Current;")], cx)
+    let opened =
+        cx.new(|cx| Buffer::local("fn opened() {}", cx).with_language(language.clone(), cx));
+    cx.run_until_parked();
+    opened.read_with(cx, |buffer, _| {
+        assert_highlights(&buffer.snapshot(), "opened");
+    });
+
+    buffer.update(cx, |buffer, cx| {
+        buffer.edit([(0..buffer.len(), "fn edited() {}")], None, cx);
+    });
+    cx.run_until_parked();
+    buffer.read_with(cx, |buffer, _| {
+        assert_highlights(&buffer.snapshot(), "edited");
+    });
+
+    let snapshot = cx
+        .update(|cx| {
+            Buffer::build_snapshot("fn previewed() {}".into(), Some(language), None, None, cx)
         })
         .await;
-    assert!(edited_while_disabled.snapshot().syntax.is_empty());
+    assert_highlights(&snapshot, "previewed");
 
-    cx.update(|cx| {
-        cx.update_global::<SettingsStore, _>(|settings, cx| {
-            settings.update_user_settings(cx, |content| content.enable_tree_sitter = None);
-        });
-    });
-    opened.update(cx, |buffer, cx| {
-        buffer.fast_forward(edited_while_disabled, cx)
-    });
+    let edited = buffer
+        .update(cx, |buffer, cx| {
+            buffer.snapshot_with_edits([(0..buffer.len(), "fn replacement() {}")], cx)
+        })
+        .await;
+    assert_highlights(edited.snapshot(), "replacement");
+
+    buffer.update(cx, |buffer, cx| buffer.fast_forward(edited, cx));
     cx.run_until_parked();
-    for buffer in [&rust, &json, &branch, &opened] {
-        buffer.read_with(cx, |buffer, _| {
-            assert!(!buffer.snapshot().syntax.is_empty());
-            assert!(!buffer.is_parsing());
-        });
-    }
-    assert!(get_tree_sexp(&opened, cx).contains("struct_item"));
+    buffer.read_with(cx, |buffer, _| {
+        assert_highlights(&buffer.snapshot(), "replacement");
+    });
 }
 
 #[gpui::test]
