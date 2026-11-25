@@ -52,9 +52,21 @@ pub(super) enum RefreshEvent {
 pub(super) struct RepositoryRefresh {
     pub root: PathBuf,
     pub view: anyhow::Result<RepositoryView>,
-    pub errors: Vec<String>,
+    pub errors: RepositoryRefreshErrors,
     pub settled: Vec<(PathBuf, bool, Snapshot)>,
     pub loaded_comparisons: HashSet<PathBuf>,
+}
+
+#[derive(Default)]
+pub(super) struct RepositoryRefreshErrors {
+    pub repository: Vec<String>,
+    pub comparison: Option<String>,
+}
+
+impl RepositoryRefreshErrors {
+    pub fn iter(&self) -> impl Iterator<Item = &String> {
+        self.repository.iter().chain(self.comparison.iter())
+    }
 }
 
 pub(super) struct RefreshRequest {
@@ -209,7 +221,7 @@ impl RefreshRequest {
                     return RefreshEvent::Loaded(Box::new(RepositoryRefresh {
                         root,
                         view: Err(error),
-                        errors: Vec::new(),
+                        errors: RepositoryRefreshErrors::default(),
                         settled: Vec::new(),
                         loaded_comparisons: HashSet::new(),
                     }));
@@ -218,7 +230,7 @@ impl RefreshRequest {
         } else {
             repository
         };
-        let mut errors = Vec::new();
+        let mut errors = RepositoryRefreshErrors::default();
         let mut settled = Vec::new();
         let mut loaded_comparisons = HashSet::new();
         let previous = self
@@ -252,10 +264,14 @@ impl RefreshRequest {
                             settled.push((root.clone(), applied, snapshot))
                         }
                         Ok(None) => {}
-                        Err(error) => errors.push(format!("{}: {error:#}", root.display())),
+                        Err(error) => errors
+                            .repository
+                            .push(format!("{}: {error:#}", root.display())),
                     }
                 }
-                Err(error) => errors.push(format!("{}: {error:#}", root.display())),
+                Err(error) => errors
+                    .repository
+                    .push(format!("{}: {error:#}", root.display())),
             }
         }
         let loaded = async {
@@ -381,7 +397,8 @@ impl RefreshRequest {
                         comparison = Some(loaded);
                     }
                     Err(error) => {
-                        errors.push(format!("{}: {error:#}", repository.root().display()));
+                        errors.comparison =
+                            Some(format!("{}: {error:#}", repository.root().display()));
                         comparison = previous
                             .and_then(|view| view.comparison.clone())
                             .or_else(|| Some(Comparison::pending(intent)));

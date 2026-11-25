@@ -1858,7 +1858,7 @@ mod tests {
                 RepositoryRefresh {
                     root: first_root.clone(),
                     view: Ok(retained.clone()),
-                    errors: Vec::new(),
+                    errors: RepositoryRefreshErrors::default(),
                     settled: Vec::new(),
                     loaded_comparisons: HashSet::new(),
                 },
@@ -1889,7 +1889,7 @@ mod tests {
                 RepositoryRefresh {
                     root: first_root.clone(),
                     view: Ok(changed.clone()),
-                    errors: Vec::new(),
+                    errors: RepositoryRefreshErrors::default(),
                     settled: Vec::new(),
                     loaded_comparisons: HashSet::new(),
                 },
@@ -1915,7 +1915,7 @@ mod tests {
                 RepositoryRefresh {
                     root: first_root.clone(),
                     view: Err(anyhow::anyhow!("refresh failed")),
-                    errors: Vec::new(),
+                    errors: RepositoryRefreshErrors::default(),
                     settled: Vec::new(),
                     loaded_comparisons: HashSet::new(),
                 },

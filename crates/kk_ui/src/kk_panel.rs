@@ -54,7 +54,9 @@ mod refresh;
 mod refresh_demand;
 use futures::{FutureExt as _, StreamExt as _};
 use list_preview::{ListPreviews, MutationPreviews};
-use refresh::{RefreshEvent, RefreshPhase, RefreshRequest, RepositoryRefresh};
+use refresh::{
+    RefreshEvent, RefreshPhase, RefreshRequest, RepositoryRefresh, RepositoryRefreshErrors,
+};
 use refresh_demand::RefreshDemand;
 
 #[cfg(test)]
@@ -303,7 +305,7 @@ pub struct KkPanel {
     refreshing_repositories: HashSet<PathBuf>,
     refresh_progress: Option<RefreshProgress>,
     repository_refresh_progress: HashMap<PathBuf, RefreshPhase>,
-    refresh_errors: HashMap<PathBuf, Vec<String>>,
+    refresh_errors: HashMap<PathBuf, RepositoryRefreshErrors>,
     discovery_errors: HashMap<PathBuf, Vec<String>>,
     load_tasks: HashMap<String, Task<()>>,
     file_load_progress: HashMap<String, (PathBuf, RefreshPhase)>,
@@ -1086,18 +1088,13 @@ impl KkPanel {
                                     return true;
                                 }
 
-                                let errors = this.apply_repository_refresh(
+                                this.apply_repository_refresh(
                                     *completion,
                                     &confirmed_list_previews,
                                     &confirmed_mutations,
                                     true,
                                     cx,
                                 );
-                                if errors.is_empty() {
-                                    this.refresh_errors.remove(&root);
-                                } else {
-                                    this.refresh_errors.insert(root, errors);
-                                }
                             }
                         }
                         this.update_refresh_errors();
@@ -1160,9 +1157,9 @@ impl KkPanel {
                 let errors = this
                     .refresh_errors
                     .values()
-                    .chain(this.discovery_errors.values())
-                    .map(Vec::len)
-                    .sum::<usize>();
+                    .flat_map(RepositoryRefreshErrors::iter)
+                    .chain(this.discovery_errors.values().flatten())
+                    .count();
                 if errors == 0 {
                     this.refresh_demand.list_version = refresh_version;
                 }
@@ -1218,6 +1215,7 @@ impl KkPanel {
             .insert(root.clone(), RefreshPhase::Queued);
         let repository = previous.snapshot.repository().clone();
         let sequence = self.refresh_sequence;
+        let generation = self.model_generation;
         let confirmed_previews = self.list_previews.confirmed();
         let confirmed_mutations = self.mutation_previews.confirmed();
         let key = format!("refresh:{}", root.display());
@@ -1266,7 +1264,8 @@ impl KkPanel {
                     cx.notify();
                     return;
                 }
-                if this.mode != mode
+                if this.model_generation != generation
+                    || this.mode != mode
                     || this
                         .repositories
                         .iter()
@@ -1280,18 +1279,13 @@ impl KkPanel {
                     return;
                 }
                 if let RefreshEvent::Loaded(completion) = event {
-                    let errors = this.apply_repository_refresh(
+                    this.apply_repository_refresh(
                         *completion,
                         &confirmed_previews,
                         &confirmed_mutations,
                         true,
                         cx,
                     );
-                    if errors.is_empty() {
-                        this.refresh_errors.remove(&root);
-                    } else {
-                        this.refresh_errors.insert(root, errors);
-                    }
                     this.update_refresh_errors();
                     this.schedule_open_views_refresh(cx);
                     cx.notify();
@@ -1307,8 +1301,8 @@ impl KkPanel {
         let mut errors = self
             .refresh_errors
             .values()
-            .chain(self.discovery_errors.values())
-            .flatten()
+            .flat_map(RepositoryRefreshErrors::iter)
+            .chain(self.discovery_errors.values().flatten())
             .cloned()
             .collect::<Vec<_>>();
         errors.sort();
@@ -1320,6 +1314,17 @@ impl KkPanel {
         self.refresh_error = error;
     }
 
+    fn clear_comparison_refresh_error(&mut self, root: &Path) {
+        if let Some(errors) = self.refresh_errors.get_mut(root)
+            && errors.comparison.take().is_some()
+        {
+            if errors.repository.is_empty() {
+                self.refresh_errors.remove(root);
+            }
+            self.update_refresh_errors();
+        }
+    }
+
     fn apply_repository_refresh(
         &mut self,
         completion: RepositoryRefresh,
@@ -1327,7 +1332,7 @@ impl KkPanel {
         confirmed_mutations: &HashSet<u64>,
         refresh_open_diffs: bool,
         cx: &mut Context<Self>,
-    ) -> Vec<String> {
+    ) {
         let RepositoryRefresh {
             root,
             view,
@@ -1341,7 +1346,9 @@ impl KkPanel {
                 (vec![view], Vec::new())
             }
             Err(error) => {
-                errors.push(format!("{}: {error:#}", root.display()));
+                errors
+                    .repository
+                    .push(format!("{}: {error:#}", root.display()));
                 if let Some(previous) = self
                     .repositories
                     .iter_mut()
@@ -1355,10 +1362,10 @@ impl KkPanel {
                             .any(|revision| revision.full_commit_id == target.full_commit_id)
                     });
                 }
-                (Vec::new(), vec![root])
+                (Vec::new(), vec![root.clone()])
             }
         };
-        for error in &errors {
+        for error in errors.iter() {
             self.output.read(cx).diagnostics().error(error);
         }
         if self.reveal_selected
@@ -1568,8 +1575,12 @@ impl KkPanel {
                 self.pending_reveal = Some((root, revision));
             }
         }
+        if errors.iter().next().is_some() {
+            self.refresh_errors.insert(root, errors);
+        } else {
+            self.refresh_errors.remove(&root);
+        }
         cx.notify();
-        errors
     }
 
     fn load_files(
@@ -1590,6 +1601,10 @@ impl KkPanel {
         }
 
         self.model_generation += 1;
+        if comparison && let Some(repository) = self.repositories.get(repository_index) {
+            let root = repository.snapshot.repository().root().to_owned();
+            self.clear_comparison_refresh_error(&root);
+        }
         let Some(repository) = self.repositories.get_mut(repository_index) else {
             return;
         };
@@ -2045,12 +2060,10 @@ impl KkPanel {
         self.load_tasks.remove(&load_key);
         self.file_load_progress.remove(&load_key);
         repository.comparison = None;
-        self.comparison_state.save(
-            repository.snapshot.repository().root(),
-            None,
-            cx,
-            Self::show_error,
-        );
+        let root = repository.snapshot.repository().root().to_owned();
+        self.comparison_state
+            .save(&root, None, cx, Self::show_error);
+        self.clear_comparison_refresh_error(&root);
         cx.notify();
     }
 
@@ -4033,6 +4046,112 @@ mod tests {
             .iter()
             .map(|revision| revision.full_commit_id.clone())
             .collect()
+    }
+
+    #[gpui::test(iterations = 3)]
+    async fn kk_refresh_comparison_error_follows_active_comparison(cx: &mut TestAppContext) {
+        cx.background_executor.allow_parking();
+        let (directory, root, base, invalid_intent) = cx
+            .background_spawn(async {
+                let directory = tempfile::tempdir()?;
+                run_kk(directory.path(), &["init", "."]).await?;
+                run_kk(directory.path(), &["describe", "-m", "old range start"]).await?;
+                let repository =
+                    kk_workbench::Repository::open(directory.path(), Path::new("kk")).await?;
+                let snapshot = repository.snapshot(true).await?;
+                let old_start = snapshot.exact_revision("@").await?;
+                let base = snapshot.exact_revision("root()").await?;
+                let mut invalid_intent = Comparison::new(&base).intent;
+                invalid_intent.range_start_change_id = Some(old_start.full_change_id);
+                run_kk(directory.path(), &["new", "-r", "root()"]).await?;
+                anyhow::Ok((
+                    directory,
+                    repository.root().to_owned(),
+                    base,
+                    invalid_intent,
+                ))
+            })
+            .await
+            .expect("prepare comparison history");
+
+        cx.update(|cx| {
+            let settings = SettingsStore::test(cx);
+            cx.set_global(settings);
+            theme_settings::init(theme::LoadThemes::JustBase, cx);
+            init(cx);
+        });
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(&root, serde_json::json!({})).await;
+        let project = Project::test(fs, [root.as_path()], cx).await;
+        let (multi_workspace, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+        let workspace = multi_workspace.read_with(cx, |view, _| view.workspace().clone());
+        let panel = cx
+            .update(|window, cx| KkPanel::load(workspace.downgrade(), window.to_async(cx)))
+            .await
+            .expect("panel");
+        panel
+            .update(cx, |panel, cx| panel.refresh_for_test(cx))
+            .await;
+
+        let comparison_error = "Comparison range start no longer resolves uniquely";
+        panel
+            .update(cx, |panel, cx| {
+                panel.repositories[0].comparison =
+                    Some(Comparison::pending(invalid_intent.clone()));
+                panel.refresh_for_test(cx)
+            })
+            .await;
+        panel.update(cx, |panel, cx| {
+            assert!(
+                panel
+                    .error
+                    .as_deref()
+                    .is_some_and(|error| error.contains(comparison_error))
+            );
+            panel
+                .refresh_errors
+                .get_mut(&root)
+                .expect("comparison refresh error")
+                .repository
+                .push("History refresh error".into());
+            panel.update_refresh_errors();
+            panel.close_repository_comparison(0, cx);
+            assert!(panel.repositories[0].comparison.is_none());
+            assert_eq!(panel.error.as_deref(), Some("History refresh error"));
+        });
+
+        panel.update(cx, |panel, cx| {
+            panel.repositories[0].comparison = Some(Comparison::pending(invalid_intent.clone()));
+            panel.start_refresh(cx);
+            panel.close_repository_comparison(0, cx);
+        });
+        cx.condition(&panel, |panel, _| !panel.loading && !panel.refresh_queued)
+            .await;
+        panel.read_with(cx, |panel, _| {
+            assert!(panel.repositories[0].comparison.is_none());
+            assert!(panel.error.is_none(), "{:?}", panel.error);
+        });
+
+        panel.update(cx, |panel, cx| {
+            panel.repositories[0].comparison = Some(Comparison::pending(invalid_intent));
+            panel.refresh_repository(root.clone(), cx);
+            panel.load_files(0, base.clone(), true, cx);
+        });
+        cx.condition(&panel, |panel, _| {
+            !panel.loading && panel.load_tasks.is_empty()
+        })
+        .await;
+        panel.read_with(cx, |panel, _| {
+            let comparison = panel.repositories[0]
+                .comparison
+                .as_ref()
+                .expect("replacement comparison");
+            assert_eq!(comparison.intent.target_revset, base.revset());
+            assert!(comparison.snapshot.is_some());
+            assert!(panel.error.is_none(), "{:?}", panel.error);
+        });
+        drop(directory);
     }
 
     #[gpui::test(iterations = 3)]
