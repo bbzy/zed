@@ -53,6 +53,7 @@ pub struct Comparison {
     pub files: Vec<ChangedFile>,
     pub categories: Vec<CategoryCommit>,
     pub sources: HashSet<String>,
+    pub working_copy_change: Option<String>,
     base_revset: String,
 }
 
@@ -61,6 +62,7 @@ impl PartialEq for Comparison {
         self.intent == other.intent
             && self.files == other.files
             && self.categories == other.categories
+            && self.working_copy_change == other.working_copy_change
             && self.sources == other.sources
             && self.base_revset == other.base_revset
     }
@@ -87,6 +89,7 @@ impl Comparison {
             files: Vec::new(),
             categories: Vec::new(),
             sources: HashSet::new(),
+            working_copy_change: None,
         }
     }
 
@@ -106,6 +109,10 @@ impl Comparison {
             revset: Some(format!("({})..@", boundary.base_revset)),
             limit: usize::MAX,
         })?;
+        let working_copy_change = revisions
+            .iter()
+            .find(|revision| revision.is_working_copy)
+            .map(|revision| revision.full_change_id.clone());
         let mut sources = revisions
             .into_iter()
             .map(|revision| revision.full_commit_id)
@@ -132,6 +139,7 @@ impl Comparison {
             files,
             categories,
             sources,
+            working_copy_change,
             base_revset: boundary.base_revset,
         })
     }
@@ -157,9 +165,14 @@ impl Comparison {
         } else {
             Vec::new()
         };
-        let mut sources = snapshot
+        let revisions = snapshot
             .revisions(Some(&format!("({})..@", boundary.base_revset)), usize::MAX)
-            .await?
+            .await?;
+        let working_copy_change = revisions
+            .iter()
+            .find(|revision| revision.is_working_copy)
+            .map(|revision| revision.full_change_id.clone());
+        let mut sources = revisions
             .into_iter()
             .map(|revision| revision.full_commit_id)
             .collect::<HashSet<_>>();
@@ -179,6 +192,7 @@ impl Comparison {
             files: Vec::new(),
             categories,
             sources,
+            working_copy_change,
             base_revset: boundary.base_revset,
         };
         comparison.files = snapshot.changed_files(&comparison.scope()).await?;

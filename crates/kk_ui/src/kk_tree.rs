@@ -2598,6 +2598,157 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn kk_two_reverts_keep_pending_file_hidden_across_refresh(cx: &mut TestAppContext) {
+        use crate::kk_diff::DiffTarget;
+        cx.background_executor.allow_parking();
+        let (_directory, original) = cx
+            .background_spawn(async { category_repository().await })
+            .await
+            .expect("repository");
+        for comparison_list in [false, true] {
+            let working = |view: &RepositoryView| {
+                view.history
+                    .revisions
+                    .iter()
+                    .find(|revision| revision.is_working_copy)
+                    .expect("working copy")
+                    .clone()
+            };
+            let target = |view: &RepositoryView| {
+                if comparison_list {
+                    view.comparison.as_ref().expect("comparison").diff_target()
+                } else {
+                    DiffTarget::change(&working(view))
+                }
+            };
+            let mut repository = original.clone();
+            let first = repository
+                .comparison
+                .as_ref()
+                .expect("comparison")
+                .files
+                .first()
+                .expect("file")
+                .clone();
+            let second = ChangedFile {
+                path: "second.txt".into(),
+                ..first.clone()
+            };
+            let files = [first.clone(), second.clone()];
+            let mut previews = MutationPreviews::default();
+            let mut enqueue = |file: ChangedFile| {
+                previews.file(
+                    &repository,
+                    &FileMutationRequest {
+                        snapshot: repository.snapshot.clone(),
+                        target: FileRow::new(
+                            &repository,
+                            target(&repository),
+                            file.clone(),
+                            "commit",
+                            true,
+                        )
+                        .target,
+                        file,
+                        action: FileMutationAction::Revert,
+                    },
+                )
+            };
+            let first_id = enqueue(first);
+            let second_id = enqueue(second.clone());
+            let visible = |repository: &RepositoryView,
+                           previews: &MutationPreviews,
+                           files: &[ChangedFile]| {
+                let target = target(repository);
+                let mut rows = files
+                    .iter()
+                    .map(|file| {
+                        FileRow::new(
+                            repository,
+                            target.clone(),
+                            file.clone(),
+                            if comparison_list {
+                                "comparison"
+                            } else {
+                                "commit"
+                            },
+                            true,
+                        )
+                    })
+                    .collect();
+                previews.project(repository, Some(&target), &mut rows);
+                rows.into_iter()
+                    .map(|row| row.file.path)
+                    .collect::<Vec<_>>()
+            };
+            assert!(visible(&repository, &previews, &files).is_empty());
+            previews.complete(&[first_id], &Ok(repository.snapshot.clone()));
+            let revision = repository
+                .history
+                .revisions
+                .iter_mut()
+                .find(|revision| revision.is_working_copy)
+                .expect("working copy");
+            revision.full_commit_id = "rewritten-commit".into();
+            let root = repository.snapshot.repository().root().to_owned();
+            previews.refreshed(
+                &previews.confirmed(),
+                std::slice::from_ref(&repository),
+                &HashSet::from([root.clone()]),
+            );
+            let intermediate = std::slice::from_ref(&second);
+            assert!(visible(&repository, &previews, intermediate).is_empty());
+
+            let mut switched = repository.clone();
+            switched
+                .history
+                .revisions
+                .iter_mut()
+                .find(|revision| revision.is_working_copy)
+                .expect("working copy")
+                .full_change_id = "different-change".into();
+            switched
+                .comparison
+                .as_mut()
+                .expect("comparison")
+                .working_copy_change = Some("different-change".into());
+            assert_eq!(visible(&switched, &previews, intermediate), ["second.txt"]);
+            if comparison_list {
+                let mut switched = repository.clone();
+                switched
+                    .comparison
+                    .as_mut()
+                    .expect("comparison")
+                    .intent
+                    .range_start_change_id = Some("other-range".into());
+                assert_eq!(visible(&switched, &previews, intermediate), ["second.txt"]);
+            }
+
+            let mut rejected = previews.clone();
+            rejected.complete(
+                &[second_id],
+                &Err(ClassificationFailure {
+                    message: "rejected".into(),
+                    uncertain: false,
+                }),
+            );
+            assert_eq!(
+                visible(&repository, &rejected, intermediate),
+                ["second.txt"]
+            );
+            previews.complete(&[second_id], &Ok(repository.snapshot.clone()));
+            assert!(visible(&repository, &previews, intermediate).is_empty());
+            previews.refreshed(
+                &previews.confirmed(),
+                std::slice::from_ref(&repository),
+                &HashSet::from([root.clone()]),
+            );
+            assert!(!previews.contains_root(&root));
+            assert!(visible(&repository, &previews, &[]).is_empty());
+        }
+    }
+
+    #[gpui::test]
     async fn optimistic_file_mutations_preserve_independent_intents_and_pending_conflicts(
         cx: &mut TestAppContext,
     ) {

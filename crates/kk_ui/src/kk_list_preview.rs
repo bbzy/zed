@@ -18,6 +18,7 @@ struct MutationIntent {
     state: IntentState,
     label: &'static str,
     succeeded: WriteDependency,
+    revert_target: Option<RevertTarget>,
 }
 
 #[derive(Clone)]
@@ -25,6 +26,50 @@ struct MutationEffect {
     target: super::super::kk_diff::DiffTarget,
     file: ChangedFile,
     remaining: Option<ChangedFile>,
+}
+
+#[derive(Clone)]
+struct RevertTarget {
+    working_copy_change: Option<String>,
+}
+
+impl RevertTarget {
+    fn resolve(
+        &self,
+        repository: &RepositoryView,
+        target: &super::super::kk_diff::DiffTarget,
+        original: &Snapshot,
+    ) -> Option<super::super::kk_diff::DiffTarget> {
+        use super::super::kk_diff::DiffTarget;
+
+        let working = repository
+            .history
+            .revisions
+            .iter()
+            .find(|revision| revision.is_working_copy);
+        let current_change = if matches!(target.scope, DiffScope::Comparison { .. }) {
+            repository.comparison.as_ref()?.working_copy_change.as_ref()
+        } else {
+            working.map(|revision| &revision.full_change_id)
+        };
+        match (&self.working_copy_change, current_change) {
+            (Some(change), Some(current)) if change == current => {}
+            (None, _) | (_, None)
+                if repository.snapshot_for_target(target).operation() == original.operation() => {}
+            _ => return None,
+        }
+        if matches!(target.scope, DiffScope::Comparison { .. }) {
+            let intent = target.comparison.as_ref()?;
+            let comparison = repository.comparison.as_ref()?;
+            return (comparison.intent.target_revset == intent.target_revset
+                && comparison.intent.range_start_change_id == intent.range_start_change_id)
+                .then(|| comparison.diff_target());
+        }
+
+        let revision = working?;
+        (target.revision.as_ref()?.full_change_id == revision.full_change_id)
+            .then(|| DiffTarget::change(revision))
+    }
 }
 
 impl MutationPreviews {
@@ -99,7 +144,34 @@ impl MutationPreviews {
             }
         }
 
-        self.push(request.snapshot.clone(), effects, request.action.label())
+        let revert_target = (request.action == FileMutationAction::Revert).then(|| RevertTarget {
+            working_copy_change: if matches!(request.target.scope, DiffScope::Comparison { .. }) {
+                let comparison = repository.comparison.as_ref().filter(|comparison| {
+                    comparison.snapshot.as_ref().is_some_and(|snapshot| {
+                        snapshot.operation() == request.snapshot.operation()
+                    })
+                });
+                if let Some(comparison) = comparison {
+                    comparison.working_copy_change.clone()
+                } else {
+                    request.target.comparison.as_ref().and_then(|intent| {
+                        Comparison::cached(&request.snapshot, intent.clone())?.working_copy_change
+                    })
+                }
+            } else {
+                request
+                    .target
+                    .revision
+                    .as_ref()
+                    .map(|revision| revision.full_change_id.clone())
+            },
+        });
+        self.push(
+            request.snapshot.clone(),
+            effects,
+            request.action.label(),
+            revert_target,
+        )
     }
 
     pub fn conflict(&mut self, repository: &RepositoryView, request: &ConflictRequest) -> u64 {
@@ -162,7 +234,12 @@ impl MutationPreviews {
             }
         }
 
-        self.push(request.snapshot.clone(), effects, "Applying resolution")
+        self.push(
+            request.snapshot.clone(),
+            effects,
+            "Applying resolution",
+            None,
+        )
     }
 
     fn push(
@@ -170,6 +247,7 @@ impl MutationPreviews {
         snapshot: Snapshot,
         effects: Vec<MutationEffect>,
         label: &'static str,
+        revert_target: Option<RevertTarget>,
     ) -> u64 {
         if let Some(existing) = self.intents.iter().find(|intent| {
             intent.state == IntentState::Pending
@@ -196,6 +274,7 @@ impl MutationPreviews {
             state: IntentState::Pending,
             label,
             succeeded: Arc::new(AtomicBool::new(false)),
+            revert_target,
         });
         id
     }
@@ -274,9 +353,20 @@ impl MutationPreviews {
                     == repository.snapshot.repository().lifetime()
         }) {
             for effect in &intent.effects {
+                let resolved;
+                let effect_target = if let Some(revert) = &intent.revert_target {
+                    let Some(target) = revert.resolve(repository, &effect.target, &intent.snapshot)
+                    else {
+                        continue;
+                    };
+                    resolved = target;
+                    &resolved
+                } else {
+                    &effect.target
+                };
                 let mut found = false;
                 rows.retain_mut(|row| {
-                    if row.target.scope != effect.target.scope
+                    if row.target.scope != effect_target.scope
                         || (row.file.path != effect.file.path
                             && effect.file.renamed_from.as_ref() != Some(&row.file.path))
                     {
@@ -302,17 +392,17 @@ impl MutationPreviews {
                             comparison.categories.iter().map(|entry| &entry.revision)
                         }))
                         .find(|revision| {
-                            effect.target.scope
+                            effect_target.scope
                                 == DiffScope::Change(revision.full_commit_id.clone())
                         });
                     let section = if let Some(target) = target {
-                        (target.scope == effect.target.scope).then_some("commit")
+                        (target.scope == effect_target.scope).then_some("commit")
                     } else {
                         repository.comparison.as_ref().and_then(|comparison| {
-                            if comparison.diff_target().scope == effect.target.scope {
+                            if comparison.diff_target().scope == effect_target.scope {
                                 Some("comparison")
                             } else if comparison.categories.iter().any(|entry| {
-                                effect.target.scope
+                                effect_target.scope
                                     == DiffScope::Change(entry.revision.full_commit_id.clone())
                             }) {
                                 Some("category")
@@ -324,7 +414,7 @@ impl MutationPreviews {
                     if let Some(section) = section {
                         let mut row = FileRow::new(
                             repository,
-                            effect.target.clone(),
+                            effect_target.clone(),
                             remaining.clone(),
                             section,
                             revision.is_some_and(|revision| revision.is_working_copy)
