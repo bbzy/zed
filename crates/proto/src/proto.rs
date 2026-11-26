@@ -5,9 +5,8 @@ mod typed_envelope;
 pub use error::*;
 pub use prost::{DecodeError, Message};
 use std::{
-    cmp,
     fmt::Debug,
-    iter,
+    iter, mem,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 pub use typed_envelope::*;
