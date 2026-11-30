@@ -498,6 +498,7 @@ fn render_debugger_tab(
                 )
                 .on_drag(
                     DraggedTab {
+                        group: Vec::new(),
                         item: item.boxed_clone(),
                         pane: cx.entity(),
                         detail: 0,
@@ -2137,6 +2138,7 @@ mod tests {
                     .expect("source pane contains debugger subview")
                     .boxed_clone();
                 DraggedTab {
+                    group: Vec::new(),
                     pane: source_pane_entity,
                     item,
                     ix: 0,

@@ -158,8 +158,18 @@ pub enum ItemBufferKind {
     None,
 }
 
+#[derive(Clone, Copy)]
+pub enum TabDocument {
+    Source(EntityId),
+    Preview(EntityId),
+}
+
 pub trait Item: Focusable + EventEmitter<Self::Event> + Render + Sized {
     type Event;
+
+    fn tab_document(&self, _cx: &App) -> Option<TabDocument> {
+        None
+    }
 
     /// Returns the tab contents.
     ///
@@ -490,6 +500,7 @@ pub trait ItemHandle: 'static + Send {
         cx: &mut App,
         handler: Box<dyn Fn(ItemEvent, &mut Window, &mut App)>,
     ) -> gpui::Subscription;
+    fn tab_document(&self, cx: &App) -> Option<TabDocument>;
     fn tab_content(&self, params: TabContentParams, window: &Window, cx: &App) -> AnyElement;
     fn tab_content_text(&self, detail: usize, cx: &App) -> SharedString;
     fn suggested_filename(&self, cx: &App) -> SharedString;
@@ -652,6 +663,10 @@ impl<T: Item> ItemHandle for Entity<T> {
 
     fn telemetry_event_text(&self, cx: &App) -> Option<&'static str> {
         self.read(cx).telemetry_event_text()
+    }
+
+    fn tab_document(&self, cx: &App) -> Option<TabDocument> {
+        self.read(cx).tab_document(cx)
     }
 
     fn tab_content(&self, params: TabContentParams, window: &Window, cx: &App) -> AnyElement {

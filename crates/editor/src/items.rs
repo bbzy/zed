@@ -633,6 +633,12 @@ fn deserialize_anchor(anchor: proto::EditorAnchor, buffer: &MultiBufferSnapshot)
 impl Item for Editor {
     type Event = EditorEvent;
 
+    fn tab_document(&self, cx: &App) -> Option<workspace::item::TabDocument> {
+        Some(workspace::item::TabDocument::Source(
+            self.buffer.read(cx).as_singleton()?.entity_id(),
+        ))
+    }
+
     fn act_as_type<'a>(
         &'a self,
         type_id: TypeId,

@@ -197,6 +197,17 @@ impl MarkdownPreviewView {
         )
         .detach();
 
+        workspace.register_action(|workspace, action: &CloseAndReturnToEditor, window, cx| {
+            if let Some(preview) = workspace
+                .item_for_action(window, cx)
+                .and_then(|item| item.downcast::<MarkdownPreviewView>())
+            {
+                preview.update(cx, |preview, cx| {
+                    preview.close_and_return_to_editor(action, window, cx)
+                });
+            }
+        });
+
         workspace.register_action(move |workspace, _: &OpenPreview, window, cx| {
             if let Some(item) = workspace.item_for_action(window, cx)
                 && let Some(editor) = item.act_as::<Editor>(cx)
@@ -1643,6 +1654,22 @@ impl EventEmitter<SearchEvent> for MarkdownPreviewView {}
 impl Item for MarkdownPreviewView {
     type Event = MarkdownPreviewEvent;
 
+    fn tab_document(&self, cx: &App) -> Option<workspace::item::TabDocument> {
+        if self.mode != MarkdownPreviewMode::Default {
+            return None;
+        }
+
+        let buffer = self
+            .active_editor
+            .as_ref()?
+            .editor
+            .read(cx)
+            .buffer()
+            .read(cx)
+            .as_singleton()?;
+        Some(workspace::item::TabDocument::Preview(buffer.entity_id()))
+    }
+
     fn act_as_type<'a>(
         &'a self,
         type_id: TypeId,
@@ -2413,6 +2440,172 @@ mod tests {
             filter_non_rendered_matches(vec![58..65, 1..9, 30..37], &non_rendered_ranges),
             vec![58..65, 1..9]
         );
+    }
+
+    #[gpui::test]
+    async fn merged_tabs_switch_between_editor_and_preview(cx: &mut TestAppContext) {
+        let (project, workspace, window) =
+            markdown_workspace(cx, json!({"note.md": "# Note"}), false).await;
+        let editor = open_project_file(cx, &project, &window, "note.md", None, true).await;
+        let cx = &mut VisualTestContext::from_window(window.into(), cx);
+        assert!(cx.debug_bounds("TAB-MEMBER-0").is_none());
+        cx.dispatch_action(super::OpenPreview);
+        cx.run_until_parked();
+        let preview = workspace.read_with(cx, |workspace, cx| {
+            workspace.active_item_as::<MarkdownPreviewView>(cx).unwrap()
+        });
+        let source = cx.debug_bounds("TAB-MEMBER-0").unwrap();
+        cx.simulate_click(source.center(), Modifiers::default());
+        assert_eq!(
+            workspace.read_with(cx, |workspace, cx| workspace
+                .active_item(cx)
+                .unwrap()
+                .item_id()),
+            editor.item_id()
+        );
+        cx.dispatch_action(super::OpenPreview);
+        cx.run_until_parked();
+        assert_eq!(
+            workspace.read_with(cx, |workspace, cx| workspace
+                .active_item(cx)
+                .unwrap()
+                .item_id()),
+            preview.entity_id()
+        );
+        click_tab_menu_target(cx, "TAB-MEMBER-1", MouseButton::Middle, 1);
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("TAB-MEMBER-0").is_none());
+        assert!(cx.debug_bounds("TAB-0").is_some());
+        cx.dispatch_action(super::OpenPreviewToTheSide);
+        cx.run_until_parked();
+        workspace.read_with(cx, |workspace, cx| {
+            assert_eq!(workspace.panes().len(), 2);
+            assert!(
+                workspace
+                    .panes()
+                    .iter()
+                    .all(|pane| pane.read(cx).items_len() == 1)
+            );
+        });
+        cx.dispatch_action(super::OpenFollowingPreview);
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("TAB-MEMBER-0").is_none());
+        workspace.read_with(cx, |workspace, cx| {
+            assert_eq!(workspace.active_pane().read(cx).items_len(), 2);
+            assert_eq!(
+                workspace
+                    .active_item_as::<MarkdownPreviewView>(cx)
+                    .unwrap()
+                    .read(cx)
+                    .mode,
+                super::MarkdownPreviewMode::Follow
+            );
+        });
+    }
+
+    #[gpui::test]
+    async fn merged_tabs_native_files_use_directory_and_visual_ordinal(cx: &mut TestAppContext) {
+        let (project, workspace, window) = markdown_workspace(
+            cx,
+            json!({
+                "a": {"Widget.cpp": "", "Widget.h": ""}, "b": {"Widget.h": ""}
+            }),
+            false,
+        )
+        .await;
+        let source = open_project_file(cx, &project, &window, "a/Widget.cpp", None, true).await;
+        let other = open_project_file(cx, &project, &window, "b/Widget.h", None, true).await;
+        let header = open_project_file(cx, &project, &window, "a/Widget.h", None, true).await;
+        let cx = &mut VisualTestContext::from_window(window.into(), cx);
+        let source_bounds = cx.debug_bounds("TAB-MEMBER-0").unwrap();
+        let header_bounds = cx.debug_bounds("TAB-MEMBER-2").unwrap();
+        assert!(header_bounds.left() < source_bounds.left());
+        assert!(cx.debug_bounds("TAB-MEMBER-1").is_none());
+        cx.dispatch_action(workspace::pane::ActivateItem(1));
+        cx.run_until_parked();
+        assert_eq!(
+            workspace.read_with(cx, |workspace, cx| workspace
+                .active_item(cx)
+                .unwrap()
+                .item_id()),
+            other.item_id()
+        );
+        cx.dispatch_action(workspace::pane::ActivateItem(0));
+        cx.run_until_parked();
+        assert_eq!(
+            workspace.read_with(cx, |workspace, cx| workspace
+                .active_item(cx)
+                .unwrap()
+                .item_id()),
+            header.item_id()
+        );
+        cx.simulate_click(source_bounds.center(), Modifiers::default());
+        assert_eq!(
+            workspace.read_with(cx, |workspace, cx| workspace
+                .active_item(cx)
+                .unwrap()
+                .item_id()),
+            source.item_id()
+        );
+        cx.simulate_input("edited");
+        click_tab_menu_target(cx, "TAB-MEMBER-0", MouseButton::Middle, 1);
+        cx.run_until_parked();
+        cx.simulate_prompt_answer("Cancel");
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("TAB-MEMBER-0").is_some());
+        assert!(cx.update(|_, cx| source.is_dirty(cx)));
+        cx.dispatch_action(workspace::pane::TogglePinTab);
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("TAB-MEMBER-0").is_none());
+    }
+
+    #[gpui::test]
+    async fn merged_tabs_drag_title_then_individual_member(cx: &mut TestAppContext) {
+        let (project, workspace, window) = markdown_workspace(
+            cx,
+            json!({"Widget.h": "", "Widget.cpp": "", "target.txt": "", "other.txt": "", "stay.txt": ""}),
+            false,
+        )
+        .await;
+        let pane = workspace.read_with(cx, |workspace, _| workspace.active_pane().clone());
+        open_project_file(cx, &project, &window, "stay.txt", Some(&pane), true).await;
+        open_project_file(cx, &project, &window, "Widget.h", Some(&pane), true).await;
+        open_project_file(cx, &project, &window, "Widget.cpp", Some(&pane), true).await;
+        let first_target = VisualTestContext::from_window(window.into(), cx)
+            .debug_bounds("TAB-0")
+            .unwrap()
+            .center();
+        let second = window
+            .update(cx, |_, window, cx| {
+                workspace.update(cx, |workspace, cx| {
+                    workspace.split_pane(pane.clone(), SplitDirection::Right, window, cx)
+                })
+            })
+            .unwrap();
+        open_project_file(cx, &project, &window, "target.txt", Some(&second), true).await;
+        open_project_file(cx, &project, &window, "other.txt", Some(&second), true).await;
+        let cx = &mut VisualTestContext::from_window(window.into(), cx);
+        let drag = |cx: &mut VisualTestContext,
+                    from: &'static str,
+                    destination: gpui::Point<gpui::Pixels>| {
+            let start = cx.debug_bounds(from).unwrap().center();
+            cx.simulate_mouse_down(start, MouseButton::Left, Modifiers::default());
+            cx.simulate_mouse_move(
+                start + gpui::point(px(8.), px(0.)),
+                MouseButton::Left,
+                Modifiers::default(),
+            );
+            cx.simulate_mouse_move(destination, MouseButton::Left, Modifiers::default());
+            cx.simulate_mouse_up(destination, MouseButton::Left, Modifiers::default());
+            cx.run_until_parked();
+        };
+        let target = cx.debug_bounds("TAB-1").unwrap().center();
+        drag(cx, "TAB-GROUP-TITLE-2", target);
+        assert_eq!(second.read_with(cx, |pane, _| pane.items_len()), 4);
+        assert_eq!(pane.read_with(cx, |pane, _| pane.items_len()), 1);
+        drag(cx, "TAB-MEMBER-1", first_target);
+        assert_eq!(second.read_with(cx, |pane, _| pane.items_len()), 3);
+        assert_eq!(pane.read_with(cx, |pane, _| pane.items_len()), 2);
     }
 
     #[gpui::test]
@@ -3473,7 +3666,7 @@ mod tests {
         click_tab_menu_target(cx, "TAB-0", MouseButton::Left, 2);
 
         let preview = open_preview_for_active_editor(cx, &multi_workspace);
-        click_tab_menu_target(cx, "TAB-1", MouseButton::Left, 2);
+        click_tab_menu_target(cx, "TAB-MEMBER-1", MouseButton::Left, 2);
         multi_workspace
             .update(cx, |multi_workspace, _, cx| {
                 let pane = multi_workspace.workspace().read(cx).active_pane().read(cx);

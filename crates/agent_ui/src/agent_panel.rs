@@ -10222,6 +10222,7 @@ mod tests {
                 });
 
                 let dragged_tab = DraggedTab {
+                    group: Vec::new(),
                     pane: source_pane.clone(),
                     item: Box::new(terminal_view.clone()),
                     ix: 0,

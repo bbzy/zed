@@ -1,3 +1,4 @@
+mod merged_tabs;
 use crate::{
     CloseWindow, NewCenterTerminal, NewFile, NewTerminal, OpenInTerminal, OpenOptions,
     OpenTerminal, OpenVisible, SplitDirection, ToggleFileFinder, ToggleProjectSymbols, ToggleZoom,
@@ -26,6 +27,7 @@ use gpui::{
 };
 use itertools::Itertools;
 use language::{Capability, DiagnosticSeverity};
+use merged_tabs::VisibleTab;
 use parking_lot::Mutex;
 use project::{DirectoryLister, Project, ProjectEntryId, ProjectPath, WorktreeId};
 use schemars::JsonSchema;
@@ -436,6 +438,7 @@ pub struct Pane {
     /// This is set to true if a user scroll has occurred more recently than a system scroll
     /// We want to suppress certain system scrolls when the user has intentionally scrolled
     suppress_scroll: bool,
+    scroll_to_active_tab: bool,
     /// Is None if navigation buttons are permanently turned off (and should not react to setting changes).
     /// Otherwise, when `display_nav_history_buttons` is Some, it determines whether nav buttons should be displayed.
     display_nav_history_buttons: Option<bool>,
@@ -518,6 +521,7 @@ pub struct TagStackEntry {
 
 #[derive(Clone)]
 pub struct DraggedTab {
+    pub group: Vec<EntityId>,
     pub pane: Entity<Pane>,
     pub item: Box<dyn ItemHandle>,
     pub ix: usize,
@@ -594,6 +598,7 @@ impl Pane {
             toolbar: cx.new(|_| Toolbar::new()),
             tab_bar_scroll_handle: ScrollHandle::new(),
             suppress_scroll: false,
+            scroll_to_active_tab: false,
             drag_split_direction: None,
             workspace,
             project: project.downgrade(),
@@ -1502,10 +1507,9 @@ impl Pane {
     }
 
     fn update_active_tab(&mut self, index: usize) {
-        if !self.is_tab_pinned(index) {
+        self.scroll_to_active_tab = !self.is_tab_pinned(index);
+        if self.scroll_to_active_tab {
             self.suppress_scroll = false;
-            self.tab_bar_scroll_handle
-                .scroll_to_item(index - self.pinned_tab_count);
         }
     }
 
@@ -1582,13 +1586,20 @@ impl Pane {
         self.activate_item(index + 1, true, true, window, cx);
     }
 
+    fn visible_item_at(&self, ordinal: usize, cx: &App) -> usize {
+        let tabs = self.visible_tabs(cx);
+        tabs.get(ordinal)
+            .or_else(|| tabs.last())
+            .map_or(0, |tab| tab.representative)
+    }
+
     pub fn activate_last_item(
         &mut self,
         _: &ActivateLastItem,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let index = self.items.len().saturating_sub(1);
+        let index = self.visible_item_at(usize::MAX, cx);
         self.activate_item(index, true, true, window, cx);
     }
 
@@ -2852,46 +2863,137 @@ impl Pane {
         )
     }
 
+    fn click_tab(
+        &mut self,
+        index: usize,
+        event: &ClickEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if event.click_count() > 1
+            && let Some(item) = self.items.get(index).cloned()
+        {
+            self.unpreview_item_if_preview(item.item_id());
+            if let Some((_, action)) = item
+                .tab_extra_context_menu_actions(window, cx)
+                .into_iter()
+                .find(|(label, _)| label.as_ref() == "Rename")
+            {
+                // Avoid the intermediate focus change that disrupts inline editors.
+                item.item_focus_handle(cx)
+                    .dispatch_action(&*action, window, cx);
+                return;
+            }
+        }
+        self.activate_item(index, true, true, window, cx);
+    }
+
     fn render_tab(
         &self,
-        ix: usize,
+        visible: &VisibleTab,
+        position: TabPosition,
         item: &dyn ItemHandle,
         detail: usize,
         focus_handle: &FocusHandle,
         window: &mut Window,
         cx: &mut Context<Pane>,
     ) -> impl IntoElement + use<> {
+        let ix = visible.representative;
         let is_active = ix == self.active_item_index;
         let is_preview = self
             .preview_item_id
             .map(|id| id == item.item_id())
             .unwrap_or(false);
 
-        let label = item.tab_content(
-            TabContentParams {
-                detail: Some(detail),
-                selected: is_active,
-                preview: is_preview,
-                deemphasized: !self.has_focus(window, cx),
-                max_title_len: None,
-                truncate_title_middle: false,
-            },
-            window,
-            cx,
-        );
+        let label = if visible.members.is_empty() {
+            item.tab_content(
+                TabContentParams {
+                    detail: Some(detail),
+                    selected: is_active,
+                    preview: is_preview,
+                    deemphasized: !self.has_focus(window, cx),
+                    max_title_len: None,
+                    truncate_title_middle: false,
+                },
+                window,
+                cx,
+            )
+        } else {
+            h_flex()
+                .gap_1()
+                .child(
+                    div()
+                        .debug_selector(move || format!("TAB-GROUP-TITLE-{ix}"))
+                        .child(Label::new(visible.title.clone()).single_line()),
+                )
+                .children(visible.members.iter().map(|member| {
+                    let index = member.ix;
+                    let member_item = &self.items[index];
+                    let id = member_item.item_id();
+                    let button = h_flex()
+                        .id(("tab-member", index))
+                        .debug_selector(move || format!("TAB-MEMBER-{index}"))
+                        .rounded_sm()
+                        .px_1()
+                        .gap_0p5()
+                        .when(index == ix, |button| {
+                            button.bg(cx.theme().colors().element_selected)
+                        })
+                        .hover(|style| style.bg(cx.theme().colors().element_hover))
+                        .child(
+                            Label::new(member.label.clone())
+                                .size(LabelSize::Small)
+                                .color(if index == ix {
+                                    Color::Default
+                                } else {
+                                    Color::Muted
+                                }),
+                        )
+                        .children(render_item_indicator(member_item.boxed_clone(), cx))
+                        .when(index != self.active_item_index, |button| {
+                            button.track_focus(&member_item.item_focus_handle(cx))
+                        })
+                        .on_click(cx.listener(move |pane, event, window, cx| {
+                            cx.stop_propagation();
+                            pane.click_tab(index, event, window, cx);
+                        }))
+                        .on_aux_click(cx.listener(move |pane, event: &ClickEvent, window, cx| {
+                            cx.stop_propagation();
+                            if event.is_middle_click() && !pane.is_tab_pinned(index) {
+                                pane.close_item_by_id(id, SaveIntent::Close, window, cx)
+                                    .detach_and_log_err(cx);
+                            }
+                        }))
+                        .on_drag(
+                            DraggedTab {
+                                item: member_item.boxed_clone(),
+                                pane: cx.entity(),
+                                ix: index,
+                                detail,
+                                is_active: index == self.active_item_index,
+                                group: Vec::new(),
+                            },
+                            |tab, _, _, cx| cx.new(|_| tab.clone()),
+                        );
+                    self.tab_context_menu(index, button.into_any_element(), cx)
+                }))
+                .into_any_element()
+        };
 
         let icon = self.tab_icon_element(item, is_active, window, cx);
 
         let settings = ItemSettings::get_global(cx);
         let close_side = &settings.close_position;
         let show_close_button = &settings.show_close_button;
-        let indicator = render_item_indicator(item.boxed_clone(), cx);
+        let indicator = visible
+            .members
+            .is_empty()
+            .then(|| render_item_indicator(item.boxed_clone(), cx))
+            .flatten();
         let tab_tooltip_content = item.tab_tooltip_content(cx);
         let item_id = item.item_id();
-        let is_first_item = ix == 0;
-        let is_last_item = ix == self.items.len() - 1;
         let is_pinned = self.is_tab_pinned(ix);
-        let position_relative_to_active_item = ix.cmp(&self.active_item_index);
+        let drop_index = visible.first;
 
         let read_only_toggle = |toggleable: bool| {
             IconButton::new("toggle_read_only", IconName::FileLock)
@@ -2928,38 +3030,14 @@ impl Pane {
         let can_unlock = (has_toggle_buffer && capability == Capability::Read)
             || (can_toggle_item && !capability.editable());
         let tab = Tab::new(ix)
-            .position(if is_first_item {
-                TabPosition::First
-            } else if is_last_item {
-                TabPosition::Last
-            } else {
-                TabPosition::Middle(position_relative_to_active_item)
-            })
+            .position(position)
             .close_side(match close_side {
                 ClosePosition::Left => ui::TabCloseSide::Start,
                 ClosePosition::Right => ui::TabCloseSide::End,
             })
             .toggle_state(is_active)
-            .on_click(cx.listener({
-                let item_handle = item.boxed_clone();
-                move |pane: &mut Self, event: &ClickEvent, window, cx| {
-                    if event.click_count() > 1 {
-                        pane.unpreview_item_if_preview(item_id);
-                        let extra_actions = item_handle.tab_extra_context_menu_actions(window, cx);
-                        if let Some((_, action)) = extra_actions
-                            .into_iter()
-                            .find(|(label, _)| label.as_ref() == "Rename")
-                        {
-                            // Dispatch action directly through the focus handle to avoid
-                            // relay_action's intermediate focus step which can interfere
-                            // with inline editors.
-                            let focus_handle = item_handle.item_focus_handle(cx);
-                            focus_handle.dispatch_action(&*action, window, cx);
-                            return;
-                        }
-                    }
-                    pane.activate_item(ix, true, true, window, cx)
-                }
+            .on_click(cx.listener(move |pane, event, window, cx| {
+                pane.click_tab(ix, event, window, cx);
             }))
             .on_aux_click(
                 cx.listener(move |pane: &mut Self, event: &ClickEvent, window, cx| {
@@ -2974,6 +3052,11 @@ impl Pane {
             )
             .on_drag(
                 DraggedTab {
+                    group: visible
+                        .members
+                        .iter()
+                        .map(|member| self.items[member.ix].item_id())
+                        .collect(),
                     item: item.boxed_clone(),
                     pane: cx.entity(),
                     detail,
@@ -3005,7 +3088,7 @@ impl Pane {
             .on_drop(
                 cx.listener(move |this, dragged_tab: &DraggedTab, window, cx| {
                     this.drag_split_direction = None;
-                    this.handle_tab_drop(dragged_tab, ix, false, window, cx)
+                    this.handle_tab_drop(dragged_tab, drop_index, false, window, cx)
                 }),
             )
             .on_drop(
@@ -3105,6 +3188,20 @@ impl Pane {
                     }),
             );
 
+        self.tab_context_menu(ix, tab.into_any_element(), cx)
+    }
+
+    fn tab_context_menu(
+        &self,
+        ix: usize,
+        tab: AnyElement,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let item = &self.items[ix];
+        let item_id = item.item_id();
+        let capability = item.capability(cx);
+        let can_toggle_read_only =
+            item.read_only_toggle_buffer(cx).is_some() || item.can_toggle_read_only(cx);
         let single_entry_to_resolve = (self.items[ix].buffer_kind(cx) == ItemBufferKind::Singleton)
             .then(|| self.items[ix].project_entry_ids(cx).get(0).copied())
             .flatten();
@@ -3482,29 +3579,50 @@ impl Pane {
                 }
             });
 
-        let mut tab_items = self
-            .items
+        let tabs = self.visible_tabs(cx);
+        let active_position = tabs
+            .iter()
+            .position(|tab| tab.representative == self.active_item_index)
+            .unwrap_or_default();
+        let pinned_count = tabs
+            .iter()
+            .take_while(|tab| self.is_tab_pinned(tab.first))
+            .count();
+        if std::mem::take(&mut self.scroll_to_active_tab)
+            && !self.suppress_scroll
+            && active_position >= pinned_count
+        {
+            self.tab_bar_scroll_handle
+                .scroll_to_item(active_position - pinned_count);
+        }
+
+        let details = tab_details(&self.items, window, cx);
+        let mut pinned_tabs: Vec<_> = tabs
             .iter()
             .enumerate()
-            .zip(tab_details(&self.items, window, cx))
-            .map(|((ix, item), detail)| {
-                self.render_tab(ix, &**item, detail, &focus_handle, window, cx)
-                    .into_any_element()
+            .map(|(position, tab)| {
+                let ix = tab.representative;
+                let position = if position == 0 {
+                    TabPosition::First
+                } else if position + 1 == tabs.len() {
+                    TabPosition::Last
+                } else {
+                    TabPosition::Middle(position.cmp(&active_position))
+                };
+                self.render_tab(
+                    tab,
+                    position,
+                    &*self.items[ix],
+                    details[ix],
+                    &focus_handle,
+                    window,
+                    cx,
+                )
+                .into_any_element()
             })
-            .collect::<Vec<_>>();
-        let tab_count = tab_items.len();
-        if self.is_tab_pinned(tab_count) {
-            log::warn!(
-                "Pinned tab count ({}) exceeds actual tab count ({}). \
-                This should not happen. If possible, add reproduction steps, \
-                in a comment, to https://github.com/zed-industries/zed/issues/33342",
-                self.pinned_tab_count,
-                tab_count
-            );
-            self.pinned_tab_count = tab_count;
-        }
-        let unpinned_tabs = tab_items.split_off(self.pinned_tab_count);
-        let pinned_tabs = tab_items;
+            .collect();
+        let unpinned_tabs = pinned_tabs.split_off(pinned_count);
+        let tab_count = self.items.len();
 
         let tab_bar_settings = TabBarSettings::get_global(cx);
         let use_separate_rows = tab_bar_settings.show_pinned_tabs_in_separate_row;
@@ -3823,6 +3941,11 @@ impl Pane {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if !dragged_tab.group.is_empty() {
+            self.drop_tab_group(dragged_tab, ix, false, window, cx);
+            return;
+        }
+
         if is_pane_target
             && ix == self.active_item_index
             && let Some(active_item) = self.active_item()
@@ -3920,6 +4043,11 @@ impl Pane {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if !dragged_tab.group.is_empty() {
+            self.drop_tab_group(dragged_tab, self.pinned_tab_count, true, window, cx);
+            return;
+        }
+
         let item_id = dragged_tab.item.item_id();
         let pinned_count = self.pinned_tab_count;
 
@@ -4437,13 +4565,7 @@ impl Render for Pane {
             .on_action(cx.listener(Self::go_to_newer_tag))
             .on_action(
                 cx.listener(|pane: &mut Pane, action: &ActivateItem, window, cx| {
-                    pane.activate_item(
-                        action.0.min(pane.items.len().saturating_sub(1)),
-                        true,
-                        true,
-                        window,
-                        cx,
-                    );
+                    pane.activate_item(pane.visible_item_at(action.0, cx), true, true, window, cx);
                 }),
             )
             .on_action(cx.listener(Self::alternate_file))
@@ -6157,6 +6279,7 @@ mod tests {
         assert_eq!(target_before_item_ids, vec![custom_item_id]);
 
         let dragged_tab = DraggedTab {
+            group: Vec::new(),
             pane: source_pane.clone(),
             item: item_a.boxed_clone(),
             ix: 0,
@@ -6224,6 +6347,7 @@ mod tests {
             pane.drag_split_direction = Some(SplitDirection::Right);
 
             let dragged_tab = DraggedTab {
+                group: Vec::new(),
                 pane: pane_a.clone(),
                 item: item_a.boxed_clone(),
                 ix: 0,
@@ -6273,6 +6397,7 @@ mod tests {
             pane.drag_split_direction = Some(SplitDirection::Right);
 
             let dragged_tab = DraggedTab {
+                group: Vec::new(),
                 pane: pane_a.clone(),
                 item: item_a.boxed_clone(),
                 ix: 0,
@@ -6323,6 +6448,7 @@ mod tests {
         // Move A from pane A to pane B's pinned region
         pane_b.update_in(cx, |pane, window, cx| {
             let dragged_tab = DraggedTab {
+                group: Vec::new(),
                 pane: pane_a.clone(),
                 item: item_a.boxed_clone(),
                 ix: 0,
@@ -6371,6 +6497,7 @@ mod tests {
         // Move A from pane A to pane B's unpinned region
         pane_b.update_in(cx, |pane, window, cx| {
             let dragged_tab = DraggedTab {
+                group: Vec::new(),
                 pane: pane_a.clone(),
                 item: item_a.boxed_clone(),
                 ix: 0,
@@ -6415,6 +6542,7 @@ mod tests {
         // Move A from pane A to position 0 in pane B, indicating it should stay pinned
         pane_b.update_in(cx, |pane, window, cx| {
             let dragged_tab = DraggedTab {
+                group: Vec::new(),
                 pane: pane_a.clone(),
                 item: item_a.boxed_clone(),
                 ix: 0,
@@ -6477,6 +6605,7 @@ mod tests {
         // Drag pinned A from pane A to position 0 in pane B
         pane_b.update_in(cx, |pane, window, cx| {
             let dragged_tab = DraggedTab {
+                group: Vec::new(),
                 pane: pane_a.clone(),
                 item: item_a.boxed_clone(),
                 ix: 0,
@@ -6512,6 +6641,7 @@ mod tests {
         // Drag pinned A to position 1 (directly to the right) in the same pane
         pane_a.update_in(cx, |pane, window, cx| {
             let dragged_tab = DraggedTab {
+                group: Vec::new(),
                 pane: pane_a.clone(),
                 item: item_a.boxed_clone(),
                 ix: 0,
@@ -6552,6 +6682,7 @@ mod tests {
         // Drag pinned A right of B in the same pane
         pane_a.update_in(cx, |pane, window, cx| {
             let dragged_tab = DraggedTab {
+                group: Vec::new(),
                 pane: pane_a.clone(),
                 item: item_a.boxed_clone(),
                 ix: 0,
@@ -6589,6 +6720,7 @@ mod tests {
         // Drag pinned A on top of B in the same pane, which changes tab order to B, A
         pane_a.update_in(cx, |pane, window, cx| {
             let dragged_tab = DraggedTab {
+                group: Vec::new(),
                 pane: pane_a.clone(),
                 item: item_a.boxed_clone(),
                 ix: 0,
@@ -6626,6 +6758,7 @@ mod tests {
         // Drag pinned A right of B in the same pane
         pane_a.update_in(cx, |pane, window, cx| {
             let dragged_tab = DraggedTab {
+                group: Vec::new(),
                 pane: pane_a.clone(),
                 item: item_a.boxed_clone(),
                 ix: 0,
@@ -6663,6 +6796,7 @@ mod tests {
         // Drag pinned B left of A in the same pane
         pane_a.update_in(cx, |pane, window, cx| {
             let dragged_tab = DraggedTab {
+                group: Vec::new(),
                 pane: pane_a.clone(),
                 item: item_b.boxed_clone(),
                 ix: 1,
@@ -6699,6 +6833,7 @@ mod tests {
         // Drag pinned C left of B in the same pane
         pane_a.update_in(cx, |pane, window, cx| {
             let dragged_tab = DraggedTab {
+                group: Vec::new(),
                 pane: pane_a.clone(),
                 item: item_c.boxed_clone(),
                 ix: 2,
@@ -6740,6 +6875,7 @@ mod tests {
         // Move A from pane A to pane B's pinned region
         pane_b.update_in(cx, |pane, window, cx| {
             let dragged_tab = DraggedTab {
+                group: Vec::new(),
                 pane: pane_a.clone(),
                 item: item_a.boxed_clone(),
                 ix: 0,
@@ -6782,6 +6918,7 @@ mod tests {
         // Move A from pane A to pane B's unpinned region
         pane_b.update_in(cx, |pane, window, cx| {
             let dragged_tab = DraggedTab {
+                group: Vec::new(),
                 pane: pane_a.clone(),
                 item: item_a.boxed_clone(),
                 ix: 0,
@@ -6829,6 +6966,7 @@ mod tests {
         // Move A to right of B
         pane_a.update_in(cx, |pane, window, cx| {
             let dragged_tab = DraggedTab {
+                group: Vec::new(),
                 pane: pane_a.clone(),
                 item: item_a.boxed_clone(),
                 ix: 0,
@@ -6844,6 +6982,7 @@ mod tests {
         // Move A to right of C
         pane_a.update_in(cx, |pane, window, cx| {
             let dragged_tab = DraggedTab {
+                group: Vec::new(),
                 pane: pane_a.clone(),
                 item: item_a.boxed_clone(),
                 ix: 1,
@@ -6859,6 +6998,7 @@ mod tests {
         // Move A to left of C
         pane_a.update_in(cx, |pane, window, cx| {
             let dragged_tab = DraggedTab {
+                group: Vec::new(),
                 pane: pane_a.clone(),
                 item: item_a.boxed_clone(),
                 ix: 2,
@@ -6874,6 +7014,7 @@ mod tests {
         // Move A to left of B
         pane_a.update_in(cx, |pane, window, cx| {
             let dragged_tab = DraggedTab {
+                group: Vec::new(),
                 pane: pane_a.clone(),
                 item: item_a.boxed_clone(),
                 ix: 1,
@@ -6906,6 +7047,7 @@ mod tests {
         // Move A to the end
         pane_a.update_in(cx, |pane, window, cx| {
             let dragged_tab = DraggedTab {
+                group: Vec::new(),
                 pane: pane_a.clone(),
                 item: item_a.boxed_clone(),
                 ix: 0,
@@ -6938,6 +7080,7 @@ mod tests {
         // Move C to the beginning
         pane_a.update_in(cx, |pane, window, cx| {
             let dragged_tab = DraggedTab {
+                group: Vec::new(),
                 pane: pane_a.clone(),
                 item: item_c.boxed_clone(),
                 ix: 2,

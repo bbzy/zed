@@ -3484,6 +3484,7 @@ mod tests {
 
                 // Dragging a tab should write the path of the tab's item to the terminal
                 let dragged_tab = DraggedTab {
+                    group: Vec::new(),
                     pane: active_pane.clone(),
                     item: Box::new(tab_item.clone()),
                     ix: dragged_tab_index,
