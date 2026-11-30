@@ -10,7 +10,7 @@ use std::{
     sync::Arc,
 };
 
-const FORMAT_VERSION: u32 = 1;
+const FORMAT_VERSION: u32 = 3;
 
 type Blob = [u8; 32];
 

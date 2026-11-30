@@ -655,3 +655,236 @@ fun third() { helper() }
         }
     }
 }
+
+#[test]
+fn cpp_typedef_arrow_uses_the_operator_return_type() {
+    let cpp = SymbolLanguage::Cpp;
+    let header = r#"
+        namespace lib {
+        template<typename Policy, typename Item> struct Ref {
+            INLINE Item *operator->() const { return nullptr; }
+            void clone() const;
+        };
+        struct Base {};
+        class EXPORT Value : public Base { public: void clone(); };
+        typedef Ref<Base, Value> Alias;
+        struct Unknown { void clone(); };
+        }
+    "#;
+    let grammar = language(cpp);
+    let tree = HighlightSource::parse(header, grammar.grammar().unwrap()).unwrap();
+    let documents = [
+        Arc::new(Document::extract(cpp, header.into(), tree.root_node())),
+        document(cpp, "namespace lib { void Value::clone() {} }"),
+        document(
+            cpp,
+            "namespace lib { struct Client { void use(const Alias &a, Value *raw, Unknown unknown); }; void Client::use(const Alias &a, Value *raw, Unknown unknown) { Alias copy; a->clone(); raw->clone(); a.clone(); unknown->clone(); raw.clone(); } }",
+        ),
+    ];
+    let source = &documents[2];
+    let lookup = |needle: &str, name: &str| {
+        resolved_symbols(
+            &documents,
+            2,
+            source.text.find(needle).unwrap() + needle.find(name).unwrap(),
+        )
+    };
+    let aliases = lookup("Alias copy", "Alias");
+    assert_eq!(aliases.len(), 1);
+    assert_eq!(aliases[0].range.start, header.find("Alias;").unwrap());
+    for call in ["a->clone", "raw->clone"] {
+        let offset = source.text.find(call).unwrap() + call.find("clone").unwrap();
+        let occurrence = source.occurrence_at(offset).unwrap();
+        let targets = Index::new(&documents).resolve(2, &occurrence);
+        let mut actual = targets
+            .iter()
+            .map(|location| {
+                let symbol = &documents[location.document].symbols[location.symbol];
+                assert_eq!(symbol.owner, "lib::Value");
+                (location.document, symbol.range.start, symbol.definition)
+            })
+            .collect::<Vec<_>>();
+        actual.sort();
+        assert_eq!(
+            actual,
+            [
+                (0, header.find("clone(); };").unwrap(), false),
+                (1, documents[1].text.find("clone() {}").unwrap(), true),
+            ],
+            "{call}"
+        );
+    }
+    let wrapper = lookup("a.clone", "clone");
+    assert_eq!(wrapper.len(), 1);
+    assert_eq!(wrapper[0].owner, "lib::Ref");
+    assert!(lookup("unknown->clone", "clone").is_empty());
+    assert!(lookup("raw.clone", "clone").is_empty());
+}
+
+#[test]
+fn cpp_resolves_member_access_in_declaration_and_instantiation_scopes() {
+    let cpp = SymbolLanguage::Cpp;
+    let language = language(cpp);
+    for (source, call, expected_owner) in [
+        (
+            "struct V {void Clone();}; template<class T, class U=T> struct Ref {U* operator->();}; void f(Ref<V> r){r->Clone();}",
+            "r->Clone",
+            "V",
+        ),
+        (
+            "struct V {void Clone() const;}; template<class T> struct Ref {T* operator->();}; void f(Ref<const\nV> r){r->Clone();}",
+            "r->Clone",
+            "V",
+        ),
+        (
+            "struct V {void Clone();}; template<class T> struct Ref {T* operator->();}; template<class T> using Ptr=Ref<T>; namespace app { struct V{void Clone();}; void f(Ptr<V> p){p->Clone();} }",
+            "p->Clone",
+            "app::V",
+        ),
+        (
+            "struct V {void Clone();}; void f(){auto *p = new V(); p->Clone();}",
+            "p->Clone",
+            "V",
+        ),
+        (
+            "struct A {void Clone();}; struct B {void Clone();};\n#if FLAG\ntypedef A Handle;\n#else\ntypedef B Handle;\n#endif\nvoid f(Handle h){h.Clone();}",
+            "h.Clone",
+            "",
+        ),
+        (
+            "struct A {void Clone();}; struct B {void Clone();}; struct Ref {A* operator->(); B* operator->() const;}; void f(const Ref &r){r->Clone();}",
+            "r->Clone",
+            "B",
+        ),
+        (
+            "struct V {void Clone();}; template<class T=V> struct Ref {T* operator->();}; void f(Ref<> r){r->Clone();}",
+            "r->Clone",
+            "V",
+        ),
+        (
+            "struct V {void Clone();}; template<class T> struct Ref {T* operator->();}; template<class T> T* Ref<T>::operator->(){return nullptr;} void f(Ref<V> r){r->Clone();}",
+            "r->Clone",
+            "V",
+        ),
+        (
+            "struct V {void Clone();}; template<char C,class T> struct Ref {T* operator->();}; void f(Ref<',',V> r){r->Clone();}",
+            "r->Clone",
+            "V",
+        ),
+        (
+            "struct V {void Clone();}; template<class T=V> struct Ref {T* operator->();}; void f(Ref<V> r){r->Clone();}",
+            "r->Clone",
+            "V",
+        ),
+        (
+            "struct V {void Clone();}; template<class T> struct Ref {T* operator->();}; void f(Ref<V> r){r->Clone();}",
+            "r->Clone",
+            "V",
+        ),
+        (
+            "struct V {void Clone() const;}; template<class T> struct Ref {T* operator->();}; void f(Ref<const V> r){r->Clone();}",
+            "r->Clone",
+            "V",
+        ),
+        (
+            "typedef struct V {void Clone();} *Handle; void f(Handle h){h->Clone();}",
+            "h->Clone",
+            "V",
+        ),
+        (
+            "struct Item {void Clone();}; struct Ref {struct Item {void Clone();}; Item *operator->();}; void f(Ref r){r->Clone();}",
+            "r->Clone",
+            "Ref::Item",
+        ),
+        (
+            "struct Item {void Clone();}; struct Ref {typedef Item *Pointer; Pointer operator->();}; void f(Ref r){r->Clone();}",
+            "r->Clone",
+            "Item",
+        ),
+        (
+            "struct V {void Clone();}; template<class T> struct Ref {T *operator->();}; template<class T> using Ptr = Ref<T>; void f(Ptr<V> p){p->Clone();}",
+            "p->Clone",
+            "V",
+        ),
+        (
+            "struct A {void Clone();}; struct B {void Clone();}; template<class T> struct Ref {T* operator->();}; template<> struct Ref<A> {B* operator->();}; void f(Ref<A> r){r->Clone();}",
+            "r->Clone",
+            "B",
+        ),
+        (
+            "struct V {void Clone();}; struct Ref {V* operator->();}; V* Ref::operator->(){return nullptr;} void f(Ref r){r->Clone();}",
+            "r->Clone",
+            "V",
+        ),
+        (
+            "struct V {void Clone();}; struct Ref {auto operator->() -> V*;}; void f(Ref r){r->Clone();}",
+            "r->Clone",
+            "V",
+        ),
+        (
+            "struct V {void Clone();}; void f(){auto p = new V(); p->Clone();}",
+            "p->Clone",
+            "V",
+        ),
+        (
+            "class API V {public: void Clone();}; void f(V &v){v.Clone();}",
+            "v.Clone",
+            "V",
+        ),
+        (
+            "struct V {void Clone();}; struct Ref {V* operator->();}; struct Derived: Ref {}; void f(Derived r){r->Clone();}",
+            "r->Clone",
+            "V",
+        ),
+        (
+            "struct V {void Clone();}; namespace ns { V *value; } void f(){ns::value->Clone();}",
+            "value->Clone",
+            "V",
+        ),
+        (
+            "struct V {void Clone();}; V *value; void f(){::value->Clone();}",
+            "value->Clone",
+            "V",
+        ),
+        (
+            "struct V {void Clone();}; struct Proxy {V* operator->();}; struct Ref {Proxy operator->();}; void f(Ref r){r->Clone();}",
+            "r->Clone",
+            "V",
+        ),
+        (
+            "struct V { void Clone(); }; struct Holder { V *ptr; }; void run(Holder h) { h.ptr->Clone(); }",
+            "h.ptr->Clone",
+            "V",
+        ),
+    ] {
+        let tree = HighlightSource::parse(source, language.grammar().unwrap()).unwrap();
+        let documents = [Arc::new(Document::extract(
+            cpp,
+            source.into(),
+            tree.root_node(),
+        ))];
+        let offset = source.find(call).unwrap() + call.find("Clone").unwrap();
+        let targets = resolved_symbols(&documents, 0, offset);
+        let owners: Vec<_> = targets.iter().map(|symbol| symbol.owner.as_str()).collect();
+        if expected_owner.is_empty() {
+            assert!(owners.is_empty(), "{source}: {owners:?}");
+        } else {
+            assert_eq!(owners, [expected_owner], "{source}");
+        }
+    }
+}
+
+#[test]
+fn cpp_static_alias_uses_the_calling_documents_scope() {
+    let docs = [
+        document(
+            SymbolLanguage::Cpp,
+            "struct V { static void run(); }; using Alias = V;",
+        ),
+        document(
+            SymbolLanguage::Cpp,
+            "void f() { { { { Alias::run(); } } } }",
+        ),
+    ];
+    assert_eq!(resolved_names(&docs, 1, "run()"), ["V:run:Method"]);
+}

@@ -10,6 +10,8 @@ use std::{
 #[cfg(test)]
 mod tests;
 
+mod cpp;
+
 #[derive(
     Clone, Copy, Debug, PartialEq, Eq, Hash, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize,
 )]
@@ -102,6 +104,7 @@ pub struct Occurrence {
     pub range: Range<usize>,
     pub scope: usize,
     pub receiver: Option<String>,
+    arrow: bool,
     pub arity: Option<usize>,
     declaration: Option<usize>,
     pub type_position: bool,
@@ -134,6 +137,7 @@ pub struct Document {
     pub path: Option<String>,
     pub includes: Vec<String>,
     pub bases: Vec<(String, String)>,
+    template_parameters: BTreeMap<usize, Vec<(String, String)>>,
     pub excluded: Vec<Range<usize>>,
     pub text: Arc<str>,
     #[rkyv(with = rkyv::with::Skip)]
@@ -177,12 +181,20 @@ impl Document {
             path: None,
             includes: Vec::new(),
             bases: Vec::new(),
+            template_parameters: BTreeMap::new(),
             excluded: Vec::new(),
             text,
             declaration_ranges: BTreeSet::new(),
             type_owners: BTreeSet::new(),
         };
-        document.visit(root, 0, 0);
+        let recovered = (language == SymbolLanguage::Cpp)
+            .then(|| cpp::recover_annotations(root, &document.text))
+            .flatten();
+        document.visit(
+            recovered.as_ref().map_or(root, |tree| tree.root_node()),
+            0,
+            0,
+        );
         document.occurrences.retain(|occurrence| {
             !document
                 .declaration_ranges
@@ -261,6 +273,17 @@ impl Document {
                 .sum::<usize>()
             + self.includes.capacity() * std::mem::size_of::<String>()
             + self.includes.iter().map(String::capacity).sum::<usize>()
+            + self
+                .template_parameters
+                .values()
+                .map(|parameters| {
+                    parameters.capacity() * std::mem::size_of::<(String, String)>()
+                        + parameters
+                            .iter()
+                            .map(|(name, default)| name.capacity() + default.capacity())
+                            .sum::<usize>()
+                })
+                .sum::<usize>()
             + self.bases.capacity() * std::mem::size_of::<(String, String)>()
             + self
                 .bases
@@ -300,6 +323,7 @@ impl Document {
                 scope: symbol.scope,
                 receiver: (!symbol.local && !symbol.owner.is_empty()).then(|| symbol.owner.clone()),
                 arity: None,
+                arrow: false,
                 declaration: Some(declaration),
                 type_position: symbol.kind.is_type(),
             });
@@ -350,7 +374,13 @@ impl Document {
                     identifier_character(*character) || *character == ':' || *character == '.'
                 })
                 .last()
-                .map(|(index, _)| normalize(&before[index..]));
+                .map(|(index, _)| {
+                    if self.language == SymbolLanguage::Cpp {
+                        before[index..].to_owned()
+                    } else {
+                        normalize(&before[index..])
+                    }
+                });
             match receiver {
                 _ if separator == "::"
                     && self.language == SymbolLanguage::Cpp
@@ -402,6 +432,7 @@ impl Document {
             Occurrence {
                 name: prefix.get(start..)?.to_owned(),
                 range: start..offset,
+                arrow: before.ends_with("->"),
                 scope: self.scope_at(offset),
                 receiver,
                 arity: None,
@@ -492,7 +523,12 @@ impl Document {
                 kind = Kind::Interface;
             }
             if let Some(name) = name_node(node) {
+                let name = node
+                    .child_by_field_name("name")
+                    .filter(|node| node.kind() == "template_type")
+                    .unwrap_or(name);
                 let name_text = self.source(name).to_owned();
+                self.record_template_parameters(node, name);
                 self.add_symbol(name, kind, scope, String::new(), None, true, None);
                 owner = qualify(&owner, &name_text);
                 for child in named_children(node).filter(|child| {
@@ -608,7 +644,15 @@ impl Document {
                             .map(|(owner, _)| normalize(owner))
                     });
                 if let Some(explicit_owner) = explicit_owner {
-                    owner = explicit_owner;
+                    owner = if self.language == SymbolLanguage::Cpp
+                        && !owner.is_empty()
+                        && !explicit_owner.starts_with("::")
+                        && !explicit_owner.starts_with(&format!("{owner}::"))
+                    {
+                        qualify(&owner, &explicit_owner)
+                    } else {
+                        explicit_owner.trim_start_matches("::").to_owned()
+                    };
                     kind = Kind::Method;
                 }
                 let extension = if self.language == SymbolLanguage::Kotlin {
@@ -622,7 +666,11 @@ impl Document {
                 if let Some(extension) = extension {
                     owner = extension;
                 }
-                let type_name = self.type_for(node);
+                let type_name = if name.kind() == "operator_name" {
+                    cpp::return_type(self, node, declarator)
+                } else {
+                    self.type_for(node)
+                };
                 let mut method_qualifiers = String::new();
                 if self.language == SymbolLanguage::Cpp
                     && let Some(declarator) = declarator
@@ -690,6 +738,8 @@ impl Document {
                         let mut type_name = self.type_for(parent);
                         if type_name.is_empty() {
                             type_name = self.type_for(node);
+                        } else if self.language == SymbolLanguage::Cpp {
+                            type_name = cpp::declared_type(type_name, node);
                         }
                         self.add_symbol(name, kind, scope, type_name, None, true, None);
                     }
@@ -705,7 +755,7 @@ impl Document {
                             && let Some(name) = declarator_name(declarator)
                         {
                             let kind = self.variable_kind(scope);
-                            let type_name = self.type_for(node);
+                            let type_name = cpp::declared_type(self.type_for(node), declarator);
                             self.add_symbol(name, kind, scope, type_name, None, true, None);
                         }
                     }
@@ -722,6 +772,13 @@ impl Document {
                         .or_else(|| name_node(node))
                     {
                         let type_name = self.type_for(node);
+                        let type_name = if self.language == SymbolLanguage::Cpp
+                            && let Some(declarator) = node.child_by_field_name("declarator")
+                        {
+                            cpp::declared_type(type_name, declarator)
+                        } else {
+                            type_name
+                        };
                         self.add_symbol(name, Kind::Parameter, scope, type_name, None, true, None);
                     }
                 }
@@ -737,9 +794,18 @@ impl Document {
                         self.add_symbol(name, kind, scope, type_name, None, true, None);
                     }
                 }
+                "type_definition" => {
+                    for declarator in node.children_by_field_name("declarator", &mut node.walk()) {
+                        if let Some(name) = declarator_name(declarator) {
+                            let target = cpp::declared_type(self.type_for(node), declarator);
+                            self.add_symbol(name, Kind::TypeAlias, scope, target, None, true, None);
+                        }
+                    }
+                }
                 "alias_declaration" | "type_alias" | "typealias_declaration" => {
                     if let Some(name) = name_node(node) {
                         let type_name = self.type_for(node);
+                        self.record_template_parameters(node, name);
                         self.add_symbol(name, Kind::TypeAlias, scope, type_name, None, true, None);
                     }
                 }
@@ -775,7 +841,13 @@ impl Document {
                     parent
                         .child_by_field_name("argument")
                         .or_else(|| parent.child_by_field_name("object"))
-                        .map(|receiver| normalize(self.source(receiver)))
+                        .map(|receiver| {
+                            if self.language == SymbolLanguage::Cpp {
+                                self.source(receiver).trim().to_owned()
+                            } else {
+                                normalize(self.source(receiver))
+                            }
+                        })
                 } else if parent.kind() == "navigation_suffix" {
                     parent
                         .parent()
@@ -808,6 +880,9 @@ impl Document {
                 name: self.source(node).trim_matches('`').to_owned(),
                 range: node.byte_range(),
                 scope: next_scope,
+                arrow: parent
+                    .and_then(|parent| parent.child_by_field_name("operator"))
+                    .is_some_and(|op| op.kind() == "->"),
                 receiver,
                 arity,
                 declaration: None,
@@ -832,6 +907,31 @@ impl Document {
             Kind::Field
         } else {
             Kind::Variable
+        }
+    }
+
+    fn record_template_parameters(&mut self, declaration: Node<'_>, name: Node<'_>) {
+        if let Some(parameters) = declaration
+            .parent()
+            .filter(|parent| parent.kind() == "template_declaration")
+            .and_then(|parent| parent.child_by_field_name("parameters"))
+        {
+            let parameters = named_children(parameters)
+                .map(|parameter| {
+                    let name = parameter
+                        .child_by_field_name("name")
+                        .or_else(|| parameter.child_by_field_name("declarator"))
+                        .or_else(|| parameter.named_child(0))
+                        .map_or("", |name| self.source(name));
+                    let default = parameter
+                        .child_by_field_name("default_type")
+                        .or_else(|| parameter.child_by_field_name("default_value"))
+                        .map_or("", |value| self.source(value));
+                    (name.to_owned(), default.to_owned())
+                })
+                .collect();
+            self.template_parameters
+                .insert(name.start_byte(), parameters);
         }
     }
 
@@ -861,7 +961,22 @@ impl Document {
             })
         });
         if let Some(type_node) = type_node {
-            let type_name = normalize(self.source(type_node));
+            let type_node = if matches!(
+                type_node.kind(),
+                "struct_specifier" | "class_specifier" | "union_specifier" | "enum_specifier"
+            ) {
+                type_node.child_by_field_name("name").unwrap_or(type_node)
+            } else {
+                type_node
+            };
+            let mut type_name = normalize(self.source(type_node));
+            if self.language == SymbolLanguage::Cpp
+                && type_name != "auto"
+                && named_children(node)
+                    .any(|child| child.kind() == "type_qualifier" && self.source(child) == "const")
+            {
+                type_name.insert_str(0, "const ");
+            }
             if type_name != "auto" && type_name != "var" {
                 return type_name;
             }
@@ -878,6 +993,12 @@ impl Document {
             })
         });
         if let Some(value) = value {
+            if value.kind() == "new_expression" {
+                return value
+                    .child_by_field_name("type")
+                    .map(|ty| format!("{}*", self.source(ty)))
+                    .unwrap_or_default();
+            }
             if value.kind() == "object_creation_expression" {
                 return value
                     .child_by_field_name("type")
@@ -1068,7 +1189,11 @@ impl Document {
             }
         }
         self.symbols.push(Symbol {
-            name: self.source(name).trim_matches('`').to_owned(),
+            name: if name.kind() == "operator_name" {
+                self.source(name).split_whitespace().collect()
+            } else {
+                self.source(name).trim_matches('`').to_owned()
+            },
             kind,
             range,
             scope,
@@ -1102,7 +1227,11 @@ impl Document {
         }
         if matches!(
             node.kind(),
-            "type_identifier" | "user_type" | "scoped_type_identifier" | "qualified_identifier"
+            "template_type"
+                | "type_identifier"
+                | "user_type"
+                | "scoped_type_identifier"
+                | "qualified_identifier"
         ) {
             self.bases
                 .push((owner.to_owned(), normalize(self.source(node))));
@@ -1428,8 +1557,16 @@ impl<'a> Index<'a> {
         let owner = &document.scopes[occurrence.scope].owner;
         let receiver = occurrence.receiver.as_ref().and_then(|receiver| {
             if document.language == SymbolLanguage::Cpp {
-                if let Some(global) = receiver.strip_prefix("::") {
-                    return Some(global.to_owned());
+                if receiver == "::" {
+                    return Some(String::new());
+                }
+                if receiver
+                    .bytes()
+                    .filter(|byte| matches!(byte, b'.' | b'>' | b':'))
+                    .count()
+                    > 32
+                {
+                    return None;
                 }
             }
             if receiver == "this" || receiver == "self" {
@@ -1446,9 +1583,15 @@ impl<'a> Index<'a> {
                 }
                 return self.resolve_type(source, occurrence, &bases[0].1);
             }
+            let (prefix, name, arrow) = if document.language == SymbolLanguage::Cpp {
+                cpp::member_path(receiver)
+            } else {
+                (None, receiver.as_str(), false)
+            };
             let reference = Occurrence {
-                name: receiver.clone(),
-                receiver: None,
+                name: name.to_owned(),
+                receiver: prefix.map(str::to_owned),
+                arrow,
                 arity: None,
                 type_position: false,
                 ..occurrence.clone()
@@ -1460,10 +1603,10 @@ impl<'a> Index<'a> {
                     .all(|other| self.same_symbol(*first, *other))
             }) {
                 let symbol = &self.documents[first.document].symbols[first.symbol];
-                if symbol.kind.is_type() {
-                    return self.resolve_type(source, occurrence, receiver);
+                if symbol.kind == Kind::TypeAlias {
+                    return self.resolve_type(source, &reference, receiver);
                 }
-                if symbol.kind == Kind::Namespace {
+                if symbol.kind.is_type() || symbol.kind == Kind::Namespace {
                     return Some(qualified(&self.documents[first.document], symbol));
                 }
                 let declaration = Occurrence {
@@ -1471,9 +1614,15 @@ impl<'a> Index<'a> {
                     range: symbol.range.clone(),
                     ..reference
                 };
-                return self.resolve_type(first.document, &declaration, &symbol.type_name);
+                return self.resolve_member_type(
+                    first.document,
+                    &declaration,
+                    &symbol.type_name,
+                    (document.language == SymbolLanguage::Cpp).then_some(occurrence.arrow),
+                );
             }
-            receiver.contains("::").then(|| receiver.clone())
+            (document.language != SymbolLanguage::Cpp && receiver.contains("::"))
+                .then(|| receiver.clone())
         });
         if let Some(diagnostics) = diagnostics.as_deref_mut() {
             diagnostics.receiver_type = receiver.clone();
@@ -1646,58 +1795,209 @@ impl<'a> Index<'a> {
 
     fn resolve_type(
         &self,
-        mut source: usize,
+        source: usize,
         occurrence: &Occurrence,
         type_name: &str,
     ) -> Option<String> {
-        let mut type_name = normalize(type_name)
-            .split('<')
-            .next()?
-            .trim()
-            .trim_end_matches(['*', '&', '?', ' '])
-            .to_owned();
+        self.resolve_member_type(source, occurrence, type_name, None)
+    }
+
+    // Bind an unqualified type argument before switching from the use site to
+    // an alias or operator declaration in another namespace.
+    fn qualify_template_argument(
+        &self,
+        source: usize,
+        occurrence: &Occurrence,
+        argument: &str,
+    ) -> String {
+        let (ty, _) = cpp::unqualified(argument.trim_end_matches(['*', '&', ' ']));
+        if ty.is_empty() || !ty.chars().all(identifier_character) {
+            return argument.to_owned();
+        }
+        let reference = Occurrence {
+            name: ty.to_owned(),
+            type_position: true,
+            receiver: None,
+            arity: None,
+            declaration: None,
+            ..occurrence.clone()
+        };
+        let resolved = self.resolve(source, &reference);
+        if let Some(&first) = resolved.first()
+            && resolved.iter().all(|&other| self.same_symbol(first, other))
+        {
+            let document = &self.documents[first.document];
+            let absolute = format!("::{}", qualified(document, &document.symbols[first.symbol]));
+            // Preserve qualifiers and pointer/reference declarators on the actual argument.
+            let offset = ty.as_ptr().addr() - argument.as_ptr().addr();
+            let mut spelling = argument.to_owned();
+            spelling.replace_range(offset..offset + ty.len(), &absolute);
+            return spelling;
+        }
+        argument.to_owned()
+    }
+
+    fn resolve_member_type(
+        &self,
+        mut source: usize,
+        occurrence: &Occurrence,
+        type_name: &str,
+        mut arrow: Option<bool>,
+    ) -> Option<String> {
+        let mut spelling = normalize(type_name);
         let mut occurrence = occurrence.clone();
-        for _ in 0..8 {
-            if type_name.is_empty() {
-                return None;
-            }
-            let reference = Occurrence {
-                name: terminal(&type_name).to_owned(),
-                receiver: None,
-                arity: None,
+        occurrence.receiver = None;
+        occurrence.declaration = None;
+        let mut const_object = false;
+        for _ in 0..24 {
+            let text = spelling.trim_end_matches(['&', '?', ' ']);
+            let (text, is_const) = cpp::unqualified(text);
+            const_object |= is_const;
+            let text = if let Some(pointee) = text.strip_suffix('*') {
+                if arrow == Some(false) || pointee.trim_end().ends_with('*') {
+                    return None;
+                }
+                arrow = arrow.map(|_| false);
+                pointee.trim_end()
+            } else {
+                text
+            };
+            let (base, args) = cpp::template_parts(text);
+            let mut reference = Occurrence {
+                name: terminal(base).to_owned(),
                 type_position: true,
+                arity: None,
                 ..occurrence.clone()
             };
-            let resolved = if type_name.contains("::") {
-                self.symbol_locations(&reference.name, false)
-                    .into_iter()
-                    .filter(|location| {
-                        let document = &self.documents[location.document];
-                        let symbol = &document.symbols[location.symbol];
-                        document.language == self.documents[source].language
-                            && symbol.kind.is_type()
-                            && qualified(document, symbol) == type_name
-                    })
-                    .collect::<Vec<_>>()
-            } else {
-                self.resolve(source, &reference)
-            };
-            let first = resolved.first().copied()?;
-            if resolved
-                .iter()
-                .any(|other| !self.same_symbol(first, *other))
+            if self.documents[source].language == SymbolLanguage::Cpp
+                && let Some((owner, name)) = base.rsplit_once("::")
             {
-                return None;
+                reference.name = name.to_owned();
+                reference.receiver = Some(if owner.is_empty() { "::" } else { owner }.to_owned());
             }
+            let mut resolved =
+                if self.documents[source].language != SymbolLanguage::Cpp && base.contains("::") {
+                    self.symbol_locations(&reference.name, false)
+                        .into_iter()
+                        .filter(|location| {
+                            let file = &self.documents[location.document];
+                            let symbol = &file.symbols[location.symbol];
+                            file.language == self.documents[source].language
+                                && symbol.kind.is_type()
+                                && qualified(file, symbol) == base
+                        })
+                        .collect()
+                } else {
+                    self.resolve(source, &reference)
+                };
+            if let Some(arguments) = args {
+                let mut specialization = reference.clone();
+                specialization.name = format!("{}<{arguments}>", reference.name);
+                let specialized = self.resolve(source, &specialization);
+                if !specialized.is_empty() {
+                    resolved = specialized;
+                }
+            }
+            let first = resolved.first().copied()?;
             let document = &self.documents[first.document];
             let symbol = &document.symbols[first.symbol];
-            if symbol.kind != Kind::TypeAlias {
-                return Some(qualified(document, symbol));
+            if resolved.iter().any(|other| {
+                !self.same_symbol(first, *other)
+                    || (symbol.kind == Kind::TypeAlias
+                        && self.documents[other.document].symbols[other.symbol].type_name
+                            != symbol.type_name)
+            }) {
+                return None;
             }
-            source = first.document;
-            type_name = symbol.type_name.clone();
-            occurrence.scope = symbol.scope;
-            occurrence.range = symbol.range.clone();
+            let parameters = document.template_parameters.get(&symbol.range.start);
+            let mut bound_arguments: Vec<_> = args
+                .into_iter()
+                .filter(|args| !args.is_empty())
+                .flat_map(cpp::arguments)
+                .map(|argument| self.qualify_template_argument(source, &occurrence, argument))
+                .collect();
+            if let Some(parameters) = parameters {
+                cpp::bind_defaults(parameters, &mut bound_arguments)?;
+            }
+            let substitute = |value: &str| {
+                cpp::substitute(
+                    value,
+                    parameters.map(Vec::as_slice).unwrap_or_default(),
+                    &bound_arguments,
+                )
+            };
+            if symbol.kind == Kind::TypeAlias {
+                spelling = substitute(&symbol.type_name)?;
+                source = first.document;
+                occurrence.scope = symbol.scope;
+                occurrence.range = symbol.range.clone();
+                continue;
+            }
+            let owner = qualified(document, symbol);
+            if arrow != Some(true) {
+                return Some(owner);
+            }
+            // The class declaration contains its operator declarations, including
+            // methods with out-of-line definitions. Avoid loading unrelated files
+            // containing operator-> from the project archive.
+            let mut operators = resolved
+                .iter()
+                .flat_map(|class| {
+                    self.documents[class.document]
+                        .symbols
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, candidate)| {
+                            candidate.name == "operator->" && candidate.owner == owner
+                        })
+                        .map(|(symbol, _)| SymbolLocation {
+                            document: class.document,
+                            symbol,
+                        })
+                })
+                .collect::<Vec<_>>();
+            if operators.is_empty() {
+                let mut bases = resolved
+                    .iter()
+                    .flat_map(|location| self.documents[location.document].bases.iter())
+                    .filter(|(derived, _)| *derived == owner)
+                    .map(|(_, base)| base)
+                    .collect::<BTreeSet<_>>();
+                if bases.len() != 1 {
+                    return None;
+                }
+                spelling = substitute(bases.pop_first()?)?;
+                source = first.document;
+                occurrence.scope = symbol.scope;
+                continue;
+            }
+            if const_object
+                || operators.iter().any(|loc| {
+                    !self.documents[loc.document].symbols[loc.symbol]
+                        .method_qualifiers
+                        .contains("const")
+                })
+            {
+                operators.retain(|loc| {
+                    self.documents[loc.document].symbols[loc.symbol]
+                        .method_qualifiers
+                        .contains("const")
+                        == const_object
+                });
+            }
+            let method = *operators.first()?;
+            let method_symbol = &self.documents[method.document].symbols[method.symbol];
+            if operators.iter().any(|loc| {
+                self.documents[loc.document].symbols[loc.symbol].type_name
+                    != method_symbol.type_name
+            }) {
+                return None;
+            }
+            spelling = substitute(&method_symbol.type_name)?;
+            source = method.document;
+            occurrence.scope = method_symbol.scope;
+            occurrence.range = method_symbol.range.clone();
+            const_object = false;
         }
         None
     }
@@ -1742,6 +2042,7 @@ impl<'a> Index<'a> {
                     let occurrence = Occurrence {
                         name: base.clone(),
                         range: 0..0,
+                        arrow: false,
                         scope: 0,
                         receiver: None,
                         arity: None,
@@ -1788,12 +2089,18 @@ fn declarator_name(node: Node<'_>) -> Option<Node<'_>> {
                 | "field_identifier"
                 | "simple_identifier"
                 | "namespace_identifier"
+                | "operator_name"
         ) {
             return Some(node);
         }
         node = node
             .child_by_field_name("declarator")
-            .or_else(|| node.child_by_field_name("name"))?;
+            .or_else(|| node.child_by_field_name("name"))
+            .or_else(|| {
+                (node.kind() == "reference_declarator")
+                    .then(|| node.named_child(0))
+                    .flatten()
+            })?;
     }
     None
 }
