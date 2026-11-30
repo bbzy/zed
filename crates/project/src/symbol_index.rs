@@ -1,4 +1,5 @@
 mod archive;
+mod cpp_semantics;
 mod progress;
 
 use crate::{
@@ -1354,6 +1355,12 @@ impl LspStore {
                     document.completion_context(offset).is_some()
                 } else {
                     document.occurrence_at(offset).is_some()
+                        || (document.language == SymbolLanguage::Cpp
+                            && cpp_semantics::token(&document.text, offset).is_some()
+                            && !document
+                                .excluded
+                                .iter()
+                                .any(|range| range.contains(&offset)))
                 };
                 anyhow::Ok(valid.then_some(document))
             }
@@ -1983,10 +1990,29 @@ impl LspStore {
         let disabled = scope.enabled_worktrees.is_empty();
         let scope_changed = *self.symbol_index.scope.borrow() != scope;
         if scope_changed {
+            let previous = self.symbol_index.scope.borrow();
+            // Opening a header outside the project adds an invisible worktree.
+            // Its discovery must not invalidate the query that opened it.
+            let added_only_hidden = previous.fallback_enabled == scope.fallback_enabled
+                && previous
+                    .enabled_worktrees
+                    .is_subset(&scope.enabled_worktrees)
+                && scope
+                    .enabled_worktrees
+                    .difference(&previous.enabled_worktrees)
+                    .all(|id| {
+                        self.worktree_store()
+                            .read(cx)
+                            .worktree_for_id(*id, cx)
+                            .is_some_and(|tree| !tree.read(cx).is_visible())
+                    });
+            drop(previous);
             self.symbol_index.scope.replace(scope);
-            let revision = &self.symbol_index.scope_revision;
-            revision.set(revision.get().wrapping_add(1));
-            self.reset_symbol_index(disabled, cx);
+            if !added_only_hidden {
+                let revision = &self.symbol_index.scope_revision;
+                revision.set(revision.get().wrapping_add(1));
+                self.reset_symbol_index(disabled, cx);
+            }
             self.refresh_symbol_index(cx);
         }
 
@@ -2387,6 +2413,25 @@ impl LspStore {
             );
             return Task::ready(Ok(None));
         }
+        let path = match &source {
+            SymbolQuerySource::Buffer => project_path(buffer, cx),
+            SymbolQuerySource::Diff(path) => path.clone(),
+        };
+        let host_path = path.as_ref().and_then(|path| {
+            let store = self.worktree_store().read(cx);
+            let tree = store.worktree_for_id(path.worktree_id, cx)?.read(cx);
+            let absolute = tree.absolutize(&path.path);
+            (store.fs().is_some_and(|fs| !fs.is_fake())
+                && buffer.read(cx).language().is_some_and(|lang| {
+                    lang.name().as_ref() == "C++"
+                        || (lang.name().as_ref() == "Objective-C"
+                            && matches!(
+                                absolute.extension().and_then(|v| v.to_str()),
+                                Some("h" | "mm")
+                            ))
+                }))
+            .then(|| (absolute, tree.abs_path().to_path_buf()))
+        });
         let is_diff = matches!(&source, SymbolQuerySource::Diff(_));
         let task = self.prepare_symbol_query(buffer, offset, false, source, trace.clone(), cx);
         let buffer = buffer.clone();
@@ -2396,19 +2441,19 @@ impl LspStore {
             };
             let snapshot = prepared.source_snapshot.clone();
             let resolution_trace = trace.clone();
-            let (prepared, targets, archive_failed) = cx
+            let (prepared, targets, archive_failed, refine) = cx
                 .background_spawn(async move {
                     let documents = QueryFiles::new(&prepared);
                     let index = documents.index();
                     let Some(source) = documents.document(prepared.source) else {
-                        return (prepared.clone(), Vec::new(), documents.failed.get());
+                        return (prepared.clone(), Vec::new(), documents.failed.get(), false);
                     };
                     let Some(occurrence) = source.occurrence_at(offset) else {
                         resolution_trace.record(
                             "symbol_unrecognized",
                             format_args!("offset={} reason=no_identifier_at_position", offset),
                         );
-                        return (prepared.clone(), Vec::new(), documents.failed.get());
+                        return (prepared.clone(), Vec::new(), documents.failed.get(), true);
                     };
                     resolution_trace.record(
                         "symbol",
@@ -2458,6 +2503,17 @@ impl LspStore {
                     if !preferred.is_empty() {
                         locations = preferred;
                     }
+                    let punctuation =
+                        matches!(source.text.as_bytes().get(offset), Some(b'(' | b'['));
+                    let refine = !diagnostics.conflicting_type
+                        && (locations.is_empty()
+                            || punctuation
+                            || locations.iter().all(|loc| {
+                                let symbol =
+                                    &documents.document(loc.document).unwrap().symbols[loc.symbol];
+                                (locations.len() > 1 && symbol.kind.is_callable())
+                                    || (occurrence.arity.is_some() && symbol.kind.is_type())
+                            }));
                     let targets = locations
                         .into_iter()
                         .filter_map(|location| {
@@ -2466,7 +2522,7 @@ impl LspStore {
                             Some((location.document, symbol.range.clone(), file.text.clone()))
                         })
                         .collect::<Vec<_>>();
-                    (prepared.clone(), targets, documents.failed.get())
+                    (prepared.clone(), targets, documents.failed.get(), refine)
                 })
                 .await;
             if archive_failed {
@@ -2529,7 +2585,86 @@ impl LspStore {
             if buffer.read_with(cx, |buffer, _| buffer.version() != *snapshot.version()) {
                 return Ok(None);
             }
-            Ok((!links.is_empty()).then_some(links))
+            let links = (!links.is_empty()).then_some(links);
+            let Some((path, root)) = host_path.filter(|_| refine && prepared.complete) else {
+                return Ok(links);
+            };
+            let text = snapshot.text();
+            let Some((_, word)) = cpp_semantics::token(&text, offset) else {
+                return Ok(links);
+            };
+            let punctuation = matches!(word, "(" | "[");
+            let overlays = project.read_with(cx, |store, cx| {
+                let trees = store.worktree_store().read(cx);
+                store
+                    .buffer_store()
+                    .read(cx)
+                    .buffers()
+                    .filter_map(|other| {
+                        if other == buffer || !other.read(cx).is_dirty() {
+                            return None;
+                        }
+                        let absolute = trees.absolutize(&project_path(&other, cx)?, cx)?;
+                        (absolute != path).then(|| (absolute, other.read(cx).text()))
+                    })
+                    .collect::<Vec<_>>()
+            })?;
+            let source_path = path.clone();
+            let result = cx
+                .background_spawn(async move {
+                    cpp_semantics::lookup(
+                        &source_path,
+                        &root,
+                        &text,
+                        offset,
+                        declarations,
+                        &overlays,
+                    )
+                })
+                .await;
+            if buffer.read_with(cx, |b, _| b.version() != *snapshot.version()) {
+                return Ok(None);
+            }
+            let Some(target) = result else {
+                return Ok(if punctuation { None } else { links });
+            };
+            let destination = if target.path == path {
+                buffer.clone()
+            } else {
+                let tree_task = project.update(cx, |store, cx| {
+                    store.worktree_store().update(cx, |trees, cx| {
+                        trees.find_or_create_worktree(&target.path, false, cx)
+                    })
+                })?;
+                let (tree, relative) = tree_task.await?;
+                let open = project.update(cx, |store, cx| {
+                    let path = ProjectPath {
+                        worktree_id: tree.read(cx).id(),
+                        path: relative,
+                    };
+                    store
+                        .buffer_store()
+                        .update(cx, |buffers, cx| buffers.open_buffer(path, cx))
+                })?;
+                open.await?
+            };
+            let range = destination.read_with(cx, |b, _| {
+                (b.text() == target.text)
+                    .then(|| b.anchor_before(target.range.start)..b.anchor_after(target.range.end))
+            });
+            let Some(range) = range else {
+                return Ok(links);
+            };
+            if buffer.read_with(cx, |b, _| b.version() != *snapshot.version()) {
+                return Ok(None);
+            }
+            Ok(Some(vec![LocationLink {
+                origin: None,
+                target: Location {
+                    buffer: destination,
+                    range,
+                },
+            }]))
         });
         self.guard_symbol_query(task, cx)
     }

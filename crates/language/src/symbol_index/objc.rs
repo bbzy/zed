@@ -33,7 +33,13 @@ pub(super) fn cpp_tree(root: Node<'_>, text: &str) -> Option<tree_sitter::Tree> 
 }
 
 impl Document {
-    pub(super) fn visit_objc(&mut self, node: Node<'_>, scope: usize, depth: usize) -> bool {
+    pub(super) fn visit_objc<'tree>(
+        &mut self,
+        node: Node<'tree>,
+        scope: usize,
+        depth: usize,
+        pending: &mut Vec<(Node<'tree>, usize, usize)>,
+    ) -> bool {
         let mut inner = scope;
         match node.kind() {
             "class_interface" | "class_implementation" | "protocol_declaration" => {
@@ -164,9 +170,12 @@ impl Document {
                         });
                     }
                 }
-                for child in named_children(node).filter(|child| !pieces.contains(child)) {
-                    self.visit(child, inner, depth + 1);
-                }
+                pending.extend(
+                    named_children(node)
+                        .rev()
+                        .filter(|child| !pieces.contains(child))
+                        .map(|child| (child, inner, depth + 1)),
+                );
                 return true;
             }
             "method_parameter" => {
@@ -195,9 +204,11 @@ impl Document {
             }
             _ => return false,
         }
-        for child in named_children(node) {
-            self.visit(child, inner, depth + 1);
-        }
+        pending.extend(
+            named_children(node)
+                .rev()
+                .map(|child| (child, inner, depth + 1)),
+        );
         true
     }
 }

@@ -602,6 +602,7 @@ bytemuck = "1"
 bytes = "1.0"
 cargo_metadata = "0.23"
 cargo_toml = "0.21"
+clang-sys = { version = "1.8.1", features = ["runtime", "clang_10_0"] }
 cbindgen = { version = "0.28.0", default-features = false }
 chardetng = "0.1"
 chrono = { version = "0.4", default-features = false, features = ["std", "serde"] }

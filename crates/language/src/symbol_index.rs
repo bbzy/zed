@@ -1,6 +1,6 @@
 use crate::{BufferSnapshot, Node};
 use std::{
-    cell::{OnceCell, RefCell},
+    cell::{Cell, OnceCell, RefCell},
     collections::{BTreeMap, BTreeSet},
     ops::Range,
     path::{Component, Path, PathBuf},
@@ -214,11 +214,13 @@ impl Document {
         let recovered = (language == SymbolLanguage::Cpp)
             .then(|| cpp::recover_annotations(root, &document.text))
             .flatten();
-        document.visit(
-            recovered.as_ref().map_or(root, |tree| tree.root_node()),
-            0,
-            0,
-        );
+        let root = recovered.as_ref().map_or(root, |tree| tree.root_node());
+        let mut pending = vec![(root, 0, 0)];
+        while let Some((node, scope, depth)) = pending.pop() {
+            if depth <= 256 {
+                document.visit(node, scope, depth, &mut pending);
+            }
+        }
         document.occurrences.retain(|occurrence| {
             !document
                 .declaration_ranges
@@ -470,11 +472,16 @@ impl Document {
         self.text.get(node.byte_range()).unwrap_or_default()
     }
 
-    fn visit(&mut self, node: Node<'_>, scope: usize, depth: usize) {
-        if depth > 256 {
-            return;
-        }
-        if self.language == SymbolLanguage::ObjectiveC && self.visit_objc(node, scope, depth) {
+    fn visit<'tree>(
+        &mut self,
+        node: Node<'tree>,
+        scope: usize,
+        depth: usize,
+        pending: &mut Vec<(Node<'tree>, usize, usize)>,
+    ) {
+        if self.language == SymbolLanguage::ObjectiveC
+            && self.visit_objc(node, scope, depth, pending)
+        {
             return;
         }
         let node_kind = node.kind();
@@ -584,7 +591,11 @@ impl Document {
                     .unwrap_or(name);
                 let name_text = self.source(name).to_owned();
                 self.record_template_parameters(node, name);
-                self.add_symbol(name, kind, scope, String::new(), None, true, None);
+                let definition = !matches!(
+                    node_kind,
+                    "class_specifier" | "struct_specifier" | "union_specifier" | "enum_specifier"
+                ) || node.child_by_field_name("body").is_some();
+                self.add_symbol(name, kind, scope, String::new(), None, definition, None);
                 owner = qualify(&owner, &name_text);
                 for child in named_children(node).filter(|child| {
                     matches!(
@@ -952,9 +963,11 @@ impl Document {
                     }),
             });
         }
-        for child in named_children(node) {
-            self.visit(child, next_scope, depth + 1);
-        }
+        pending.extend(
+            named_children(node)
+                .rev()
+                .map(|child| (child, next_scope, depth + 1)),
+        );
     }
 
     fn variable_kind(&self, scope: usize) -> Kind {
@@ -1363,10 +1376,12 @@ pub struct Index<'a> {
     dependencies: Vec<Vec<usize>>,
     dependency_sets: Vec<OnceCell<BTreeSet<usize>>>,
     active_lookups: RefCell<Vec<(usize, Occurrence)>>,
+    conflicting_type: Cell<bool>,
 }
 
 #[derive(Debug, Default)]
 pub struct ResolutionDiagnostics {
+    pub conflicting_type: bool,
     pub declarations_named: usize,
     pub receiver_type: Option<String>,
     pub rejected: BTreeMap<&'static str, usize>,
@@ -1454,6 +1469,7 @@ impl<'a> Index<'a> {
         Self {
             documents,
             active_lookups: RefCell::default(),
+            conflicting_type: Cell::new(false),
             symbols_by_name,
             dependencies,
             dependency_sets: (0..files.len()).map(|_| OnceCell::new()).collect(),
@@ -1519,8 +1535,10 @@ impl<'a> Index<'a> {
         source: usize,
         occurrence: &Occurrence,
     ) -> (Vec<SymbolLocation>, ResolutionDiagnostics) {
+        self.conflicting_type.set(false);
         let mut diagnostics = ResolutionDiagnostics::default();
         let candidates = self.candidates(source, occurrence, false, Some(&mut diagnostics));
+        diagnostics.conflicting_type = self.conflicting_type.get();
         (self.resolve_candidates(candidates), diagnostics)
     }
 
@@ -1844,6 +1862,15 @@ impl<'a> Index<'a> {
                 },
             ) {
                 Some("argument_count_mismatch")
+            } else if document.language.is_c_family()
+                && symbol.kind == Kind::Variable
+                && !symbol.local
+                && document_index != source
+                && document.path.is_some()
+                && candidate_document.path.is_some()
+                && !self.dependencies_of(source).contains(&document_index)
+            {
+                Some("variable_outside_dependencies")
             } else if symbol.file_local
                 && document_index != source
                 && !self.dependencies_of(source).contains(&document_index)
@@ -2080,6 +2107,9 @@ impl<'a> Index<'a> {
                         && self.documents[other.document].symbols[other.symbol].type_name
                             != symbol.type_name)
             }) {
+                if symbol.kind == Kind::TypeAlias {
+                    self.conflicting_type.set(true);
+                }
                 return None;
             }
             let parameters = document.template_parameters.get(&symbol.range.start);
@@ -2244,7 +2274,7 @@ impl<'a> Index<'a> {
     }
 }
 
-fn named_children(node: Node<'_>) -> impl Iterator<Item = Node<'_>> {
+fn named_children(node: Node<'_>) -> impl DoubleEndedIterator<Item = Node<'_>> {
     (0..node.named_child_count()).filter_map(move |index| node.named_child(index as u32))
 }
 
