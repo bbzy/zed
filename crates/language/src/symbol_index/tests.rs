@@ -3,11 +3,21 @@ use crate::{HighlightSource, Language, LanguageConfig, with_parser};
 
 fn language(kind: SymbolLanguage) -> Language {
     let grammar = match kind {
+        SymbolLanguage::Rust => tree_sitter_rust::LANGUAGE.into(),
+        SymbolLanguage::Python => tree_sitter_python::LANGUAGE.into(),
+        SymbolLanguage::JavaScript | SymbolLanguage::Tsx => {
+            tree_sitter_typescript::LANGUAGE_TSX.into()
+        }
+        SymbolLanguage::TypeScript => tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into(),
         SymbolLanguage::Cpp => tree_sitter_cpp::LANGUAGE.into(),
-        SymbolLanguage::Java | SymbolLanguage::Kotlin | SymbolLanguage::ObjectiveC => {
+        SymbolLanguage::Java
+        | SymbolLanguage::Kotlin
+        | SymbolLanguage::ObjectiveC
+        | SymbolLanguage::CMake => {
             let name = match kind {
                 SymbolLanguage::Java => "java",
                 SymbolLanguage::Kotlin => "kotlin",
+                SymbolLanguage::CMake => "cmake",
                 _ => "objc",
             };
             let directory = std::env::var_os("ZED_SYMBOL_GRAMMAR_DIR")
@@ -23,13 +33,22 @@ fn language(kind: SymbolLanguage) -> Language {
             })
         }
     };
-    Language::new(
+    let language = Language::new(
         LanguageConfig {
             name: kind.name().into(),
             ..Default::default()
         },
         Some(grammar),
-    )
+    );
+    let outline = match kind {
+        SymbolLanguage::Python => include_str!("../../../grammars/src/python/outline.scm"),
+        SymbolLanguage::Rust => include_str!("../../../grammars/src/rust/outline.scm"),
+        SymbolLanguage::TypeScript => include_str!("../../../grammars/src/typescript/outline.scm"),
+        SymbolLanguage::JavaScript => include_str!("../../../grammars/src/javascript/outline.scm"),
+        SymbolLanguage::Tsx => include_str!("../../../grammars/src/tsx/outline.scm"),
+        _ => return language,
+    };
+    language.with_outline_query(outline).unwrap()
 }
 
 fn document(kind: SymbolLanguage, source: &str) -> Arc<Document> {
@@ -40,7 +59,12 @@ fn document(kind: SymbolLanguage, source: &str) -> Arc<Document> {
         "{}",
         tree.root_node().to_sexp()
     );
-    Arc::new(Document::extract(kind, source.into(), tree.root_node()))
+    Arc::new(Document::extract_with_grammar(
+        kind,
+        source.into(),
+        tree.root_node(),
+        language.grammar().unwrap(),
+    ))
 }
 
 fn resolved_symbols(documents: &[Arc<Document>], source: usize, offset: usize) -> Vec<&Symbol> {
@@ -1032,5 +1056,351 @@ fn cpp_call_results_macros_and_enumerators() {
         );
         assert_eq!(hits.len(), 1, "{use_site}");
         assert_eq!(hits[0].range.start, code.find(name).unwrap());
+    }
+}
+
+fn assert_last_reference(kind: SymbolLanguage, source: &str, name: &str) {
+    let docs = [document(kind, source)];
+    let targets = resolved_symbols(&docs, 0, source.rfind(name).unwrap());
+    assert_eq!(
+        targets.iter().map(|s| s.range.start).collect::<Vec<_>>(),
+        vec![source.find(name).unwrap()],
+        "{kind:?} {name}"
+    );
+}
+
+#[test]
+fn outline_language_lexical_definitions() {
+    for (lang, text, name) in [
+        (
+            SymbolLanguage::Rust,
+            "fn twice(input: i32) -> i32 { input + input }",
+            "input",
+        ),
+        (
+            SymbolLanguage::Python,
+            "def twice(value):\n    result = value + value\n    return result\n",
+            "result",
+        ),
+        (
+            SymbolLanguage::JavaScript,
+            "function twice(value) { const result = value + value; return result; }",
+            "result",
+        ),
+        (
+            SymbolLanguage::TypeScript,
+            "function twice(value: number): number { return value + value; }",
+            "value",
+        ),
+        (
+            SymbolLanguage::Tsx,
+            "function View(prop: string) { return <div>{prop}</div>; }",
+            "prop",
+        ),
+    ] {
+        assert_last_reference(lang, text, name);
+    }
+}
+
+#[test]
+#[ignore = "requires the CMake extension grammar"]
+fn cmake_navigation() {
+    assert_last_reference(
+        SymbolLanguage::CMake,
+        "function(MyAction)\nendfunction()\nMyAction()\n",
+        "MyAction",
+    );
+    assert_last_reference(
+        SymbolLanguage::CMake,
+        "set(OPTION_NAME example)\nmessage(\"${OPTION_NAME}\")\n",
+        "OPTION_NAME",
+    );
+}
+
+#[test]
+fn imported_definitions_follow_module_paths() {
+    for (kind, source_path, source, target_path, target) in [
+        (
+            SymbolLanguage::Python,
+            "pkg/main.py",
+            "from .tools import run as start\nstart()\n",
+            "pkg/tools.py",
+            "def run(): pass\n",
+        ),
+        (
+            SymbolLanguage::Rust,
+            "src/lib.rs",
+            "mod tools; use tools::run as start; fn main() { start(); }",
+            "src/tools.rs",
+            "pub fn run() {}",
+        ),
+        (
+            SymbolLanguage::JavaScript,
+            "src/main.js",
+            "import {run as start} from './tools'; start();",
+            "src/tools.js",
+            "export function run() {}",
+        ),
+        (
+            SymbolLanguage::TypeScript,
+            "src/main.ts",
+            "import {run as start} from './tools'; start();",
+            "src/tools.ts",
+            "export function run() {}",
+        ),
+    ] {
+        let mut docs = [
+            document(kind, source),
+            document(kind, target),
+            document(kind, target),
+        ];
+        for (d, path) in docs
+            .iter_mut()
+            .zip([source_path, target_path, "other/tools.rs"])
+        {
+            Arc::get_mut(d).unwrap().path = Some(format!("root/{path}"));
+        }
+        let location = docs[0]
+            .occurrence_at(source.rfind("start").unwrap())
+            .unwrap();
+        let resolved = Index::new(&docs).resolve(0, &location);
+        assert_eq!(resolved.len(), 1, "{kind:?} {resolved:?}");
+        assert_eq!(
+            (
+                resolved[0].document,
+                docs[1].symbols[resolved[0].symbol].range.start
+            ),
+            (1, target.find("run").unwrap())
+        );
+    }
+}
+
+#[test]
+#[ignore = "requires Java, Kotlin and Objective-C extension grammars"]
+fn extension_language_definition_positions() {
+    for (kind, source, declaration, usage) in [
+        (
+            SymbolLanguage::Java,
+            "class W { void run() {} } class C { void work(W[] items) { for (W item : items) { item.run(); } } }",
+            "item :",
+            "item.run",
+        ),
+        (
+            SymbolLanguage::Java,
+            "interface I {} class B { void run(){} } class C extends B implements I { void work(){ super.run(); } }",
+            "run(){}",
+            "run();",
+        ),
+        (
+            SymbolLanguage::Java,
+            "class V { void run(){} } class Factory { V make(){return null;} } class C { void work(Factory f){ f.make().run(); } }",
+            "run(){}",
+            "run();",
+        ),
+        (
+            SymbolLanguage::Kotlin,
+            "class W(val value: Int)\nfun use(w: W) = w.value",
+            "value: Int",
+            "value",
+        ),
+        (
+            SymbolLanguage::Kotlin,
+            "fun text(value: String) = \"hello ${value}\"",
+            "value: String",
+            "value",
+        ),
+        (
+            SymbolLanguage::ObjectiveC,
+            "@protocol P\n- (void)ping;\n@end\n@interface A : Base <P>\n@end\n@implementation A\n- (void)use { [self ping]; }\n@end",
+            "ping;",
+            "ping]",
+        ),
+        (
+            SymbolLanguage::ObjectiveC,
+            "@interface A\n+ (A *)make;\n- (void)run;\n- (void)use;\n@end\n@implementation A\n- (void)use { [[A make] run]; }\n@end",
+            "run;",
+            "run]",
+        ),
+    ] {
+        let docs = [document(kind, source)];
+        let offset = source.rfind(usage).unwrap();
+        let targets = docs[0]
+            .occurrence_at(offset)
+            .map(|occ| Index::new(&docs).resolve(0, &occ))
+            .unwrap_or_default();
+        let actual = targets
+            .iter()
+            .map(|l| docs[l.document].symbols[l.symbol].range.start)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            actual,
+            vec![source.find(declaration).unwrap()],
+            "{kind:?}: {source}"
+        );
+    }
+}
+
+#[test]
+fn module_navigation_requires_visible_imports() {
+    for (kind, path, source, target_path, target, query) in [
+        (
+            SymbolLanguage::Python,
+            "app/main.py",
+            "def inner():\n    from .tools import hidden\n    return hidden()\n\nhidden()\n",
+            "app/tools.py",
+            "def hidden(): pass\n",
+            "hidden",
+        ),
+        (
+            SymbolLanguage::JavaScript,
+            "app/main.js",
+            "import {hidden} from './tools'; hidden();",
+            "app/tools.js",
+            "function hidden() {}",
+            "hidden",
+        ),
+        (
+            SymbolLanguage::Rust,
+            "app/src/main.rs",
+            "use crate::tools::hidden; fn main() { hidden(); }",
+            "other/src/tools.rs",
+            "pub fn hidden() {}",
+            "hidden",
+        ),
+    ] {
+        let mut docs = [document(kind, source), document(kind, target)];
+        for (d, path) in docs.iter_mut().zip([path, target_path]) {
+            Arc::get_mut(d).unwrap().path = Some(format!("root/{path}"));
+        }
+        let occurrence = docs[0].occurrence_at(source.rfind(query).unwrap()).unwrap();
+        assert!(
+            Index::new(&docs).resolve(0, &occurrence).is_empty(),
+            "{kind:?} {source}"
+        );
+    }
+    assert_last_reference(
+        SymbolLanguage::Python,
+        "def read():\n    if True:\n        value = 1\n    return value\n",
+        "value",
+    );
+}
+
+#[test]
+fn module_receiver_navigation() {
+    for (kind, source, source_path, target, target_path) in [
+        (
+            SymbolLanguage::Rust,
+            "mod tools; fn main() { tools::run(); }",
+            "root/src/lib.rs",
+            "pub fn run() {}",
+            "root/src/tools.rs",
+        ),
+        (
+            SymbolLanguage::JavaScript,
+            "import * as tools from './tools'; tools.run();",
+            "root/src/app.js",
+            "export function run() {}",
+            "root/src/tools.ts",
+        ),
+        (
+            SymbolLanguage::Python,
+            "import tools as util\nutil.run()\n",
+            "root/app.py",
+            "def run(): pass\n",
+            "root/tools.py",
+        ),
+    ] {
+        let target_kind = if target_path.ends_with(".ts") {
+            SymbolLanguage::TypeScript
+        } else {
+            kind
+        };
+        let mut docs = [document(kind, source), document(target_kind, target)];
+        for (d, path) in docs.iter_mut().zip([source_path, target_path]) {
+            Arc::get_mut(d).unwrap().path = Some(path.into());
+        }
+        let occ = docs[0].occurrence_at(source.rfind("run").unwrap()).unwrap();
+        let targets = Index::new(&docs).resolve(0, &occ);
+        assert_eq!(targets.len(), 1, "{kind:?} {occ:?}");
+        assert_eq!(
+            (
+                targets[0].document,
+                docs[1].symbols[targets[0].symbol].range.start
+            ),
+            (1, target.find("run").unwrap())
+        );
+    }
+}
+
+#[test]
+#[ignore = "requires extension grammars"]
+fn jvm_import_definition_positions() {
+    let source = "package app\nimport lib.Widget as W\nfun use(w: W) = w.run()";
+    let target = "package lib; public class Widget { public void run() {} }";
+    let docs = [
+        document(SymbolLanguage::Kotlin, source),
+        document(SymbolLanguage::Java, target),
+    ];
+    for (offset, expected) in [
+        (source.find("Widget").unwrap(), "Widget"),
+        (source.find("as W").unwrap() + 3, "Widget"),
+        (source.rfind("run").unwrap(), "run"),
+    ] {
+        let occ = docs[0].occurrence_at(offset).unwrap();
+        let resolved = Index::new(&docs).resolve(0, &occ);
+        assert_eq!(resolved.len(), 1, "{occ:?}");
+        assert_eq!(
+            (
+                resolved[0].document,
+                docs[1].symbols[resolved[0].symbol].range.start
+            ),
+            (1, target.find(expected).unwrap())
+        );
+    }
+}
+
+#[test]
+#[ignore = "requires the Objective-C grammar"]
+fn objc_generic_argument_is_not_an_adopted_protocol() {
+    let src = "@interface Text\n- (int)length;\n@end\n@interface Box : Base <Text>\n@end\n@implementation Box\n- (void)use { [self length]; }\n@end";
+    let docs = [document(SymbolLanguage::ObjectiveC, src)];
+    let reference = docs[0].occurrence_at(src.rfind("length").unwrap()).unwrap();
+    assert!(Index::new(&docs).resolve(0, &reference).is_empty());
+}
+
+#[test]
+fn outline_block_and_module_visibility() {
+    let js = "{ let secret = 1; } secret;";
+    let docs = [document(SymbolLanguage::JavaScript, js)];
+    let use_site = docs[0].occurrence_at(js.rfind("secret").unwrap()).unwrap();
+    assert!(Index::new(&docs).resolve(0, &use_site).is_empty());
+    for (kind, source, target, source_path, target_path, expected) in [
+        (
+            SymbolLanguage::JavaScript,
+            "import {run} from './tools'; run();",
+            "function run() {} export {run};",
+            "root/main.js",
+            "root/tools.js",
+            1,
+        ),
+        (
+            SymbolLanguage::Rust,
+            "mod tools; use tools::run; fn main(){run();}",
+            "pub(self) fn run() {}",
+            "root/src/lib.rs",
+            "root/src/tools.rs",
+            0,
+        ),
+    ] {
+        let mut docs = [document(kind, source), document(kind, target)];
+        for (d, path) in docs.iter_mut().zip([source_path, target_path]) {
+            Arc::get_mut(d).unwrap().path = Some(path.into());
+        }
+        let occ = docs[0].occurrence_at(source.rfind("run").unwrap()).unwrap();
+        assert_eq!(
+            Index::new(&docs).resolve(0, &occ).len(),
+            expected,
+            "{kind:?}"
+        );
     }
 }

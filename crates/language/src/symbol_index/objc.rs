@@ -64,8 +64,25 @@ impl Document {
                     );
                 }
                 if let Some(base) = node.child_by_field_name("superclass") {
+                    self.superclasses
+                        .insert(owner.clone(), self.source(base).to_owned());
                     self.bases
                         .push((owner.clone(), self.source(base).to_owned()));
+                }
+                for list in named_children(node).filter(|child| {
+                    matches!(
+                        child.kind(),
+                        "parameterized_arguments" | "protocol_reference_list"
+                    )
+                }) {
+                    for argument in named_children(list) {
+                        let protocol = self.source(argument);
+                        if protocol.chars().all(|c| c.is_alphanumeric() || c == '_') {
+                            let edge = (owner.clone(), protocol.to_owned());
+                            self.objc_protocol_edges.insert(edge.clone());
+                            self.bases.push(edge);
+                        }
+                    }
                 }
                 inner = self.scopes.len();
                 self.scopes.push(Scope {
@@ -120,7 +137,7 @@ impl Document {
                 }
                 let receiver = node
                     .child_by_field_name("receiver")
-                    .map(|n| self.source(n).to_owned());
+                    .map(|n| self.receiver_reference(n));
                 let mut declaration = None;
                 if !message {
                     let ty = named_children(node)

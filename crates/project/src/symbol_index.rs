@@ -371,15 +371,6 @@ enum FileDocument {
     Disk(DiskDocument),
 }
 
-impl FileDocument {
-    fn language(&self) -> SymbolLanguage {
-        match self {
-            Self::Memory(document) => document.language,
-            Self::Disk(document) => document.language(),
-        }
-    }
-}
-
 struct ProjectIndex {
     files: Vec<IndexedFile>,
     source: usize,
@@ -1355,8 +1346,10 @@ impl LspStore {
                     document.completion_context(offset).is_some()
                 } else {
                     document.occurrence_at(offset).is_some()
-                        || (document.language == SymbolLanguage::Cpp
-                            && cpp_semantics::token(&document.text, offset).is_some()
+                        || (cpp_semantic_language(
+                            document.language,
+                            path.as_ref().and_then(|path| path.path.extension()),
+                        ) && cpp_semantics::token(&document.text, offset).is_some()
                             && !document
                                 .excluded
                                 .iter()
@@ -1713,6 +1706,7 @@ impl LspStore {
                             source_language,
                         )?,
                     };
+                    let source_kind = source_document.language;
                     let mut overlay_failed = false;
                     let mut files = vec![IndexedFile {
                         path: source_path.clone(),
@@ -1763,7 +1757,9 @@ impl LspStore {
                             Ok(document) => document,
                             Err(error) => {
                                 log::warn!("Indexing open buffer {path:?}: {error:#}");
-                                overlay_failed = true;
+                                overlay_failed |=
+                                    SymbolLanguage::for_name(language.name().as_ref())
+                                        .is_some_and(|kind| kind.compatible_with(source_kind));
                                 continue;
                             }
                         };
@@ -1789,7 +1785,6 @@ impl LspStore {
                             format_args!("indexed={} overlay_failed={overlay_failed}", files.len()),
                         );
                     }
-                    let source_kind = files[0].document.language();
                     anyhow::Ok(ProjectIndex {
                         files,
                         source: 0,
@@ -2423,12 +2418,12 @@ impl LspStore {
             let absolute = tree.absolutize(&path.path);
             (store.fs().is_some_and(|fs| !fs.is_fake())
                 && buffer.read(cx).language().is_some_and(|lang| {
-                    lang.name().as_ref() == "C++"
-                        || (lang.name().as_ref() == "Objective-C"
-                            && matches!(
-                                absolute.extension().and_then(|v| v.to_str()),
-                                Some("h" | "mm")
-                            ))
+                    SymbolLanguage::for_name(lang.name().as_ref()).is_some_and(|kind| {
+                        cpp_semantic_language(
+                            kind,
+                            absolute.extension().and_then(|ext| ext.to_str()),
+                        )
+                    })
                 }))
             .then(|| (absolute, tree.abs_path().to_path_buf()))
         });
@@ -3153,12 +3148,7 @@ async fn build_disk_index(
 ) -> Option<DiskIndex> {
     let mut supported = HashMap::default();
     let mut failed_grammars = HashSet::default();
-    for kind in [
-        SymbolLanguage::Cpp,
-        SymbolLanguage::Java,
-        SymbolLanguage::Kotlin,
-        SymbolLanguage::ObjectiveC,
-    ] {
+    for kind in SymbolLanguage::ALL {
         let name = kind.name();
         if languages.available_language_for_name(name).is_none() {
             continue;
@@ -3185,7 +3175,14 @@ async fn build_disk_index(
                 .as_ref()
                 .and_then(|path| std::fs::metadata(path).ok())
                 .and_then(|metadata| Some((metadata.len(), metadata.modified().ok()?)));
-            format!("{name:?}:{file:?}:{stamp:?}")
+            let outline = language
+                .grammar()
+                .and_then(|grammar| grammar.outline_config.as_ref())
+                .map(|outline| outline.source_hash);
+            format!(
+                "{name:?}:{file:?}:{stamp:?}:{outline:?}:{:?}",
+                language.config().matcher
+            )
         })
         .collect::<Vec<_>>();
     grammar_versions.sort();
@@ -3621,6 +3618,11 @@ fn index_snapshot(
     index_text(&snapshot.text(), language, path)
 }
 
+fn cpp_semantic_language(kind: SymbolLanguage, extension: Option<&str>) -> bool {
+    kind == SymbolLanguage::Cpp
+        || kind == SymbolLanguage::ObjectiveC && matches!(extension, Some("h" | "mm"))
+}
+
 fn index_text(
     text: &str,
     language: &Language,
@@ -3632,7 +3634,8 @@ fn index_text(
         .grammar()
         .context("No grammar for syntax symbols")?;
     let tree = language::HighlightSource::parse(text, grammar)?;
-    let mut document = Document::extract(language_kind, Arc::from(text), tree.root_node());
+    let mut document =
+        Document::extract_with_grammar(language_kind, Arc::from(text), tree.root_node(), grammar);
     document.path = index_path(path);
     Ok(Arc::new(document))
 }
