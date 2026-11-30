@@ -864,7 +864,9 @@ impl Document {
                         .child_by_field_name("argument")
                         .or_else(|| parent.child_by_field_name("object"))
                         .map(|receiver| {
-                            if self.language.is_c_family() {
+                            if self.language == SymbolLanguage::Cpp {
+                                cpp::receiver_path(self, receiver)
+                            } else if self.language.is_c_family() {
                                 self.source(receiver).trim().to_owned()
                             } else {
                                 normalize(self.source(receiver))
@@ -1642,8 +1644,14 @@ impl<'a> Index<'a> {
             } else {
                 (None, receiver.as_str(), false)
             };
+            let base_name = if document.language.is_c_family() {
+                name.trim_end_matches("[]")
+            } else {
+                name
+            };
+            let subscripts = (name.len() - base_name.len()) / 2;
             let reference = Occurrence {
-                name: name.to_owned(),
+                name: base_name.to_owned(),
                 receiver: prefix.map(str::to_owned),
                 arrow,
                 arity: None,
@@ -1677,6 +1685,7 @@ impl<'a> Index<'a> {
                     &symbol.type_name,
                     (document.language == SymbolLanguage::Cpp || occurrence.arrow)
                         .then_some(occurrence.arrow),
+                    subscripts,
                 );
             }
             (!document.language.is_c_family() && receiver.contains("::")).then(|| receiver.clone())
@@ -1864,7 +1873,7 @@ impl<'a> Index<'a> {
         occurrence: &Occurrence,
         type_name: &str,
     ) -> Option<String> {
-        self.resolve_member_type(source, occurrence, type_name, None)
+        self.resolve_member_type(source, occurrence, type_name, None, 0)
     }
 
     // Bind an unqualified type argument before switching from the use site to
@@ -1908,6 +1917,7 @@ impl<'a> Index<'a> {
         occurrence: &Occurrence,
         type_name: &str,
         mut arrow: Option<bool>,
+        mut subscripts: usize,
     ) -> Option<String> {
         let mut spelling = normalize(type_name);
         let mut occurrence = occurrence.clone();
@@ -1918,6 +1928,15 @@ impl<'a> Index<'a> {
             let text = spelling.trim_end_matches(['&', '?', ' ']);
             let (text, is_const) = cpp::unqualified(text);
             const_object |= is_const;
+            let mut text = text;
+            while subscripts > 0 {
+                let Some(element) = text.strip_suffix("[]").or_else(|| text.strip_suffix('*'))
+                else {
+                    break;
+                };
+                subscripts -= 1;
+                text = element.trim_end();
+            }
             let text = if let Some(pointee) = text.strip_suffix('*') {
                 if arrow == Some(false) || pointee.trim_end().ends_with('*') {
                     return None;
@@ -2000,12 +2019,17 @@ impl<'a> Index<'a> {
                 continue;
             }
             let owner = qualified(document, symbol);
-            if arrow != Some(true) {
+            if subscripts == 0 && arrow != Some(true) {
                 return Some(owner);
             }
             // The class declaration contains its operator declarations, including
             // methods with out-of-line definitions. Avoid loading unrelated files
-            // containing operator-> from the project archive.
+            // containing the same operator from the project archive.
+            let operator = if subscripts > 0 {
+                "operator[]"
+            } else {
+                "operator->"
+            };
             let mut operators = resolved
                 .iter()
                 .flat_map(|class| {
@@ -2014,7 +2038,7 @@ impl<'a> Index<'a> {
                         .iter()
                         .enumerate()
                         .filter(|(_, candidate)| {
-                            candidate.name == "operator->" && candidate.owner == owner
+                            candidate.name == operator && candidate.owner == owner
                         })
                         .map(|(symbol, _)| SymbolLocation {
                             document: class.document,
@@ -2059,6 +2083,7 @@ impl<'a> Index<'a> {
             }) {
                 return None;
             }
+            subscripts = subscripts.saturating_sub(1);
             spelling = substitute(&method_symbol.type_name)?;
             source = method.document;
             occurrence.scope = method_symbol.scope;
@@ -2166,9 +2191,12 @@ fn declarator_name(node: Node<'_>) -> Option<Node<'_>> {
             .child_by_field_name("declarator")
             .or_else(|| node.child_by_field_name("name"))
             .or_else(|| {
-                (node.kind() == "reference_declarator")
-                    .then(|| node.named_child(0))
-                    .flatten()
+                matches!(
+                    node.kind(),
+                    "reference_declarator" | "parenthesized_declarator"
+                )
+                .then(|| node.named_child(0))
+                .flatten()
             })?;
     }
     None
@@ -2180,7 +2208,11 @@ fn find_declarator<'tree>(node: Node<'tree>, kind: &str) -> Option<Node<'tree>> 
         if node.kind() == kind {
             return Some(node);
         }
-        node = node.child_by_field_name("declarator")?;
+        node = node.child_by_field_name("declarator").or_else(|| {
+            (node.kind() == "reference_declarator")
+                .then(|| node.named_child(0))
+                .flatten()
+        })?;
     }
     None
 }

@@ -2,10 +2,19 @@ use super::{Document, Node, declarator_name, named_children};
 
 pub(super) fn declared_type(mut name: String, mut declarator: Node<'_>) -> String {
     loop {
-        if declarator.kind() == "pointer_declarator" {
-            name.push('*');
+        match declarator.kind() {
+            "pointer_declarator" => name.push('*'),
+            "array_declarator" => name.push_str("[]"),
+            _ => {}
         }
-        let Some(inner) = declarator.child_by_field_name("declarator") else {
+        let Some(inner) = declarator.child_by_field_name("declarator").or_else(|| {
+            matches!(
+                declarator.kind(),
+                "reference_declarator" | "parenthesized_declarator"
+            )
+            .then(|| declarator.named_child(0))
+            .flatten()
+        }) else {
             return name;
         };
         declarator = inner;
@@ -28,6 +37,40 @@ pub(super) fn return_type(
         Some(declarator) => declared_type(name, declarator),
         None => name,
     }
+}
+
+// Keep the receiver path independent of identifiers and operators inside an index.
+pub(super) fn receiver_path(document: &Document, mut node: Node<'_>) -> String {
+    let mut suffixes = Vec::new();
+    while suffixes.len() < 32 {
+        match node.kind() {
+            "subscript_expression" => {
+                let Some(base) = node.child_by_field_name("argument") else {
+                    break;
+                };
+                suffixes.push("[]");
+                node = base;
+            }
+            "field_expression" => {
+                let (Some(base), Some(field), Some(operator)) = (
+                    node.child_by_field_name("argument"),
+                    node.child_by_field_name("field"),
+                    node.child_by_field_name("operator"),
+                ) else {
+                    break;
+                };
+                suffixes.push(document.source(field));
+                suffixes.push(document.source(operator));
+                node = base;
+            }
+            _ => break,
+        }
+    }
+    let mut path = document.source(node).trim().to_owned();
+    for suffix in suffixes.into_iter().rev() {
+        path.push_str(suffix);
+    }
+    path
 }
 
 pub(super) fn member_path(path: &str) -> (Option<&str>, &str, bool) {

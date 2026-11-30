@@ -957,3 +957,33 @@ fn cpp_member_in_header_matched_by_objective_c() {
     assert_eq!(targets[0].owner, "rci::Queue");
     assert_eq!(&docs[0].text[targets[0].range.clone()], "buffers");
 }
+
+#[test]
+fn cpp_subscript_member_uses_the_element_type() {
+    let source = r#"
+        struct Element { void reset(); };
+        struct Other { void reset(); };
+        struct Table { Element& operator[](int); };
+        typedef Element Slots[3];
+        struct Queue { Element elements[3]; int index; };
+        void run(Queue q, Element *p, Element *rows[3], Slots &slots, Table table, Other other, Element (&grid)[2][3]) {
+            q.elements[q.index].reset();
+            p[1].reset();
+            rows[0]->reset();
+            slots[1].reset();
+            grid[0][1].reset();
+            table[0].reset();
+            other[0].reset();
+        }
+    "#;
+    let docs = [document(SymbolLanguage::Cpp, source)];
+    for (offset, _) in source.match_indices("reset();").skip(2) {
+        let targets = resolved_symbols(&docs, 0, offset);
+        if source[..offset].ends_with("other[0].") {
+            assert!(targets.is_empty());
+        } else {
+            assert_eq!(targets.len(), 1, "{}", &source[..offset]);
+            assert_eq!(targets[0].range.start, source.find("reset();").unwrap());
+        }
+    }
+}
