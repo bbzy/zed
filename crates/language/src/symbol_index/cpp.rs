@@ -41,14 +41,30 @@ pub(super) fn return_type(
 
 // Keep the receiver path independent of identifiers and operators inside an index.
 pub(super) fn receiver_path(document: &Document, mut node: Node<'_>) -> String {
-    let mut suffixes = Vec::new();
+    let mut suffixes: Vec<std::borrow::Cow<str>> = Vec::new();
     while suffixes.len() < 32 {
         match node.kind() {
+            "parenthesized_expression" if node.named_child_count() == 1 => {
+                node = node.named_child(0).unwrap();
+            }
+            "call_expression" => {
+                let (Some(function), Some(args)) = (
+                    node.child_by_field_name("function"),
+                    node.child_by_field_name("arguments"),
+                ) else {
+                    break;
+                };
+                let arity = named_children(args)
+                    .filter(|child| child.kind() != "comment")
+                    .count();
+                suffixes.push(format!("#{arity}").into());
+                node = function;
+            }
             "subscript_expression" => {
                 let Some(base) = node.child_by_field_name("argument") else {
                     break;
                 };
-                suffixes.push("[]");
+                suffixes.push("[]".into());
                 node = base;
             }
             "field_expression" => {
@@ -59,8 +75,8 @@ pub(super) fn receiver_path(document: &Document, mut node: Node<'_>) -> String {
                 ) else {
                     break;
                 };
-                suffixes.push(document.source(field));
-                suffixes.push(document.source(operator));
+                suffixes.push(document.source(field).into());
+                suffixes.push(document.source(operator).into());
                 node = base;
             }
             _ => break,
@@ -68,7 +84,7 @@ pub(super) fn receiver_path(document: &Document, mut node: Node<'_>) -> String {
     }
     let mut path = document.source(node).trim().to_owned();
     for suffix in suffixes.into_iter().rev() {
-        path.push_str(suffix);
+        path.push_str(&suffix);
     }
     path
 }

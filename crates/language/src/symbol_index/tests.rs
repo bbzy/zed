@@ -987,3 +987,50 @@ fn cpp_subscript_member_uses_the_element_type() {
         }
     }
 }
+
+#[test]
+fn cpp_call_results_macros_and_enumerators() {
+    let code = r#"
+        #define FLAG 7
+        namespace n {
+            enum class State { Done };
+            enum Status { Ready };
+            struct Item { void go(); };
+            struct Other { void go(); };
+            Item* make(int);
+            Other make();
+            struct Source { Item& get(); };
+            void use(Source src) {
+                make(FLAG)->go(); make().go(); (src.get()).go();
+                auto s = State::Done; auto t = Ready; auto u = Status::Ready;
+            }
+        }
+    "#;
+    let docs = [document(SymbolLanguage::Cpp, code)];
+    for (prefix, target) in [
+        ("make(FLAG)->", "Item { void go"),
+        ("make().", "Other { void go"),
+        ("(src.get()).", "Item { void go"),
+    ] {
+        let hits = resolved_symbols(&docs, 0, code.find(prefix).unwrap() + prefix.len());
+        assert_eq!(hits.len(), 1, "{prefix}");
+        assert_eq!(
+            hits[0].range.start,
+            code.find(target).unwrap() + target.len() - 2
+        );
+    }
+    for (use_site, name) in [
+        ("make(FLAG", "FLAG"),
+        ("State::Done", "Done"),
+        ("= Ready", "Ready"),
+        ("Status::Ready", "Ready"),
+    ] {
+        let hits = resolved_symbols(
+            &docs,
+            0,
+            code.find(use_site).unwrap() + use_site.find(name).unwrap(),
+        );
+        assert_eq!(hits.len(), 1, "{use_site}");
+        assert_eq!(hits[0].range.start, code.find(name).unwrap());
+    }
+}

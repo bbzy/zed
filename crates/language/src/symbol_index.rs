@@ -1,6 +1,6 @@
 use crate::{BufferSnapshot, Node};
 use std::{
-    cell::OnceCell,
+    cell::{OnceCell, RefCell},
     collections::{BTreeMap, BTreeSet},
     ops::Range,
     path::{Component, Path, PathBuf},
@@ -64,6 +64,9 @@ pub enum Kind {
     Field,
     Variable,
     Parameter,
+    EnumMember,
+    UnscopedEnumMember,
+    Macro,
 }
 
 impl Kind {
@@ -84,6 +87,8 @@ impl Kind {
             Self::Class | Self::TypeAlias => lsp::CompletionItemKind::CLASS,
             Self::Interface => lsp::CompletionItemKind::INTERFACE,
             Self::Enum => lsp::CompletionItemKind::ENUM,
+            Self::EnumMember | Self::UnscopedEnumMember => lsp::CompletionItemKind::ENUM_MEMBER,
+            Self::Macro => lsp::CompletionItemKind::CONSTANT,
             Self::Function => lsp::CompletionItemKind::FUNCTION,
             Self::Method => lsp::CompletionItemKind::METHOD,
             Self::Field => lsp::CompletionItemKind::FIELD,
@@ -110,7 +115,7 @@ pub struct Symbol {
     pub file_local: bool,
 }
 
-#[derive(Clone, Debug, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
 pub struct Occurrence {
     pub name: String,
     pub range: Range<usize>,
@@ -473,6 +478,34 @@ impl Document {
             return;
         }
         let node_kind = node.kind();
+        if self.language.is_c_family()
+            && matches!(node_kind, "preproc_def" | "preproc_function_def")
+            && let Some(name) = node.child_by_field_name("name")
+        {
+            self.add_symbol(name, Kind::Macro, 0, String::new(), None, true, None);
+        }
+        if node_kind == "enumerator"
+            && let Some(name) = node.child_by_field_name("name")
+            && let Some(enumeration) = node.parent().and_then(|list| list.parent())
+        {
+            let scoped = enumeration
+                .children(&mut enumeration.walk())
+                .any(|child| matches!(child.kind(), "class" | "struct"));
+            let kind = if scoped {
+                Kind::EnumMember
+            } else {
+                Kind::UnscopedEnumMember
+            };
+            self.add_symbol(
+                name,
+                kind,
+                scope,
+                self.scopes[scope].owner.clone(),
+                None,
+                true,
+                None,
+            );
+        }
         if node_kind == "preproc_include" {
             if let Some(path) = node.child_by_field_name("path") {
                 self.includes
@@ -688,7 +721,7 @@ impl Document {
                 if let Some(extension) = extension {
                     owner = extension;
                 }
-                let type_name = if name.kind() == "operator_name" {
+                let type_name = if self.language.is_c_family() {
                     cpp::return_type(self, node, declarator)
                 } else {
                     self.type_for(node)
@@ -1169,6 +1202,8 @@ impl Document {
                     | "parameter_declaration"
                     | "formal_parameter"
                     | "parameter"
+                    | "preproc_def"
+                    | "preproc_function_def"
             ) {
                 break;
             }
@@ -1232,10 +1267,11 @@ impl Document {
             is_static: declaration_text
                 .split_whitespace()
                 .any(|word| word == "static"),
-            file_local: (self.language == SymbolLanguage::Kotlin
-                && private
-                && self.scopes[scope].owner.is_empty()
-                && !self.scopes[scope].callable)
+            file_local: kind == Kind::Macro
+                || (self.language == SymbolLanguage::Kotlin
+                    && private
+                    && self.scopes[scope].owner.is_empty()
+                    && !self.scopes[scope].callable)
                 || (self.language.is_c_family()
                     && (anonymous_namespace
                         || (!matches!(kind, Kind::Field | Kind::Method)
@@ -1326,6 +1362,7 @@ pub struct Index<'a> {
     symbols_by_name: BTreeMap<&'a str, Vec<SymbolLocation>>,
     dependencies: Vec<Vec<usize>>,
     dependency_sets: Vec<OnceCell<BTreeSet<usize>>>,
+    active_lookups: RefCell<Vec<(usize, Occurrence)>>,
 }
 
 #[derive(Debug, Default)]
@@ -1416,6 +1453,7 @@ impl<'a> Index<'a> {
         }
         Self {
             documents,
+            active_lookups: RefCell::default(),
             symbols_by_name,
             dependencies,
             dependency_sets: (0..files.len()).map(|_| OnceCell::new()).collect(),
@@ -1459,6 +1497,20 @@ impl<'a> Index<'a> {
     }
 
     pub fn resolve(&self, source: usize, occurrence: &Occurrence) -> Vec<SymbolLocation> {
+        // Looking up a base, alias or return type can lead back to the same lookup.
+        let mut active = self.active_lookups.borrow_mut();
+        if active.len() >= 32
+            || active
+                .iter()
+                .any(|(file, query)| *file == source && query == occurrence)
+        {
+            return Vec::new();
+        }
+        active.push((source, occurrence.clone()));
+        drop(active);
+        let _pop = util::defer(|| {
+            self.active_lookups.borrow_mut().pop();
+        });
         self.resolve_candidates(self.candidates(source, occurrence, false, None))
     }
 
@@ -1541,7 +1593,8 @@ impl<'a> Index<'a> {
         let right_document = &self.documents[right.document];
         let left_symbol = &left_document.symbols[left.symbol];
         let right_symbol = &right_document.symbols[right.symbol];
-        !left_symbol.local
+        left_symbol.kind != Kind::Macro
+            && !left_symbol.local
             && !right_symbol.local
             && ((!left_symbol.file_local && !right_symbol.file_local)
                 || left.document == right.document)
@@ -1650,11 +1703,17 @@ impl<'a> Index<'a> {
                 name
             };
             let subscripts = (name.len() - base_name.len()) / 2;
+            let (base_name, call_arity) = base_name
+                .rsplit_once('#')
+                .and_then(|(function, count)| Some((function, count.parse::<usize>().ok()?)))
+                .map_or((base_name, None), |(function, count)| {
+                    (function, Some(count))
+                });
             let reference = Occurrence {
                 name: base_name.to_owned(),
                 receiver: prefix.map(str::to_owned),
                 arrow,
-                arity: None,
+                arity: call_arity,
                 type_position: false,
                 ..occurrence.clone()
             };
@@ -1668,8 +1727,16 @@ impl<'a> Index<'a> {
                 if document.language == SymbolLanguage::ObjectiveC {
                     objc_class_message = Some(symbol.kind.is_type());
                 }
+                if call_arity.is_some() && !symbol.kind.is_callable() && !symbol.kind.is_type() {
+                    return None;
+                }
                 if symbol.kind == Kind::TypeAlias {
-                    return self.resolve_type(source, &reference, receiver);
+                    let spelling = if call_arity.is_some() {
+                        receiver.split_once('#')?.0
+                    } else {
+                        receiver
+                    };
+                    return self.resolve_type(source, &reference, spelling);
                 }
                 if symbol.kind.is_type() || symbol.kind == Kind::Namespace {
                     return Some(qualified(&self.documents[first.document], symbol));
@@ -1756,7 +1823,15 @@ impl<'a> Index<'a> {
                 || (!completion && name != occurrence.name && symbol.name != occurrence.name)
             {
                 Some("name_mismatch")
-            } else if occurrence.type_position && !symbol.kind.is_type() {
+            } else if symbol.kind == Kind::Macro
+                && (receiver.is_some()
+                    || (document_index == source && symbol.range.start > occurrence.range.start))
+            {
+                Some("macro_not_visible")
+            } else if occurrence.type_position
+                && !symbol.kind.is_type()
+                && symbol.kind != Kind::Macro
+            {
                 Some("not_a_type")
             } else if matches!(symbol.method_qualifiers.as_str(), "+" | "-")
                 && objc_class_message
@@ -1797,6 +1872,11 @@ impl<'a> Index<'a> {
                 reject("extension_not_imported");
                 continue;
             }
+            // Unscoped enumerators are also visible in the enum's enclosing scope.
+            let injected_owner = (symbol.kind == Kind::UnscopedEnumMember)
+                .then(|| candidate_document.scopes[symbol.scope].parent)
+                .flatten()
+                .map(|scope| candidate_document.scopes[scope].owner.as_str());
             let rank = if symbol.local {
                 if document_index != source || symbol.range.start > occurrence.range.start {
                     reject("local_outside_file_or_before_declaration");
@@ -1812,9 +1892,10 @@ impl<'a> Index<'a> {
                 }
                 distance
             } else if let Some(receiver) = &receiver {
-                if receiver.is_empty() && !symbol.owner.is_empty()
-                    || !receiver.is_empty()
-                        && !self.owner_matches(source, receiver, document_index, &symbol.owner)
+                if injected_owner != Some(receiver.as_str())
+                    && (receiver.is_empty() && !symbol.owner.is_empty()
+                        || !receiver.is_empty()
+                            && !self.owner_matches(source, receiver, document_index, &symbol.owner))
                 {
                     reject("receiver_owner_mismatch");
                     continue;
@@ -1825,6 +1906,13 @@ impl<'a> Index<'a> {
                     110
                 }
             } else if !symbol.owner.is_empty()
+                && !injected_owner.is_some_and(|enclosing| {
+                    enclosing.is_empty()
+                        || owner == enclosing
+                        || owner
+                            .strip_prefix(enclosing)
+                            .is_some_and(|tail| tail.starts_with("::"))
+                })
                 && !imported_member
                 && !self.owner_matches(
                     source,
