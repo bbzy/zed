@@ -2,38 +2,30 @@ use super::*;
 use crate::{HighlightSource, Language, LanguageConfig, with_parser};
 
 fn language(kind: SymbolLanguage) -> Language {
-    let (name, grammar) = match kind {
-        SymbolLanguage::Cpp => ("C++", tree_sitter_cpp::LANGUAGE.into()),
-        SymbolLanguage::Java | SymbolLanguage::Kotlin => {
-            let name = if kind == SymbolLanguage::Java {
-                "java"
-            } else {
-                "kotlin"
+    let grammar = match kind {
+        SymbolLanguage::Cpp => tree_sitter_cpp::LANGUAGE.into(),
+        SymbolLanguage::Java | SymbolLanguage::Kotlin | SymbolLanguage::ObjectiveC => {
+            let name = match kind {
+                SymbolLanguage::Java => "java",
+                SymbolLanguage::Kotlin => "kotlin",
+                _ => "objc",
             };
             let directory = std::env::var_os("ZED_SYMBOL_GRAMMAR_DIR")
-                .expect("Set ZED_SYMBOL_GRAMMAR_DIR to a directory containing java.wasm and kotlin.wasm from the Zed language extensions");
+                .expect("Set ZED_SYMBOL_GRAMMAR_DIR to a directory containing java.wasm, kotlin.wasm and objc.wasm from the Zed language extensions");
             let bytes =
                 std::fs::read(std::path::PathBuf::from(directory).join(format!("{name}.wasm")))
                     .unwrap();
-            let grammar = with_parser(|parser| {
+            with_parser(|parser| {
                 let mut store = parser.take_wasm_store().unwrap();
                 let grammar = store.load_language(name, &bytes).unwrap();
                 parser.set_wasm_store(store).unwrap();
                 grammar
-            });
-            (
-                if kind == SymbolLanguage::Java {
-                    "Java"
-                } else {
-                    "Kotlin"
-                },
-                grammar,
-            )
+            })
         }
     };
     Language::new(
         LanguageConfig {
-            name: name.into(),
+            name: kind.name().into(),
             ..Default::default()
         },
         Some(grammar),
@@ -887,4 +879,81 @@ fn cpp_static_alias_uses_the_calling_documents_scope() {
         ),
     ];
     assert_eq!(resolved_names(&docs, 1, "run()"), ["V:run:Method"]);
+}
+
+#[test]
+#[ignore = "Requires ZED_SYMBOL_GRAMMAR_DIR with the Objective-C extension grammar"]
+fn objective_c_selectors_properties_and_locals() {
+    let docs = [
+        document(
+            SymbolLanguage::ObjectiveC,
+            "@interface Item\n@property int count;\n- (int)add:(int)x to:(int)y;\n- (int)add:(int)x from:(int)y;\n+ (void)run;\n- (void)run;\n@end",
+        ),
+        document(
+            SymbolLanguage::ObjectiveC,
+            "@implementation Item\n- (int)add:(int)x to:(int)y { return x+y; }\n- (void)use:(Item *)other { [other add:1 to:2]; [Item run]; [self run]; other.count; }\n@end",
+        ),
+    ];
+    let src = &docs[1].text;
+    for (offset, name, count) in [
+        (src.find("add:1").unwrap(), "add:to:", 2),
+        (src.find("to:2").unwrap(), "add:to:", 2),
+        (src.find("count;").unwrap(), "count", 1),
+        (src.find("x+y").unwrap(), "x", 1),
+    ] {
+        let targets = resolved_symbols(&docs, 1, offset);
+        assert_eq!(targets.len(), count, "{name}: {targets:?}");
+        assert!(targets.iter().all(|symbol| symbol.name == name));
+    }
+    for (send, sign) in [("[Item run]", "+"), ("[self run]", "-")] {
+        let results = resolved_symbols(
+            &docs,
+            1,
+            src.find(send).unwrap() + send.find("run").unwrap(),
+        );
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].method_qualifiers, sign);
+    }
+}
+
+#[test]
+#[ignore = "Requires ZED_SYMBOL_GRAMMAR_DIR with the Objective-C extension grammar"]
+fn objective_c_category_and_super_in_separate_header() {
+    let docs = [
+        document(
+            SymbolLanguage::ObjectiveC,
+            "@interface Base\n- (void)run;\n@end\n@interface Child : Base\n- (void)run;\n@end",
+        ),
+        document(
+            SymbolLanguage::ObjectiveC,
+            "@implementation Child (Extra)\n- (void)test { [super run]; }\n@end",
+        ),
+    ];
+    let offset = docs[1].text.find("run]").unwrap();
+    let targets = resolved_symbols(&docs, 1, offset);
+    assert_eq!(targets.len(), 1);
+    assert_eq!(targets[0].owner, "Base");
+}
+
+#[test]
+#[ignore = "Requires ZED_SYMBOL_GRAMMAR_DIR with the Objective-C extension grammar"]
+fn cpp_member_in_header_matched_by_objective_c() {
+    let header = "namespace rci { class Queue { int buffers; }; }";
+    let objc = language(SymbolLanguage::ObjectiveC);
+    let parsed = HighlightSource::parse(header, objc.grammar().unwrap()).unwrap();
+    let docs = [
+        Arc::new(Document::extract(
+            SymbolLanguage::ObjectiveC,
+            header.into(),
+            parsed.root_node(),
+        )),
+        document(
+            SymbolLanguage::Cpp,
+            "namespace rci { int Queue::size() { return buffers; } }",
+        ),
+    ];
+    let targets = resolved_symbols(&docs, 1, docs[1].text.find("buffers").unwrap());
+    assert_eq!(targets.len(), 1);
+    assert_eq!(targets[0].owner, "rci::Queue");
+    assert_eq!(&docs[0].text[targets[0].range.clone()], "buffers");
 }

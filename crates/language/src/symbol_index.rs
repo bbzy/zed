@@ -11,6 +11,7 @@ use std::{
 mod tests;
 
 mod cpp;
+mod objc;
 
 #[derive(
     Clone, Copy, Debug, PartialEq, Eq, Hash, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize,
@@ -19,14 +20,24 @@ pub enum SymbolLanguage {
     Cpp,
     Java,
     Kotlin,
+    ObjectiveC,
 }
 
 impl SymbolLanguage {
+    fn is_c_family(self) -> bool {
+        matches!(self, Self::Cpp | Self::ObjectiveC)
+    }
+
+    pub fn compatible_with(self, other: Self) -> bool {
+        self == other || self.is_c_family() && other.is_c_family()
+    }
+
     pub fn name(self) -> &'static str {
         match self {
             Self::Cpp => "C++",
             Self::Java => "Java",
             Self::Kotlin => "Kotlin",
+            Self::ObjectiveC => "Objective-C",
         }
     }
 
@@ -35,6 +46,7 @@ impl SymbolLanguage {
             "C++" => Some(Self::Cpp),
             "Java" => Some(Self::Java),
             "Kotlin" => Some(Self::Kotlin),
+            "Objective-C" => Some(Self::ObjectiveC),
             _ => None,
         }
     }
@@ -166,6 +178,13 @@ impl BufferSnapshot {
 
 impl Document {
     pub fn extract(language: SymbolLanguage, text: Arc<str>, root: Node<'_>) -> Self {
+        if language == SymbolLanguage::ObjectiveC
+            && let Some(tree) = objc::cpp_tree(root, &text)
+        {
+            let mut document = Self::extract(SymbolLanguage::Cpp, text, tree.root_node());
+            document.language = language;
+            return document;
+        }
         let mut document = Self {
             language,
             symbols: Vec::new(),
@@ -375,7 +394,7 @@ impl Document {
                 })
                 .last()
                 .map(|(index, _)| {
-                    if self.language == SymbolLanguage::Cpp {
+                    if self.language.is_c_family() {
                         before[index..].to_owned()
                     } else {
                         normalize(&before[index..])
@@ -383,7 +402,7 @@ impl Document {
                 });
             match receiver {
                 _ if separator == "::"
-                    && self.language == SymbolLanguage::Cpp
+                    && self.language.is_c_family()
                     && receiver.as_deref().is_none_or(|receiver| {
                         matches!(
                             receiver,
@@ -448,6 +467,9 @@ impl Document {
 
     fn visit(&mut self, node: Node<'_>, scope: usize, depth: usize) {
         if depth > 256 {
+            return;
+        }
+        if self.language == SymbolLanguage::ObjectiveC && self.visit_objc(node, scope, depth) {
             return;
         }
         let node_kind = node.kind();
@@ -616,7 +638,7 @@ impl Document {
                         self.parameter_signature(parameter)
                     })
                     .collect();
-                if self.language == SymbolLanguage::Cpp && parameter_types.as_slice() == ["void"] {
+                if self.language.is_c_family() && parameter_types.as_slice() == ["void"] {
                     parameter_types.clear();
                     minimum_arity = 0;
                 }
@@ -644,7 +666,7 @@ impl Document {
                             .map(|(owner, _)| normalize(owner))
                     });
                 if let Some(explicit_owner) = explicit_owner {
-                    owner = if self.language == SymbolLanguage::Cpp
+                    owner = if self.language.is_c_family()
                         && !owner.is_empty()
                         && !explicit_owner.starts_with("::")
                         && !explicit_owner.starts_with(&format!("{owner}::"))
@@ -672,7 +694,7 @@ impl Document {
                     self.type_for(node)
                 };
                 let mut method_qualifiers = String::new();
-                if self.language == SymbolLanguage::Cpp
+                if self.language.is_c_family()
                     && let Some(declarator) = declarator
                 {
                     for qualifier in ["const", "volatile", "&", "&&"] {
@@ -738,13 +760,13 @@ impl Document {
                         let mut type_name = self.type_for(parent);
                         if type_name.is_empty() {
                             type_name = self.type_for(node);
-                        } else if self.language == SymbolLanguage::Cpp {
+                        } else if self.language.is_c_family() {
                             type_name = cpp::declared_type(type_name, node);
                         }
                         self.add_symbol(name, kind, scope, type_name, None, true, None);
                     }
                 }
-                "declaration" | "field_declaration" if self.language == SymbolLanguage::Cpp => {
+                "declaration" | "field_declaration" if self.language.is_c_family() => {
                     for declarator in (0..node.named_child_count())
                         .filter(|index| {
                             node.field_name_for_named_child(*index as u32) == Some("declarator")
@@ -772,7 +794,7 @@ impl Document {
                         .or_else(|| name_node(node))
                     {
                         let type_name = self.type_for(node);
-                        let type_name = if self.language == SymbolLanguage::Cpp
+                        let type_name = if self.language.is_c_family()
                             && let Some(declarator) = node.child_by_field_name("declarator")
                         {
                             cpp::declared_type(type_name, declarator)
@@ -842,7 +864,7 @@ impl Document {
                         .child_by_field_name("argument")
                         .or_else(|| parent.child_by_field_name("object"))
                         .map(|receiver| {
-                            if self.language == SymbolLanguage::Cpp {
+                            if self.language.is_c_family() {
                                 self.source(receiver).trim().to_owned()
                             } else {
                                 normalize(self.source(receiver))
@@ -970,7 +992,7 @@ impl Document {
                 type_node
             };
             let mut type_name = normalize(self.source(type_node));
-            if self.language == SymbolLanguage::Cpp
+            if self.language.is_c_family()
                 && type_name != "auto"
                 && named_children(node)
                     .any(|child| child.kind() == "type_qualifier" && self.source(child) == "const")
@@ -1021,7 +1043,7 @@ impl Document {
     }
 
     fn parameter_signature(&self, parameter: Node<'_>) -> String {
-        if self.language != SymbolLanguage::Cpp {
+        if !self.language.is_c_family() {
             return self.type_for(parameter);
         }
 
@@ -1170,7 +1192,7 @@ impl Document {
         let mut private = declaration_text
             .split_whitespace()
             .any(|word| word == "private");
-        if self.language == SymbolLanguage::Cpp
+        if self.language.is_c_family()
             && declaration
                 .parent()
                 .is_some_and(|parent| parent.kind() == "field_declaration_list")
@@ -1212,7 +1234,7 @@ impl Document {
                 && private
                 && self.scopes[scope].owner.is_empty()
                 && !self.scopes[scope].callable)
-                || (self.language == SymbolLanguage::Cpp
+                || (self.language.is_c_family()
                     && (anonymous_namespace
                         || (!matches!(kind, Kind::Field | Kind::Method)
                             && declaration_text
@@ -1521,7 +1543,9 @@ impl<'a> Index<'a> {
             && !right_symbol.local
             && ((!left_symbol.file_local && !right_symbol.file_local)
                 || left.document == right.document)
-            && left_document.language == right_document.language
+            && left_document
+                .language
+                .compatible_with(right_document.language)
             && left_document.package == right_document.package
             && left_symbol.owner == right_symbol.owner
             && left_symbol.name == right_symbol.name
@@ -1555,8 +1579,9 @@ impl<'a> Index<'a> {
         }
 
         let owner = &document.scopes[occurrence.scope].owner;
+        let mut objc_class_message = None;
         let receiver = occurrence.receiver.as_ref().and_then(|receiver| {
-            if document.language == SymbolLanguage::Cpp {
+            if document.language.is_c_family() {
                 if receiver == "::" {
                     return Some(String::new());
                 }
@@ -1569,8 +1594,37 @@ impl<'a> Index<'a> {
                     return None;
                 }
             }
+            if document.language == SymbolLanguage::ObjectiveC
+                && matches!(receiver.as_str(), "self" | "super")
+            {
+                let mut scope = Some(occurrence.scope);
+                while let Some(index) = scope {
+                    let enclosing = &document.scopes[index];
+                    if enclosing.callable
+                        && let Some(sign @ (b'+' | b'-')) =
+                            document.text.as_bytes().get(enclosing.range.start)
+                    {
+                        objc_class_message = Some(*sign == b'+');
+                        break;
+                    }
+                    scope = enclosing.parent;
+                }
+            }
             if receiver == "this" || receiver == "self" {
                 return Some(qualify(&normalize(&document.package), owner));
+            }
+            if receiver == "super" && document.language == SymbolLanguage::ObjectiveC {
+                // The superclass is usually named in the imported interface, not
+                // the implementation containing the message.
+                let mut bases = self
+                    .files
+                    .iter()
+                    .filter(|file| file.language == SymbolLanguage::ObjectiveC)
+                    .flat_map(|file| file.bases)
+                    .filter(|(derived, _)| derived == owner)
+                    .map(|(_, base)| base.as_str());
+                let base = bases.next()?;
+                return bases.all(|other| other == base).then(|| base.to_owned());
             }
             if receiver == "super" {
                 let bases: Vec<_> = document
@@ -1583,7 +1637,7 @@ impl<'a> Index<'a> {
                 }
                 return self.resolve_type(source, occurrence, &bases[0].1);
             }
-            let (prefix, name, arrow) = if document.language == SymbolLanguage::Cpp {
+            let (prefix, name, arrow) = if document.language.is_c_family() {
                 cpp::member_path(receiver)
             } else {
                 (None, receiver.as_str(), false)
@@ -1603,6 +1657,9 @@ impl<'a> Index<'a> {
                     .all(|other| self.same_symbol(*first, *other))
             }) {
                 let symbol = &self.documents[first.document].symbols[first.symbol];
+                if document.language == SymbolLanguage::ObjectiveC {
+                    objc_class_message = Some(symbol.kind.is_type());
+                }
                 if symbol.kind == Kind::TypeAlias {
                     return self.resolve_type(source, &reference, receiver);
                 }
@@ -1618,11 +1675,11 @@ impl<'a> Index<'a> {
                     first.document,
                     &declaration,
                     &symbol.type_name,
-                    (document.language == SymbolLanguage::Cpp).then_some(occurrence.arrow),
+                    (document.language == SymbolLanguage::Cpp || occurrence.arrow)
+                        .then_some(occurrence.arrow),
                 );
             }
-            (document.language != SymbolLanguage::Cpp && receiver.contains("::"))
-                .then(|| receiver.clone())
+            (!document.language.is_c_family() && receiver.contains("::")).then(|| receiver.clone())
         });
         if let Some(diagnostics) = diagnostics.as_deref_mut() {
             diagnostics.receiver_type = receiver.clone();
@@ -1663,7 +1720,10 @@ impl<'a> Index<'a> {
             let symbol_index = location.symbol;
             let candidate_document = &self.documents[document_index];
             let symbol = &candidate_document.symbols[symbol_index];
-            if candidate_document.language != document.language {
+            if !candidate_document
+                .language
+                .compatible_with(document.language)
+            {
                 reject("different_language");
                 continue;
             }
@@ -1674,7 +1734,7 @@ impl<'a> Index<'a> {
                     !import.wildcard && import.path == qualified(candidate_document, symbol)
                 })
                 .map(|import| import.alias.as_str());
-            let imported_member = (document.language == SymbolLanguage::Cpp
+            let imported_member = (document.language.is_c_family()
                 || (document.language == SymbolLanguage::Java && symbol.is_static))
                 && document.imports.iter().any(|import| {
                     import.path == qualified(candidate_document, symbol)
@@ -1689,6 +1749,11 @@ impl<'a> Index<'a> {
                 Some("name_mismatch")
             } else if occurrence.type_position && !symbol.kind.is_type() {
                 Some("not_a_type")
+            } else if matches!(symbol.method_qualifiers.as_str(), "+" | "-")
+                && objc_class_message
+                    .is_some_and(|class| class != (symbol.method_qualifiers == "+"))
+            {
+                Some("objc_method_kind_mismatch")
             } else if occurrence.arity.zip(symbol.arity).is_some_and(
                 |(arity, (minimum, maximum))| {
                     arity < minimum || maximum.is_some_and(|maximum| arity > maximum)
@@ -1766,7 +1831,7 @@ impl<'a> Index<'a> {
                 100
             } else if document_index == source {
                 200
-            } else if document.language == SymbolLanguage::Cpp
+            } else if document.language.is_c_family()
                 && self.dependencies_of(source).contains(&document_index)
             {
                 250
@@ -1869,20 +1934,21 @@ impl<'a> Index<'a> {
                 arity: None,
                 ..occurrence.clone()
             };
-            if self.documents[source].language == SymbolLanguage::Cpp
+            if self.documents[source].language.is_c_family()
                 && let Some((owner, name)) = base.rsplit_once("::")
             {
                 reference.name = name.to_owned();
                 reference.receiver = Some(if owner.is_empty() { "::" } else { owner }.to_owned());
             }
             let mut resolved =
-                if self.documents[source].language != SymbolLanguage::Cpp && base.contains("::") {
+                if !self.documents[source].language.is_c_family() && base.contains("::") {
                     self.symbol_locations(&reference.name, false)
                         .into_iter()
                         .filter(|location| {
                             let file = &self.documents[location.document];
                             let symbol = &file.symbols[location.symbol];
-                            file.language == self.documents[source].language
+                            file.language
+                                .compatible_with(self.documents[source].language)
                                 && symbol.kind.is_type()
                                 && qualified(file, symbol) == base
                         })
@@ -2030,7 +2096,10 @@ impl<'a> Index<'a> {
                 continue;
             }
             for (document_index, document) in self.files.iter().enumerate() {
-                if document.language != self.documents[source].language {
+                if !document
+                    .language
+                    .compatible_with(self.documents[source].language)
+                {
                     continue;
                 }
                 for (derived, base) in document.bases {

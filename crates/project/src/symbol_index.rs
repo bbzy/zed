@@ -1788,8 +1788,14 @@ impl LspStore {
                         source: 0,
                         source_snapshot,
                         complete: !overlay_failed
-                            && !disk.failed_files.values().any(|kind| *kind == source_kind)
-                            && !disk.failed_grammars.contains(&source_kind),
+                            && !disk
+                                .failed_files
+                                .values()
+                                .any(|kind| kind.compatible_with(source_kind))
+                            && !disk
+                                .failed_grammars
+                                .iter()
+                                .any(|kind| kind.compatible_with(source_kind)),
                         retry_disk: disk.retry_after.is_some() || !disk.failed_grammars.is_empty(),
                         disk,
                     })
@@ -3016,6 +3022,7 @@ async fn build_disk_index(
         SymbolLanguage::Cpp,
         SymbolLanguage::Java,
         SymbolLanguage::Kotlin,
+        SymbolLanguage::ObjectiveC,
     ] {
         let name = kind.name();
         if languages.available_language_for_name(name).is_none() {
