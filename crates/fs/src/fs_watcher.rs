@@ -741,7 +741,13 @@ fn push_notify_event(
         // A rescan event names the subtrees that lost sync (FSEvents
         // `MustScanSubDirs`); only a pathless one (inotify queue overflow) means
         // the whole watched root is suspect.
-        if path_events.is_empty() {
+        if event.paths.is_empty()
+            || event
+                .paths
+                .iter()
+                .any(|path| path_is_under(root_path, SanitizedPath::new(path), case_insensitive))
+        {
+            path_events.clear();
             path_events.push(PathEvent {
                 path: watched_root.to_path_buf(),
                 kind: Some(PathEventKind::Rescan),
@@ -2346,6 +2352,36 @@ mod tests {
                 "/repo/b".to_owned(),
             ]
         );
+    }
+
+    #[test]
+    fn named_rescan_queues_only_intersecting_paths() {
+        let root = Path::new("/Repo/project");
+        for (paths, expected) in [
+            (vec![], Some(root)),
+            (vec!["/repo"], Some(root)),
+            (vec!["/repo/project"], Some(root)),
+            (
+                vec!["/Repo/project/src"],
+                Some(Path::new("/Repo/project/src")),
+            ),
+            (vec!["/repo/project-old"], None),
+            (
+                vec!["/config", "/Repo/project/src"],
+                Some(Path::new("/Repo/project/src")),
+            ),
+        ] {
+            let mut event =
+                notify::Event::new(EventKind::Other).set_flag(notify::event::Flag::Rescan);
+            event.paths = paths.into_iter().map(PathBuf::from).collect();
+            let pending = Default::default();
+            let (tx, rx) = smol::channel::unbounded();
+            push_notify_event(&tx, &pending, SanitizedPath::new(root), true, root, &event);
+            let queued = pending.lock();
+            assert_eq!(queued.len(), usize::from(expected.is_some()));
+            assert_eq!(queued.first().map(|event| event.path.as_path()), expected);
+            assert_eq!(rx.try_recv().is_ok(), expected.is_some());
+        }
     }
 
     #[test]

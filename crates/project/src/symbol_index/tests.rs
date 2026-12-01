@@ -140,6 +140,124 @@ async fn syntax_index_finishes_disk_scan_after_queries_are_cancelled(cx: &mut Te
     });
 }
 
+#[gpui::test(iterations = 10)]
+async fn syntax_index_reconciles_updates_without_replacing_active_build(cx: &mut TestAppContext) {
+    let (fs, project, buffer) = setup(cx).await;
+    let lock = project.read_with(cx, |project, cx| {
+        project.lsp_store.read(cx).symbol_index.build_lock.clone()
+    });
+    let guard = lock.lock().await;
+    let mut queries = Vec::new();
+    for step in 0..3 {
+        match step {
+            0 => {
+                fs.insert_file("/symbols/old.cpp", b"void before() {}".to_vec())
+                    .await
+            }
+            1 => {
+                fs::Fs::rename(
+                    &*fs,
+                    "/symbols/old.cpp".as_ref(),
+                    "/symbols/new.cpp".as_ref(),
+                    Default::default(),
+                )
+                .await
+                .unwrap();
+                fs.insert_file("/symbols/new.cpp", b"void latest() {}".to_vec())
+                    .await;
+            }
+            _ => fs::Fs::remove_file(&*fs, "/symbols/widget.hpp".as_ref(), Default::default())
+                .await
+                .unwrap(),
+        }
+        fs.simulate_watcher_overflow("/symbols");
+        cx.run_until_parked();
+        queries.push(project.update(cx, |project, cx| {
+            project.lsp_store.update(cx, |store, cx| {
+                let query =
+                    store.prepare_symbol_index(&buffer, project_path(&buffer, cx), None, None, cx);
+                (query, *store.symbol_index.progress_build.lock())
+            })
+        }));
+        cx.run_until_parked();
+    }
+    assert!(queries.windows(2).all(|pair| pair[0].1 == pair[1].1));
+    drop(guard);
+    for (query, _) in queries {
+        let index = query.await.unwrap();
+        let paths: Vec<_> = index
+            .disk
+            .entries
+            .keys()
+            .map(|path| path.path.as_unix_str())
+            .collect();
+        assert!(paths.contains(&"new.cpp"));
+        assert!(!paths.contains(&"old.cpp"));
+        assert!(!paths.contains(&"widget.hpp"));
+        let (path, entry) = index
+            .disk
+            .entries
+            .iter()
+            .find(|(path, _)| path.path.as_unix_str() == "new.cpp")
+            .unwrap();
+        assert_eq!(
+            entry
+                .document
+                .as_ref()
+                .unwrap()
+                .load(path)
+                .unwrap()
+                .text
+                .as_ref(),
+            "void latest() {}"
+        );
+        project.read_with(cx, |project, cx| {
+            let jobs = project.lsp_store.read(cx).symbol_index.jobs.lock();
+            assert_eq!(index.disk.generation.worktree, jobs.generation);
+        });
+    }
+}
+
+#[gpui::test]
+async fn syntax_index_checks_content_after_rescan_with_unchanged_stamp(cx: &mut TestAppContext) {
+    let (fs, project, _) = setup(cx).await;
+    let header = std::path::Path::new("/symbols/widget.hpp");
+    let clock = std::time::SystemTime::now();
+    fs.set_next_mtime(clock);
+    fs::Fs::write(&*fs, header, b"struct Widget {};")
+        .await
+        .unwrap();
+    let cold = scheduled_prebuild(&project, cx).await.unwrap();
+    let (path, entry) = cold
+        .entries
+        .iter()
+        .find(|(p, _)| p.path.as_unix_str() == "widget.hpp")
+        .unwrap();
+    let updated = "struct Gadget {};";
+    fs.set_next_mtime(clock);
+    fs::Fs::write(&*fs, header, updated.as_bytes())
+        .await
+        .unwrap();
+    fs.simulate_watcher_overflow("/symbols");
+    let warm = scheduled_prebuild(&project, cx).await.unwrap();
+    let current = &warm.entries[path];
+    assert_eq!(
+        (current.modified, current.inode, current.size),
+        (entry.modified, entry.inode, entry.size)
+    );
+    assert_eq!(
+        current
+            .document
+            .as_ref()
+            .unwrap()
+            .load(path)
+            .unwrap()
+            .text
+            .as_ref(),
+        updated
+    );
+}
+
 #[test]
 fn syntax_index_buffer_cache_evicts_least_recently_used_document() {
     let language = cpp_language();
@@ -600,6 +718,7 @@ async fn syntax_index_retries_files_after_a_failed_read(cx: &mut TestAppContext)
         None,
         &mut IndexProgress::new(async_channel::unbounded().0),
         &AtomicBool::new(false),
+        &HashSet::default(),
     )
     .await
     .unwrap();
@@ -629,6 +748,7 @@ async fn syntax_index_retries_files_after_a_failed_read(cx: &mut TestAppContext)
             None,
             &mut IndexProgress::new(progress_tx.clone()),
             &AtomicBool::new(false),
+            &HashSet::default(),
         )
         .await
         .unwrap();
@@ -648,6 +768,7 @@ async fn syntax_index_retries_files_after_a_failed_read(cx: &mut TestAppContext)
         None,
         &mut IndexProgress::new(progress_tx.clone()),
         &AtomicBool::new(false),
+        &HashSet::default(),
     )
     .await
     .unwrap();
