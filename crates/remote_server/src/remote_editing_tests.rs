@@ -82,6 +82,105 @@ use util::{
     rel_path::rel_path,
 };
 #[gpui::test]
+async fn test_source_header_action_local(cx: &mut TestAppContext) {
+    cx.update(|cx| {
+        let settings = SettingsStore::test(cx);
+        cx.set_global(settings);
+        release_channel::init(semver::Version::new(0, 0, 0), cx);
+    });
+    let fs = FakeFs::new(cx.executor());
+    let project = Project::test(fs.clone(), [], cx).await;
+    check_source_header_action(project, &fs, cx).await;
+}
+
+#[gpui::test]
+async fn test_source_header_action_remote(cx: &mut TestAppContext, server_cx: &mut TestAppContext) {
+    let fs = FakeFs::new(server_cx.executor());
+    let (project, _headless) = init_test(&fs, cx, server_cx).await;
+    check_source_header_action(project, &fs, cx).await;
+}
+
+async fn check_source_header_action(
+    project: Entity<Project>,
+    fs: &FakeFs,
+    cx: &mut TestAppContext,
+) {
+    cx.update(|cx| {
+        theme_settings::init(theme::LoadThemes::JustBase, cx);
+        editor::init(cx);
+    });
+    fs.insert_tree(
+        path!("/code"),
+        json!({
+            "main": {"src": {"Widget.cpp": ""}, "include": {"Widget.h": ""}},
+            "other": {"src": {"Widget.h": ""}}
+        }),
+    )
+    .await;
+    for root in [path!("/code/other"), path!("/code/main")] {
+        project
+            .update(cx, |project, cx| {
+                project.find_or_create_worktree(root, true, cx)
+            })
+            .await
+            .unwrap();
+    }
+    cx.run_until_parked();
+    let source = project.read_with(cx, |project, cx| {
+        project
+            .project_path_for_absolute_path(Path::new(path!("/code/main/src/Widget.cpp")), cx)
+            .unwrap()
+    });
+    let (view, cx) =
+        cx.add_window_view(|window, cx| workspace::MultiWorkspace::test_new(project, window, cx));
+    let workspace = view.read_with(cx, |view, _| view.workspace().clone());
+    workspace
+        .update_in(cx, |workspace, window, cx| {
+            workspace.open_path(source.clone(), None, true, window, cx)
+        })
+        .await
+        .unwrap();
+    cx.run_until_parked();
+    for expected in ["include/Widget.h", "src/Widget.cpp"] {
+        cx.dispatch_action(editor::actions::SwitchSourceHeader);
+        cx.run_until_parked();
+        workspace.read_with(cx, |workspace, cx| {
+            let item = workspace.active_item(cx).unwrap().project_path(cx).unwrap();
+            assert_eq!(item.worktree_id, source.worktree_id);
+            assert_eq!(item.path.as_unix_str(), expected);
+        });
+    }
+    fs.insert_tree(
+        path!("/code/main/src"),
+        json!({"Widget.h": "", "Widget.hpp": ""}),
+    )
+    .await;
+    cx.run_until_parked();
+    for (answer, expected) in [
+        ("Cancel", "src/Widget.cpp"),
+        ("src/Widget.hpp", "src/Widget.hpp"),
+    ] {
+        cx.dispatch_action(editor::actions::SwitchSourceHeader);
+        cx.run_until_parked();
+        let style = workspace.read_with(cx, |workspace, cx| workspace.path_style(cx));
+        cx.simulate_prompt_answer(&rel_path(answer).display(style).to_string());
+        cx.run_until_parked();
+        workspace.read_with(cx, |workspace, cx| {
+            assert_eq!(
+                workspace
+                    .active_item(cx)
+                    .unwrap()
+                    .project_path(cx)
+                    .unwrap()
+                    .path
+                    .as_unix_str(),
+                expected
+            );
+        });
+    }
+}
+
+#[gpui::test]
 async fn test_basic_remote_editing(cx: &mut TestAppContext, server_cx: &mut TestAppContext) {
     let fs = FakeFs::new(server_cx.executor());
     fs.insert_tree(
