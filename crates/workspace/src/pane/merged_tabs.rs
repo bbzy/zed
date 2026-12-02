@@ -163,11 +163,16 @@ impl Pane {
             .iter()
             .map(|entry| (entry.entity_id, entry.timestamp))
             .collect();
-        for mut group in groups.into_values() {
-            if !group.iter().any(|entry| entry.1) || !group.iter().any(|entry| !entry.1) {
+        for ((_, family), mut group) in groups {
+            let first = &group[0];
+            let can_merge = match family {
+                Family::Native(..) => group.iter().any(|entry| entry.3 != first.3),
+                Family::Document(_) => group.iter().any(|entry| entry.1 != first.1),
+            };
+            if !can_merge {
                 continue;
             }
-            let first = group[0].0;
+            let first = first.0;
             group.sort_by_key(|entry| entry.1);
             let title = group[0].2.clone();
             let mut representative = first;
@@ -229,7 +234,7 @@ fn candidate(
             let extension = path.path.extension()?;
             let secondary = match extension {
                 "h" | "hh" | "hpp" | "hxx" => false,
-                "c" | "cc" | "cpp" | "cxx" => true,
+                "c" | "cc" | "cpp" | "cxx" | "m" | "mm" => true,
                 _ => return None,
             };
             let (base, _) = path.path.as_unix_str().rsplit_once('.')?;

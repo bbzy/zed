@@ -2504,6 +2504,37 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn merged_tabs_group_same_stem_native_implementations_without_a_header(
+        cx: &mut TestAppContext,
+    ) {
+        let (project, _, window) = markdown_workspace(
+            cx,
+            json!({"Foo.c": "", "Foo.cpp": "", "Foo.cc": "", "Foo.m": "", "Foo.mm": "", "Foo.h": ""}),
+            false,
+        )
+        .await;
+        for path in ["Foo.c", "Foo.cpp", "Foo.cc", "Foo.m", "Foo.mm"] {
+            open_project_file(cx, &project, &window, path, None, true).await;
+        }
+        {
+            let cx = &mut VisualTestContext::from_window(window.into(), cx);
+            for member in [
+                "TAB-MEMBER-0",
+                "TAB-MEMBER-1",
+                "TAB-MEMBER-2",
+                "TAB-MEMBER-3",
+                "TAB-MEMBER-4",
+            ] {
+                assert!(cx.debug_bounds(member).is_some(), "{member}");
+            }
+        }
+
+        open_project_file(cx, &project, &window, "Foo.h", None, true).await;
+        let cx = &mut VisualTestContext::from_window(window.into(), cx);
+        assert!(cx.debug_bounds("TAB-MEMBER-5").is_some());
+    }
+
+    #[gpui::test]
     async fn merged_tabs_native_files_use_directory_and_visual_ordinal(cx: &mut TestAppContext) {
         let (project, workspace, window) = markdown_workspace(
             cx,
