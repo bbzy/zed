@@ -57,5 +57,5 @@ theme_settings.workspace = true
 title_bar.workspace = true
 ui.workspace = true
 util.workspace = true
-workspace.workspace = true
+workspace = { workspace = true, features = ["collaboration"] }
 zed_actions.workspace = true

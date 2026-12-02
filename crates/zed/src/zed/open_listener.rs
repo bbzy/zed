@@ -4,7 +4,6 @@ use agent_ui::ExternalSourcePrompt;
 use anyhow::{Context as _, Result, anyhow};
 use cli::{CliRequest, CliResponse, CliResponseSink};
 use cli::{IpcHandshake, ipc};
-use client::{ZedLink, parse_zed_link};
 use db::kvp::KeyValueStore;
 use editor::Editor;
 use fs::Fs;
@@ -40,8 +39,6 @@ pub struct OpenRequest {
     pub diff_paths: Vec<[String; 2]>,
     pub diff_all: bool,
     pub dev_container: bool,
-    pub open_channel_notes: Vec<(u64, Option<String>)>,
-    pub join_channel: Option<u64>,
     pub remote_connection: Option<RemoteConnectionOptions>,
     pub open_behavior: Option<cli::OpenBehavior>,
 }
@@ -124,8 +121,6 @@ impl OpenRequest {
             && self.open_paths.is_empty()
             && self.diff_paths.is_empty()
             && self.remote_connection.is_none()
-            && self.join_channel.is_none()
-            && self.open_channel_notes.is_empty()
     }
 
     pub fn parse(request: RawOpenRequest, cx: &App) -> Result<Self> {
@@ -188,18 +183,10 @@ impl OpenRequest {
                 this.parse_clone_url(clone_path)?
             } else if url.starts_with("ssh://") {
                 this.parse_ssh_file_path(&url, cx)?
-            } else if let Some(zed_link) = parse_zed_link(&url, cx) {
-                match zed_link {
-                    ZedLink::Channel { channel_id } => {
-                        this.join_channel = Some(channel_id);
-                    }
-                    ZedLink::ChannelNotes {
-                        channel_id,
-                        heading,
-                    } => {
-                        this.open_channel_notes.push((channel_id, heading));
-                    }
-                }
+            } else if client::parse_zed_link(&url, cx).is_some() {
+                anyhow::bail!(
+                    "This edition of Zed does not support collaboration invitations or channel notes."
+                );
             } else {
                 log::error!("unhandled url: {}", url);
             }
@@ -1198,6 +1185,28 @@ mod tests {
             })
         );
         assert_eq!(request.open_paths, vec![path]);
+    }
+
+    #[gpui::test]
+    fn test_removed_channel_links(cx: &mut TestAppContext) {
+        let _app_state = init_test(cx);
+        cx.update(|cx| {
+            for url in [
+                "https://zed.dev/channel/team-42",
+                "zed://channel/team-42/notes",
+            ] {
+                let url = crate::parse_url_arg(url, cx);
+                let error = OpenRequest::parse(
+                    RawOpenRequest {
+                        urls: vec![url],
+                        ..Default::default()
+                    },
+                    cx,
+                )
+                .expect_err("old invitations must not open local files");
+                assert!(error.to_string().contains("collaboration"));
+            }
+        });
     }
 
     #[gpui::test]

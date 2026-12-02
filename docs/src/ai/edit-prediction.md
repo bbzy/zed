@@ -1,6 +1,6 @@
 ---
-title: AI Code Completion in Zed - Zeta, Copilot, Codestral, Mercury Coder
-description: Set up AI code completions in Zed with Zeta (built-in), GitHub Copilot, Codestral, or Mercury Coder. Multi-line predictions as you type.
+title: AI Code Completion in Zed - Copilot, Codestral, Mercury Coder
+description: Set up AI code completions in Zed with GitHub Copilot, Codestral, or Mercury Coder. Multi-line predictions as you type.
 ---
 
 # Edit Prediction
@@ -8,36 +8,9 @@ description: Set up AI code completions in Zed with Zeta (built-in), GitHub Copi
 Edit Prediction is how Zed's AI code completions work: an LLM predicts the code you want to write.
 As you type, Zed requests predictions from the edit prediction provider, which returns individual or multi-line suggestions you accept by pressing `tab`.
 
-The default provider is [Zeta, an open source model developed by Zed](https://zed.dev/blog/zeta2), but you can also use [other providers](#other-providers) like GitHub Copilot, Mercury Coder, and Codestral.
+Choose a provider in [Edit Prediction settings](zed://settings/edit_predictions.providers). GitHub Copilot, Mercury Coder, Codestral and local models each have their own [setup instructions](#other-providers).
 
-For privacy and training data details, see
-[AI Privacy](./privacy-and-security.md) and
-[Feedback and Training Data](./ai-improvement.md#edit-predictions).
-
-## Configuring Zeta
-
-To use Zeta, [sign in](../authentication.md#what-features-require-signing-in).
-Once signed in, predictions appear as you type.
-
-You can confirm that Zeta is properly configured by opening the [Settings Editor](zed://settings/edit_predictions.providers) (`Cmd+,` on macOS or `Ctrl+,` on Linux/Windows) and searching for `edit_predictions`. The `provider` field should be set to `Zed AI`.
-
-Or verify this in your settings.json:
-
-```json [settings]
-{
-  "edit_predictions": {
-    "provider": "zed"
-  }
-}
-```
-
-The Z icon in the status bar also indicates Zeta is active.
-
-### Pricing and Plans
-
-Zeta predictions are included with [Zed Pro](../account/plans-and-pricing.md#pro), the [Pro trial](../account/plans-and-pricing.md#trials), and the [Student](../account/plans-and-pricing.md#student) and [Business](../account/plans-and-pricing.md#business) plans. On the Free plan, you can use [other providers](#other-providers), like GitHub Copilot or a [local model](#local-and-self-hosted-models). See [Zed's pricing page](https://zed.dev/pricing) for details.
-
-### Switching Modes {#switching-modes}
+## Switching Modes {#switching-modes}
 
 Edit Prediction has two display modes:
 
@@ -167,7 +140,6 @@ The default debounce depends on the provider:
 | --------------------- | ------: |
 | GitHub Copilot        |   75 ms |
 | Codestral             |  150 ms |
-| Zed                   |    0 ms |
 | Mercury               |    0 ms |
 | Ollama                |    0 ms |
 | OpenAI-compatible API |    0 ms |
@@ -231,9 +203,7 @@ To completely turn off edit prediction across all providers, explicitly set the 
 }
 ```
 
-## Configuring Other Providers {#other-providers}
-
-Edit Prediction also works with other providers.
+## Configuring Providers {#other-providers}
 
 ### GitHub Copilot {#github-copilot}
 

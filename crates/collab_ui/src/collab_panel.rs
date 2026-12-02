@@ -143,8 +143,8 @@ pub fn init(cx: &mut App) {
         });
         // TODO: make it possible to bind this one to a held key for push to talk?
         // how to make "toggle_on_modifiers_press" contextual?
-        workspace.register_action(|_, _: &Mute, _, cx| title_bar::collab::toggle_mute(cx));
-        workspace.register_action(|_, _: &Deafen, _, cx| title_bar::collab::toggle_deafen(cx));
+        workspace.register_action(|_, _: &Mute, _, cx| toggle_mute(cx));
+        workspace.register_action(|_, _: &Deafen, _, cx| toggle_deafen(cx));
         workspace.register_action(|_, _: &LeaveCall, window, cx| {
             CollabPanel::leave_call(window, cx);
         });
@@ -4342,5 +4342,31 @@ impl CollabPanel {
             }
         }
         string_entries
+    }
+}
+
+fn toggle_mute(cx: &mut App) {
+    let call = ActiveCall::global(cx).read(cx);
+    if let Some(room) = call.room().cloned() {
+        room.update(cx, |room, cx| {
+            let operation = if room.is_muted() {
+                "Microphone Enabled"
+            } else {
+                "Microphone Disabled"
+            };
+            telemetry::event!(
+                operation,
+                room_id = room.id(),
+                channel_id = room.channel_id(),
+            );
+
+            room.toggle_mute(cx)
+        });
+    }
+}
+
+fn toggle_deafen(cx: &mut App) {
+    if let Some(room) = ActiveCall::global(cx).read(cx).room().cloned() {
+        room.update(cx, |room, cx| room.toggle_deafen(cx));
     }
 }

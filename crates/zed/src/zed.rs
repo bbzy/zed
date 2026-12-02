@@ -22,7 +22,6 @@ pub use app_menus::*;
 use assets::Assets;
 
 use breadcrumbs::Breadcrumbs;
-use client::zed_urls;
 use collections::VecDeque;
 use debugger_ui::debugger_panel::DebugPanel;
 use diff_ui::file_diff_view::FileDiffStyleToolbar;
@@ -99,8 +98,8 @@ use workspace::{
 use workspace::{CloseProject, CloseWindow, RestoreBanner, with_active_or_new_workspace};
 use workspace::{Pane, notifications::DetachAndPromptErr};
 use zed_actions::{
-    About, GetMerch, OpenAccountSettings, OpenBrowser, OpenDocs, OpenProjectTasks,
-    OpenServerSettings, OpenSettingsFile, OpenStatusPage, OpenZedUrl, Quit,
+    About, GetMerch, OpenBrowser, OpenDocs, OpenProjectTasks, OpenServerSettings, OpenSettingsFile,
+    OpenStatusPage, OpenZedUrl, Quit,
 };
 
 const DOCS_URL: &str = "https://zed.dev/docs/";
@@ -254,11 +253,6 @@ pub fn init(cx: &mut App) {
                 window,
                 cx,
             );
-        });
-    })
-    .on_action(|_: &OpenAccountSettings, cx| {
-        with_active_or_new_workspace(cx, |_, _, cx| {
-            cx.open_url(&zed_urls::account_url(cx));
         });
     })
     .on_action(|_: &OpenTasks, cx| {
@@ -577,7 +571,6 @@ pub fn initialize_workspace(app_state: Arc<AppState>, cx: &mut App) {
         let edit_prediction_ui = cx.new(|cx| {
             edit_prediction_ui::EditPredictionButton::new(
                 app_state.fs.clone(),
-                app_state.user_store.clone(),
                 edit_prediction_menu_handle.clone(),
                 workspace.project().clone(),
                 cx,
@@ -767,8 +760,6 @@ fn initialize_panels(window: &mut Window, cx: &mut Context<Workspace>) -> Task<a
         let outline_panel = OutlinePanel::load(workspace_handle.clone(), cx.clone());
         let terminal_panel = TerminalPanel::load(workspace_handle.clone(), cx.clone());
         let kk_panel = kk_ui::kk_panel::KkPanel::load(workspace_handle.clone(), cx.clone());
-        let channels_panel =
-            collab_ui::collab_panel::CollabPanel::load(workspace_handle.clone(), cx.clone());
         let debug_panel = DebugPanel::load(workspace_handle.clone(), cx);
 
         async fn add_panel_when_ready(
@@ -791,7 +782,6 @@ fn initialize_panels(window: &mut Window, cx: &mut Context<Workspace>) -> Task<a
             add_panel_when_ready(outline_panel, workspace_handle.clone(), cx.clone()),
             add_panel_when_ready(terminal_panel, workspace_handle.clone(), cx.clone()),
             add_panel_when_ready(kk_panel, workspace_handle.clone(), cx.clone()),
-            add_panel_when_ready(channels_panel, workspace_handle.clone(), cx.clone()),
             add_panel_when_ready(debug_panel, workspace_handle.clone(), cx.clone()),
             initialize_agent_panel(workspace_handle.clone(), cx.clone()).map(|r| r.log_err()),
         );
@@ -1312,14 +1302,6 @@ fn register_actions(
              window: &mut Window,
              cx: &mut Context<Workspace>| {
                 workspace.toggle_panel_focus::<OutlinePanel>(window, cx);
-            },
-        )
-        .register_action(
-            |workspace: &mut Workspace,
-             _: &collab_ui::collab_panel::ToggleFocus,
-             window: &mut Window,
-             cx: &mut Context<Workspace>| {
-                workspace.toggle_panel_focus::<collab_ui::collab_panel::CollabPanel>(window, cx);
             },
         )
         .register_action(
@@ -4427,7 +4409,7 @@ mod tests {
                 vec![path!("/dir1"), path!("/dir2/b.txt")]
                     .into_iter()
                     .map(Path::new)
-                    .collect(),
+                    .collect::<HashSet<_>>(),
             );
             assert_eq!(
                 workspace
@@ -4479,7 +4461,7 @@ mod tests {
                 vec![path!("/dir1"), path!("/dir2/b.txt"), path!("/dir3")]
                     .into_iter()
                     .map(Path::new)
-                    .collect(),
+                    .collect::<HashSet<_>>(),
             );
             assert_eq!(
                 workspace
@@ -4531,7 +4513,7 @@ mod tests {
                 ]
                 .into_iter()
                 .map(Path::new)
-                .collect(),
+                .collect::<HashSet<_>>(),
             );
 
             let visible_worktree_roots = workspace
@@ -4543,7 +4525,7 @@ mod tests {
                 vec![path!("/dir1"), path!("/dir2/b.txt"), path!("/dir3")]
                     .into_iter()
                     .map(Path::new)
-                    .collect(),
+                    .collect::<HashSet<_>>(),
             );
 
             assert_eq!(
@@ -5791,7 +5773,7 @@ mod tests {
             let app_state = AppState::test(cx);
 
             theme_settings::init(theme::LoadThemes::JustBase, cx);
-            client::init(&app_state.client, cx);
+
             workspace::init(app_state.clone(), cx);
             onboarding::init(cx);
             app_state
@@ -6208,11 +6190,7 @@ mod tests {
                 "bedrock",
                 "buffer_search",
                 "call_hierarchy",
-                "channel_modal",
                 "cli",
-                "client",
-                "collab",
-                "collab_panel",
                 "command_palette",
                 "console",
                 "context_server",
@@ -6257,6 +6235,7 @@ mod tests {
                 "project_symbols",
                 "projects",
                 "recent_projects",
+                "remote",
                 "remote_debug",
                 "repl",
                 "search",
@@ -6276,6 +6255,7 @@ mod tests {
                 "theme_selector",
                 "toast",
                 "toolchain",
+                "tree_sitter",
                 "variable_list",
                 "vim",
                 "which_key",
@@ -6283,7 +6263,6 @@ mod tests {
                 "workspace",
                 "zed",
                 "zed_actions",
-                "zed_predict_onboarding",
                 "zeta",
             ];
             assert_eq!(
@@ -6440,6 +6419,30 @@ mod tests {
         init_test_with_state(cx, cx.update(AppState::test))
     }
 
+    #[gpui::test]
+    fn legacy_account_settings_leave_third_party_providers_available(cx: &mut TestAppContext) {
+        let mut state = cx.update(AppState::test);
+        let local_store = cx.update(|cx| cx.new(|cx| client::UserStore::local(&state.client, cx)));
+        Arc::get_mut(&mut state).unwrap().user_store = local_store;
+        let app_state = init_test_with_state(cx, state);
+        cx.update(|cx| {
+            cx.update_global::<SettingsStore, _>(|store, cx| {
+                store.set_user_settings(r#"{"edit_predictions":{"provider":"zed"},"agent":{"default_model":{"provider":"zed.dev","model":"old"}}}"#, cx)
+                    .expect("legacy account settings should load");
+            });
+            assert_eq!(language::language_settings::all_language_settings(None, cx).edit_predictions.provider, settings::EditPredictionProvider::None);
+            assert!(agent_settings::AgentSettings::get_global(cx).default_model.is_none());
+            edit_prediction::EditPredictionStore::global(&app_state.client, &app_state.user_store, cx);
+            let registry = language_model::LanguageModelRegistry::read_global(cx);
+            for id in ["openai", "copilot_chat", "openai-subscribed"] {
+                assert!(registry.provider(&language_model::LanguageModelProviderId::new(id)).is_some(), "missing {id}");
+            }
+            assert!(registry.provider(&language_model::ZED_CLOUD_PROVIDER_ID).is_none());
+            assert!(app_state.user_store.read(cx).current_user().is_none());
+        });
+        cx.run_until_parked();
+    }
+
     fn set_file_scan_depth(cx: &mut TestAppContext, depth: u32) {
         cx.update(|cx| {
             cx.update_global::<SettingsStore, _>(|store, cx| {
@@ -6465,14 +6468,11 @@ mod tests {
             AppState::set_global(app_state.clone(), cx);
             theme_settings::init(theme::LoadThemes::JustBase, cx);
             audio::init(cx);
-            channel::init(&app_state.client, app_state.user_store.clone(), cx);
-            call::init(app_state.client.clone(), app_state.user_store.clone(), cx);
-            notifications::init(app_state.client.clone(), app_state.user_store.clone(), cx);
             workspace::init(app_state.clone(), cx);
             release_channel::init(Version::new(0, 0, 0), cx);
             command_palette::init(cx);
             editor::init(cx);
-            collab_ui::init(&app_state, cx);
+            title_bar::init(cx);
             diff_ui::init(cx);
             kk_ui::init(cx);
             project_panel::init(cx);
@@ -6487,14 +6487,9 @@ mod tests {
             );
             image_viewer::init(cx);
             language_model::init(cx);
-            client::RefreshLlmTokenListener::register(
-                app_state.client.clone(),
-                app_state.user_store.clone(),
-                cx,
-            );
+
             language_models::init(app_state.user_store.clone(), app_state.client.clone(), cx);
             web_search::init(cx);
-            web_search_providers::init(app_state.client.clone(), app_state.user_store.clone(), cx);
             let prompt_builder = PromptBuilder::load(app_state.fs.clone(), false, cx);
             project::AgentRegistryStore::init_global(
                 cx,
@@ -9238,9 +9233,7 @@ mod tests {
     async fn test_startup_link_request_opens_only_its_window(cx: &mut TestAppContext) {
         let app_state = save_project_and_other_session(cx).await;
         let request = OpenRequest {
-            kind: Some(OpenRequestKind::GitCommit {
-                sha: "0123456789abcdef".to_owned(),
-            }),
+            kind: Some(OpenRequestKind::Setting { setting_path: None }),
             open_paths: vec![path!("/new").to_owned()],
             ..OpenRequest::default()
         };

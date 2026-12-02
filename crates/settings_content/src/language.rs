@@ -94,6 +94,7 @@ pub enum EditPredictionProvider {
     None,
     #[default]
     Copilot,
+    #[schemars(skip)]
     Zed,
     Codestral,
     Ollama,

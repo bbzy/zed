@@ -16,7 +16,6 @@ doctest = false
 test-support = ["dep:cloud_llm_client"]
 
 [dependencies]
-ai_onboarding.workspace = true
 anthropic = { workspace = true, features = ["schemars"] }
 anyhow.workspace = true
 async-compression.workspace = true

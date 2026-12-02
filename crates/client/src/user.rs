@@ -109,7 +109,6 @@ pub enum ContactRequestStatus {
 pub struct UserStore {
     users: HashMap<u64, Arc<User>>,
     participant_indices: HashMap<u64, ParticipantIndex>,
-    update_contacts_tx: mpsc::UnboundedSender<UpdateContacts>,
     edit_prediction_usage: Option<EditPredictionUsage>,
     plan_info: Option<PlanInfo>,
     current_user: watch::Receiver<Option<Arc<User>>>,
@@ -122,10 +121,15 @@ pub struct UserStore {
     outgoing_contact_requests: Vec<Arc<User>>,
     pending_contact_requests: HashMap<u64, usize>,
     client: Weak<Client>,
+    account: Option<AccountSubscriptions>,
+    weak_self: WeakEntity<Self>,
+}
+
+struct AccountSubscriptions {
+    update_contacts_tx: mpsc::UnboundedSender<UpdateContacts>,
     _maintain_contacts: Task<()>,
     _maintain_current_user: Task<Result<()>>,
     _handle_sign_out: Task<()>,
-    weak_self: WeakEntity<Self>,
 }
 
 pub enum Event {
@@ -179,20 +183,8 @@ impl UserStore {
             move |message, cx| Self::handle_message_to_client(this.clone(), message, cx)
         });
 
-        Self {
-            users: Default::default(),
-            current_user: current_user_rx,
-            current_organization: None,
-            organizations: Vec::new(),
-            plans_by_organization: HashMap::default(),
-            configuration_by_organization: HashMap::default(),
-            plan_info: None,
-            edit_prediction_usage: None,
-            contacts: Default::default(),
-            incoming_contact_requests: Default::default(),
-            participant_indices: Default::default(),
-            outgoing_contact_requests: Default::default(),
-            client: Arc::downgrade(&client),
+        let weak_client = Arc::downgrade(&client);
+        let account = AccountSubscriptions {
             update_contacts_tx,
             _maintain_contacts: cx.spawn(async move |this, cx| {
                 let _subscriptions = rpc_subscriptions;
@@ -298,6 +290,35 @@ impl UserStore {
                     client.sign_out(cx).await;
                 }
             }),
+        };
+        Self::from_account(weak_client, current_user_rx, Some(account), cx)
+    }
+
+    pub fn local(client: &Arc<Client>, cx: &Context<Self>) -> Self {
+        Self::from_account(Arc::downgrade(client), watch::channel().1, None, cx)
+    }
+
+    fn from_account(
+        client: Weak<Client>,
+        current_user_rx: watch::Receiver<Option<Arc<User>>>,
+        account: Option<AccountSubscriptions>,
+        cx: &Context<Self>,
+    ) -> Self {
+        Self {
+            users: Default::default(),
+            current_user: current_user_rx,
+            current_organization: None,
+            organizations: Vec::new(),
+            plans_by_organization: HashMap::default(),
+            configuration_by_organization: HashMap::default(),
+            plan_info: None,
+            edit_prediction_usage: None,
+            contacts: Default::default(),
+            incoming_contact_requests: Default::default(),
+            participant_indices: Default::default(),
+            outgoing_contact_requests: Default::default(),
+            client,
+            account,
             pending_contact_requests: Default::default(),
             weak_self: cx.weak_entity(),
         }
@@ -323,11 +344,13 @@ impl UserStore {
         cx: AsyncApp,
     ) -> Result<()> {
         this.read_with(&cx, |this, _| {
-            this.update_contacts_tx
-                .unbounded_send(UpdateContacts::Update(message.payload))
-                .unwrap();
-        });
-        Ok(())
+            this.account
+                .as_ref()
+                .context("collaboration is disabled")?
+                .update_contacts_tx
+                .unbounded_send(UpdateContacts::Update(message.payload))?;
+            Ok(())
+        })
     }
 
     fn update_contacts(&mut self, message: UpdateContacts, cx: &Context<Self>) -> Task<Result<()>> {
@@ -557,9 +580,14 @@ impl UserStore {
 
     pub fn clear_contacts(&self) -> impl Future<Output = ()> + use<> {
         let (tx, mut rx) = postage::barrier::channel();
-        self.update_contacts_tx
-            .unbounded_send(UpdateContacts::Clear(tx))
-            .unwrap();
+        if let Some(account) = &self.account {
+            account
+                .update_contacts_tx
+                .unbounded_send(UpdateContacts::Clear(tx))
+                .log_err();
+        } else {
+            drop(tx);
+        }
         async move {
             rx.next().await;
         }

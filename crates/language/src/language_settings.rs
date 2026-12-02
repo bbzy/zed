@@ -1052,11 +1052,9 @@ impl settings::Settings for AllLanguageSettings {
         Self {
             edit_predictions: EditPredictionSettings {
                 button: edit_predictions.button.unwrap(),
-                provider: if let Some(provider) = edit_prediction_provider {
-                    provider
-                } else {
-                    EditPredictionProvider::None
-                },
+                provider: edit_prediction_provider
+                    .filter(|provider| *provider != EditPredictionProvider::Zed)
+                    .unwrap_or(EditPredictionProvider::None),
                 disabled_globs: disabled_globs
                     .iter()
                     .filter_map(|g| {

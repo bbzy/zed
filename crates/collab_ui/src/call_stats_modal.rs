@@ -14,7 +14,13 @@ use serde::Serialize;
 use std::{cmp::Reverse, path::PathBuf};
 use ui::prelude::*;
 use workspace::{ModalView, Workspace};
-use zed_actions::ShowCallStats;
+gpui::actions!(
+    collab,
+    [
+        /// Shows call diagnostics and connection quality statistics.
+        ShowCallStats
+    ]
+);
 
 const WEBRTC_AUDIO_SAMPLES_PER_MILLISECOND: f64 = 48.0;
 const PLAYBACK_FRAME_DURATION_MILLISECONDS: u64 = 10;
