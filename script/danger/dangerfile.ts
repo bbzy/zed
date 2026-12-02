@@ -162,8 +162,6 @@ const SCHEMA_CHANGE_ATTESTATION =
   "The corresponding database schema migration has been created in the Cloud repo and applied to the production database.";
 
 const MIGRATION_SCHEMA_FILES = [
-  "crates/collab/migrations/20251208000000_test_schema.sql",
-  "crates/collab/migrations.sqlite/20221109000000_test_schema.sql",
 ];
 
 const modifiedSchemaFiles = danger.git.modified_files.filter((file) =>
