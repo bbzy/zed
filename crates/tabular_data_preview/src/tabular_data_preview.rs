@@ -4,6 +4,7 @@ use gpui::{Action, AppContext, Entity, EventEmitter, FocusHandle, Focusable, Tas
 use schemars::JsonSchema;
 use serde::Deserialize;
 use ui::{SharedString, prelude::*};
+use workspace::item::TabDocument;
 use workspace::{Item, Pane, Workspace};
 
 use crate::parser::EditorState;
@@ -241,6 +242,17 @@ impl EventEmitter<()> for TabularDataPreviewPane {}
 impl Item for TabularDataPreviewPane {
     type Event = ();
 
+    fn tab_document(&self, cx: &App) -> Option<TabDocument> {
+        let buffer = self
+            .editor_state()
+            .editor
+            .read(cx)
+            .buffer()
+            .read(cx)
+            .as_singleton()?;
+        Some(TabDocument::Preview(buffer.entity_id()))
+    }
+
     fn tab_icon(&self, _window: &Window, _cx: &App) -> Option<Icon> {
         Some(Icon::new(IconName::Table))
     }
@@ -353,6 +365,13 @@ mod tests {
             let Some(preview) = preview else {
                 anyhow::bail!("preview did not open");
             };
+            cx.update(|_, cx| {
+                let source = editor.read(cx).buffer().read(cx).as_singleton().unwrap();
+                assert!(matches!(
+                    preview.read(cx).tab_document(cx),
+                    Some(TabDocument::Preview(id)) if id == source.entity_id()
+                ));
+            });
             cx.condition(&preview, |preview, cx| {
                 !preview.is_parsing
                     && preview

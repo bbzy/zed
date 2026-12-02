@@ -2277,7 +2277,7 @@ async fn test_copy_and_cut_write_to_system_clipboard(cx: &mut gpui::TestAppConte
 
 #[gpui::test]
 async fn test_open_svg_preview_for_single_file_worktree(cx: &mut gpui::TestAppContext) {
-    init_test(cx);
+    init_test_with_editor(cx);
 
     let fs = FakeFs::new(cx.executor());
     fs.insert_tree(
@@ -2297,6 +2297,17 @@ async fn test_open_svg_preview_for_single_file_worktree(cx: &mut gpui::TestAppCo
     let panel = workspace.update_in(cx, ProjectPanel::new);
     cx.run_until_parked();
 
+    workspace
+        .update_in(cx, |workspace, window, cx| {
+            let worktree_id = project.read(cx).worktrees(cx).next().unwrap().read(cx).id();
+            let path = ProjectPath {
+                worktree_id,
+                path: rel_path("").into(),
+            };
+            workspace.open_path(path, None, true, window, cx)
+        })
+        .await
+        .unwrap();
     select_path(&panel, "icon.svg", cx);
     panel.update_in(cx, |panel, window, cx| {
         panel.open_svg_preview(&OpenSvgPreview, window, cx);
@@ -2309,6 +2320,8 @@ async fn test_open_svg_preview_for_single_file_worktree(cx: &mut gpui::TestAppCo
             "a file opened as its own worktree should open an SVG preview"
         );
     });
+    assert!(cx.debug_bounds("TAB-MEMBER-0").is_some());
+    assert!(cx.debug_bounds("TAB-MEMBER-1").is_some());
 }
 
 #[gpui::test]

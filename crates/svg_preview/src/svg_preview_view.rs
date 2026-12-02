@@ -11,13 +11,14 @@ use language::{Buffer, BufferEvent};
 use multi_buffer::MultiBuffer;
 use project::ProjectPath;
 use ui::prelude::*;
-use workspace::item::Item;
+use workspace::item::{Item, TabDocument};
 use workspace::notifications::NotifyResultExt;
 use workspace::{Pane, Workspace};
 
 use crate::{OpenFollowingPreview, OpenPreview, OpenPreviewToTheSide};
 
 pub struct SvgPreviewView {
+    mode: SvgPreviewMode,
     focus_handle: FocusHandle,
     buffer: Option<Entity<Buffer>>,
     current_svg: Option<Result<Arc<RenderImage>, SharedString>>,
@@ -58,6 +59,7 @@ impl SvgPreviewView {
                 .map(|buffer| Self::create_buffer_subscription(buffer, window, cx));
 
             let mut this = Self {
+                mode,
                 focus_handle: cx.focus_handle(),
                 buffer,
                 current_svg: None,
@@ -176,10 +178,7 @@ impl SvgPreviewView {
         let buffer_id = buffer.read(cx).as_singleton()?.entity_id();
         pane.items_of_type::<SvgPreviewView>()
             .find(|view| {
-                view.read(cx)
-                    .buffer
-                    .as_ref()
-                    .is_some_and(|buffer| buffer.entity_id() == buffer_id)
+                matches!(view.read(cx).tab_document(cx), Some(TabDocument::Preview(id)) if id == buffer_id)
             })
             .and_then(|view| pane.index_for_item(&view))
     }
@@ -350,6 +349,14 @@ impl EventEmitter<()> for SvgPreviewView {}
 
 impl Item for SvgPreviewView {
     type Event = ();
+
+    fn tab_document(&self, _cx: &App) -> Option<TabDocument> {
+        if self.mode == SvgPreviewMode::Follow {
+            return None;
+        }
+
+        Some(TabDocument::Preview(self.buffer.as_ref()?.entity_id()))
+    }
 
     fn tab_icon(&self, _window: &Window, cx: &App) -> Option<Icon> {
         self.buffer
