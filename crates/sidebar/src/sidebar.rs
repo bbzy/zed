@@ -50,7 +50,7 @@ use settings::{Settings as _, SettingsStore};
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 use std::mem;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
 use theme::{ActiveTheme, CLIENT_SIDE_DECORATION_ROUNDING};
@@ -550,6 +550,22 @@ struct WorkspaceMenuWorktreeLabel {
     secondary_name: Option<SharedString>,
 }
 
+impl WorkspaceMenuWorktreeLabel {
+    fn render(&self) -> impl IntoElement {
+        h_flex()
+            .min_w_0()
+            .gap_0p5()
+            .when_some(self.icon, |this, icon| {
+                this.child(Icon::new(icon).size(IconSize::XSmall).color(Color::Muted))
+            })
+            .child(Label::new(self.primary_name.clone()).truncate())
+            .when_some(self.secondary_name.clone(), |this, secondary_name| {
+                this.child(Label::new("/").alpha(0.5))
+                    .child(Label::new(secondary_name).truncate())
+            })
+    }
+}
+
 fn legacy_delta_main_paths(worktree_paths: &WorktreePaths) -> Option<PathList> {
     let legacy_main_path = |main_path: &PathBuf, folder_path: &PathBuf| {
         let clone = worktree_paths.delta_clone(folder_path)?;
@@ -712,8 +728,6 @@ fn workspace_menu_worktree_labels(
         })
         .collect()
 }
-
-
 
 fn apply_worktree_label_mode(
     mut worktrees: Vec<ThreadItemWorktreeInfo>,
@@ -2583,7 +2597,7 @@ impl Sidebar {
             Some(ContextMenu::build(
                 window,
                 cx,
-                move |mut menu, _window, _cx| {
+                move |mut menu, _window, cx| {
                     menu = menu.header("New Thread In…");
 
                     for (workspace_index, (workspace, labels)) in open_workspaces
@@ -2948,7 +2962,6 @@ impl Sidebar {
                                     },
                                 );
                             }
-
 
                             menu
                         };

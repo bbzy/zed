@@ -6873,9 +6873,9 @@ dependencies = [
 
 [[package]]
 name = "gix-command"
-version = "0.12.2"
+version = "0.12.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2986e78ebad43510ccd7dd18bd9f22e9afd52f2de791e2979b9c715bacb6f0a8"
+checksum = "df63215f103299169e239dfe76f5cfa4a3d6d4adf69a01774085e3e0423cba34"
 dependencies = [
  "bstr",
  "gix-error",
@@ -6900,9 +6900,9 @@ dependencies = [
 
 [[package]]
 name = "gix-config"
-version = "0.62.2"
+version = "0.62.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3e11ccf82e9630c4e7befbae07cbe90e79de61dc73a34448c2dec70a13da9ebf"
+checksum = "2d8de82251a43c9f845458cd64e565f7350ce446bb786348f79d80dc5089806e"
 dependencies = [
  "bstr",
  "gix-config-value",
@@ -6920,9 +6920,9 @@ dependencies = [
 
 [[package]]
 name = "gix-config-value"
-version = "0.21.2"
+version = "0.21.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d7666081ef0ecc5e1dc54bc6ce16dac9d7b9490780f6c130393ef9e50c909d4a"
+checksum = "6cdada8bd9c97dc6522505c08226d9c88f0a1286f2c06b9e1bf51c3bf7ad7b2b"
 dependencies = [
  "bitflags 2.13.2",
  "bstr",
@@ -7249,15 +7249,13 @@ dependencies = [
 
 [[package]]
 name = "gix-path"
-version = "0.14.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "615e3ff75800c67022ec8065b67e0846420a88c5f484e6c4fd81c78472e4c77a"
+version = "0.14.1"
+source = "git+file:///data/workspace/cargo-git/kk/4c1daff8c6feeb4ce7dd218945abfe11037af8e3.git?rev=515c12902bf17b8c3d4aaed9adc0680e34b5a1ec#515c12902bf17b8c3d4aaed9adc0680e34b5a1ec"
 dependencies = [
  "bstr",
  "gix-error",
  "gix-trace",
  "gix-validate",
- "winreg 0.56.0",
 ]
 
 [[package]]
@@ -23559,8 +23557,3 @@ dependencies = [
  "syn 2.0.117",
  "winnow 1.0.2",
 ]
-
-[[patch.unused]]
-name = "gix-path"
-version = "0.14.1"
-source = "git+file:///data/workspace/cargo-git/kk/4c1daff8c6feeb4ce7dd218945abfe11037af8e3.git?rev=515c12902bf17b8c3d4aaed9adc0680e34b5a1ec#515c12902bf17b8c3d4aaed9adc0680e34b5a1ec"

@@ -47,7 +47,10 @@ pub use agent_server_store::{AgentId, AgentServerStore, AgentServersUpdated, Ext
 pub use conflict_set::{ConflictRegion, ConflictSet, ConflictSetSnapshot, ConflictSetUpdate};
 pub use manifest_tree::ManifestTree;
 pub use project_search::{Search, SearchResults};
-pub use worktree_store::{DeltaClone, WorktreePaths, delta_checkout_short_name, linked_worktree_short_name, repo_identity_path};
+pub use worktree_store::{
+    DeltaClone, WorktreePaths, delta_checkout_short_name, linked_worktree_short_name,
+    repo_identity_path,
+};
 
 use anyhow::{Context as _, Result, anyhow};
 use buffer_store::{BufferStore, BufferStoreEvent};
@@ -1177,7 +1180,9 @@ impl DirectoryLister {
         match self {
             // A local lister browses this machine's file system, even for a remote project.
             Self::Local(..) => PathStyle::local(),
-            Self::Project(project) | Self::ProjectAt { project, .. } => project.read(cx).path_style(cx),
+            Self::Project(project) | Self::ProjectAt { project, .. } => {
+                project.read(cx).path_style(cx)
+            }
         }
     }
 }
@@ -4771,7 +4776,7 @@ impl Project {
                     return None;
                 }
                 let trace = symbol_index::SymbolQueryTrace::new("completions");
-                trace.begin(&buffer, position, cx);
+                trace.begin(&buffer, offset.to_point_utf16(&snapshot), cx);
                 let fallback = project.lsp_store.update(cx, |store, cx| {
                     store.syntax_completions(&buffer, offset, trace.clone(), cx)
                 });
@@ -5779,7 +5784,9 @@ impl Project {
                 // SSH sends settings separately from worktree metadata.
                 if !this.is_via_remote_server() {
                     let host_reconnected = match &mut this.client_state {
-                        ProjectClientState::Collab { host_reconnected, .. } => mem::take(host_reconnected),
+                        ProjectClientState::Collab {
+                            host_reconnected, ..
+                        } => mem::take(host_reconnected),
                         ProjectClientState::Local | ProjectClientState::Shared { .. } => false,
                     };
                     cx.update_global::<SettingsStore, _>(|store, cx| {

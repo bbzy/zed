@@ -3256,7 +3256,7 @@ impl BackgroundScannerState {
 
         removed_dir_abs_paths
     }
-    }
+}
 async fn build_gitignore(abs_path: &Path, fs: &dyn Fs) -> Result<Gitignore> {
     let parent = abs_path.parent().unwrap_or_else(|| Path::new("/"));
     build_gitignore_with_root(abs_path, parent, fs).await
@@ -4025,12 +4025,6 @@ impl BackgroundScanner {
                 SmallVec::new(),
             )
             .await;
-        }
-
-        // With a deferred watch the initial scan ran with `NullWatcher`, so the Delta source inputs were not watched.
-        // Watch them now and read them again, as they may have changed in between.
-        if self.defer_watch {
-            self.refresh_source_common_dirs().await;
         }
 
         // Continue processing events until the worktree is dropped.
@@ -6943,10 +6937,6 @@ mod tests {
         assert_eq!(stream(b"hello \xe2\x82").await, None, "truncated at eof");
         assert_eq!(stream(b"plain \x1b$B text").await, None, "iso-2022 escape");
     }
-
-
-
-
 
     #[derive(Default)]
     struct RecordingWatcher {

@@ -1710,7 +1710,6 @@ impl FakeFsState {
                     mtime,
                     len: 0,
                     content: Vec::new(),
-                    git_dir_path: None,
                 });
                 Ok(())
             }

@@ -219,10 +219,6 @@ async fn test_workspace_menu_uses_opened_directory_name(cx: &mut TestAppContext)
     assert_eq!(labels[0].secondary_name, None);
 }
 
-
-
-
-
 fn setup_sidebar(
     multi_workspace: &Entity<MultiWorkspace>,
     cx: &mut gpui::VisualTestContext,
@@ -8150,8 +8146,6 @@ async fn test_activating_workspace_with_draft_does_not_create_extras(cx: &mut Te
         );
     });
 }
-
-
 
 #[gpui::test]
 async fn test_non_archive_thread_paths_migrate_on_worktree_add_and_remove(cx: &mut TestAppContext) {

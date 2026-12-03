@@ -2176,7 +2176,7 @@ impl WorkspaceDb {
     pub async fn delete_recent_workspace_group(
         &self,
         target: &RecentWorkspace,
-        fs: &dyn Fs,
+        _fs: &dyn Fs,
     ) -> Result<Vec<WorkspaceId>> {
         let target_paths = &target.identity_paths;
         let target_remote_connection = match &target.location {
@@ -2204,10 +2204,7 @@ impl WorkspaceDb {
                 if target_remote_connection.is_some() {
                     continue;
                 }
-                (
-                    None,
-                    local_workspace_identity(fs, &paths, identity_paths).await,
-                )
+                (None, identity_paths.unwrap_or(paths))
             };
             if remote_connection == target_remote_connection && &identity_paths == target_paths {
                 workspace_ids.push(workspace_id);
@@ -7060,12 +7057,12 @@ mod tests {
     }
 
     #[gpui::test]
-    async fn test_delete_recent_workspace_group_removes_delta_checkouts_saved_by_older_builds(
+    async fn test_delete_recent_workspace_group_preserves_distinct_saved_identities(
         cx: &mut gpui::TestAppContext,
     ) {
         let fs = fs::FakeFs::new(cx.executor());
         let db = WorkspaceDb::open_test_db(
-            "test_delete_recent_workspace_group_removes_delta_checkouts_saved_by_older_builds",
+            "test_delete_recent_workspace_group_preserves_distinct_saved_identities",
         )
         .await;
         let clone = || {
@@ -7165,11 +7162,14 @@ mod tests {
                     .len(),
             ),
             (
-                vec![PathList::new(&[path!("/repo")])],
+                vec![
+                    PathList::new(&[path!("/repo")]),
+                    PathList::new(&[path!("/repo/.delta/clones/a/repo.git")]),
+                ],
                 Vec::new(),
                 0,
-                vec![WorkspaceId(2), WorkspaceId(1)],
-                0,
+                vec![WorkspaceId(2)],
+                1,
             )
         );
     }

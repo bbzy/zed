@@ -38,6 +38,7 @@ use ui::{
 };
 use update_version::UpdateVersion;
 use util::ResultExt;
+use util::paths::PathStyle;
 use workspace::{AccessibleMode, MultiWorkspace, ToggleWorktreeSecurity, Workspace};
 
 use zed_actions::OpenRemote;
@@ -950,12 +951,18 @@ mod tests {
             fs.insert_file(file, content.into_bytes()).await;
         }
         let project = Project::test(fs, [source, checkout], cx).await;
-        project
-            .update(cx, |project, cx| project.git_scans_complete(cx))
-            .await;
-
         let identities = project.read_with(cx, |project, cx| {
-            let worktree_paths = project.worktree_paths(cx);
+            let mut worktree_paths = project.worktree_paths(cx);
+            assert!(worktree_paths.delta_clone(checkout).is_none());
+            worktree_paths.add_path(source, checkout);
+            worktree_paths.set_delta_clone(
+                checkout,
+                Some(project::DeltaClone {
+                    path: clone.to_path_buf(),
+                    is_linked_worktree: false,
+                    checkout_path: Some(checkout.to_path_buf()),
+                }),
+            );
             [source, checkout].map(|folder_path| {
                 delta_checkout_identity(&worktree_paths, folder_path, PathStyle::local())
                     .map(|(source_path, worktree_name)| (source_path.to_path_buf(), worktree_name))

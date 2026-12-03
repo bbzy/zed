@@ -13184,10 +13184,6 @@ async fn test_remote_folders_keep_chevrons(cx: &mut gpui::TestAppContext) {
                 removed_entries: vec![],
                 scan_id: 1,
                 is_last_update: false,
-                updated_repositories: vec![],
-                removed_repositories: vec![],
-                root_repo_common_dir: None,
-                root_repo_is_linked_worktree: false,
             });
     });
 

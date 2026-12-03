@@ -2913,7 +2913,7 @@ impl LspStore {
             return Task::ready(Ok(Vec::new()));
         }
         if self.upstream_client().is_some() {
-            let point = offset.to_point_utf16(&buffer.read(cx).snapshot());
+            let position = buffer.read(cx).anchor_after(offset);
             let task = self.request_remote_syntax_symbols(
                 buffer,
                 offset,
@@ -2926,7 +2926,7 @@ impl LspStore {
                 let response = task.await?;
                 let store = store.upgrade().context("Symbol query store was released")?;
                 let core = GetCompletions {
-                    position: point,
+                    position,
                     server_id: None,
                     context: lsp::CompletionContext {
                         trigger_kind: lsp::CompletionTriggerKind::INVOKED,
