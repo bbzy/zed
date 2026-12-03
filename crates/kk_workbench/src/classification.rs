@@ -226,8 +226,8 @@ impl Snapshot {
             .get(target_index)
             .context("Missing classification target")?;
         let mut history_files = Vec::new();
-        for revision in &chain {
-            history_files.extend(
+        for revision in chain.iter().skip(base_index + 1).rev() {
+            history_files.push(
                 self.changed_files(&DiffScope::Change(revision.revset()))
                     .await?,
             );
@@ -237,22 +237,23 @@ impl Snapshot {
         for selection in files {
             let mut paths = HashSet::from([selection.file.path.clone()]);
             if selection.ranges.is_none() {
-                if let Some(original) = &selection.file.renamed_from {
+                if selection.file.change_type == crate::ChangeKind::Renamed
+                    && let Some(original) = &selection.file.renamed_from
+                {
                     paths.insert(original.clone());
                 }
-                loop {
-                    let previous = paths.len();
-                    for file in &history_files {
-                        if let Some(original) = &file.renamed_from
-                            && (paths.contains(&file.path) || paths.contains(original))
-                        {
-                            paths.insert(file.path.clone());
-                            paths.insert(original.clone());
-                        }
-                    }
-                    if paths.len() == previous {
-                        break;
-                    }
+                // Follow origins one commit at a time. A later rename of a selected
+                // deletion belongs to the remaining history, as does a copy's donor.
+                for files in &history_files {
+                    let origins = files
+                        .iter()
+                        .filter(|file| {
+                            file.change_type == crate::ChangeKind::Renamed
+                                && paths.contains(&file.path)
+                        })
+                        .filter_map(|file| file.renamed_from.clone())
+                        .collect::<Vec<_>>();
+                    paths.extend(origins);
                 }
             }
             for path in paths {

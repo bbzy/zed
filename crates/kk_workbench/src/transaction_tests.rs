@@ -1133,6 +1133,66 @@ fn failed_or_stale_classifications_never_publish_private_changes() -> Result<()>
 }
 
 #[test]
+fn classifying_a_deleted_path_leaves_its_later_rename_in_place() -> Result<()> {
+    smol::block_on(async {
+        let fixture = Fixture::create()?;
+        let old = fixture.root().join("old.txt");
+        let new = fixture.root().join("new.txt");
+        fs::write(&old, "original contents\n")?;
+        fixture.run(&["new", "-m", "rewrite contents"])?;
+        fs::write(&old, "completely different contents\n")?;
+        fixture.run(&["new", "-m", "rename"])?;
+        fs::rename(&old, &new)?;
+        fixture.run(&["new", "-m", "head"])?;
+
+        let repository = fixture.repository().await?;
+        let before = repository.snapshot(true).await?;
+        let base = before.exact_revision("@---").await?;
+        let scope = DiffScope::Comparison {
+            base: base.revset(),
+            target: "@".into(),
+        };
+        let file = selection(&before, scope, "old.txt", None).await?;
+        assert_eq!(file.file.change_type, ChangeKind::Deleted);
+        let rename = before.exact_revision("@-").await?;
+        assert_eq!(
+            selection(&before, DiffScope::Change(rename.revset()), "new.txt", None)
+                .await?
+                .file
+                .change_type,
+            ChangeKind::Renamed
+        );
+
+        let request = ClassificationRequest {
+            comparison: base.revset(),
+            range_start: None,
+            source: None,
+            target: ClassificationTarget::Category(Category::Reviewed),
+            files: vec![file],
+        };
+        let result = before
+            .prepare_classification(&request)
+            .await?
+            .publish()
+            .await?;
+        let after = &result.publication.snapshot;
+        for path in ["old.txt", "new.txt"] {
+            assert!(
+                after
+                    .file_content_if_exists(&result.destination.revset(), path)
+                    .await?
+                    .is_none()
+            );
+        }
+        assert_eq!(
+            after.file_content(&rename.revset(), "new.txt").await?,
+            b"completely different contents\n"
+        );
+        Ok(())
+    })
+}
+
+#[test]
 fn classification_preserves_renames_modes_and_side_branch_snapshots() -> Result<()> {
     smol::block_on(async {
         let fixture = Fixture::create()?;
