@@ -1,6 +1,6 @@
 use crate::remote_editing_tests::init_test_with_fs;
 use fs::FakeFs;
-use gpui::{AppContext as _, Entity, FutureExt as _, TestAppContext};
+use gpui::{AppContext as _, Entity, TestAppContext};
 use language::{Buffer, Language, LanguageConfig, LanguageMatcher, OffsetRangeExt};
 use project::Project;
 use serde_json::json;
@@ -8,6 +8,18 @@ use std::sync::Arc;
 use util::rel_path::rel_path;
 
 async fn setup(
+    cx: &mut TestAppContext,
+    server_cx: &mut TestAppContext,
+) -> (
+    Entity<Project>,
+    Entity<Buffer>,
+    Entity<crate::HeadlessProject>,
+) {
+    setup_with_index(true, cx, server_cx).await
+}
+
+async fn setup_with_index(
+    enabled: bool,
     cx: &mut TestAppContext,
     server_cx: &mut TestAppContext,
 ) -> (
@@ -60,6 +72,11 @@ async fn setup(
         .unwrap()
         .0;
     let worktree_id = worktree.read_with(cx, |worktree, _| worktree.id());
+    project.update(cx, |project, cx| {
+        project.lsp_store().update(cx, |store, cx| {
+            store.set_symbol_worktree_enabled(worktree_id, enabled, cx)
+        })
+    });
     let buffer = project
         .update(cx, |project, cx| {
             project.open_buffer((worktree_id, rel_path("src/main.cpp")), cx)
@@ -454,6 +471,11 @@ async fn syntax_symbols_remote_prebuild_keeps_heartbeat_and_file_requests_respon
         .unwrap()
         .0;
     let worktree_id = worktree.read_with(cx, |worktree, _| worktree.id());
+    project.update(cx, |project, cx| {
+        project.lsp_store().update(cx, |store, cx| {
+            store.set_symbol_worktree_enabled(worktree_id, true, cx)
+        })
+    });
     cx.run_until_parked();
     server_cx
         .executor()
@@ -503,25 +525,21 @@ async fn syntax_symbols_remote_prebuild_keeps_heartbeat_and_file_requests_respon
 }
 
 #[gpui::test(iterations = 5)]
-async fn syntax_symbols_remote_global_setting_controls_server_prebuild(
+async fn syntax_symbols_remote_root_toggle_controls_server_prebuild(
     cx: &mut TestAppContext,
     server_cx: &mut TestAppContext,
 ) {
-    cx.update(|cx| {
-        let settings = settings::SettingsStore::test(cx);
-        cx.set_global(settings);
-    });
+    let (project, buffer, headless) = setup_with_index(false, cx, server_cx).await;
+    let id = buffer.read_with(cx, |buffer, cx| buffer.file().unwrap().worktree_id(cx));
     let set_tree_sitter = |enabled, cx: &mut TestAppContext| {
-        cx.update(|cx| {
-            settings::SettingsStore::update(cx, |settings, cx| {
-                settings.update_user_settings(cx, |content| {
-                    content.project.enable_tree_sitter = Some(enabled);
-                });
-            });
+        project.update(cx, |project, cx| {
+            project.lsp_store().update(cx, |store, cx| {
+                store.set_symbol_worktree_enabled(id, enabled, cx)
+            })
         });
     };
     set_tree_sitter(false, cx);
-    let (project, buffer, headless) = setup(cx, server_cx).await;
+    cx.run_until_parked();
     let store = headless.read_with(server_cx, |project, _| project.lsp_store.clone());
     let remote = project.read_with(cx, |project, _| project.remote_client().unwrap());
     let client = remote.read_with(cx, |remote, _| remote.proto_client());
@@ -586,6 +604,7 @@ async fn syntax_symbols_remote_global_setting_controls_server_prebuild(
             project_id: rpc::proto::REMOTE_SERVER_PROJECT_ID,
             revision: 1,
             enabled: false,
+            ..Default::default()
         })
         .unwrap();
     cx.run_until_parked();
@@ -599,49 +618,12 @@ async fn syntax_symbols_remote_global_setting_controls_server_prebuild(
     );
 }
 
-async fn wait_for_remote_root_setting(
-    id: project::WorktreeId,
-    enabled: Option<bool>,
-    cx: &mut TestAppContext,
-) {
-    let (sender, receiver) = futures::channel::oneshot::channel();
-    let _subscription = cx.update(|cx| {
-        let mut sender = Some(sender);
-        let mut check = move |cx: &mut gpui::App| {
-            let value = cx
-                .global::<settings::SettingsStore>()
-                .local_settings(id)
-                .find(|(path, _)| path.is_empty())
-                .and_then(|(_, root)| root.enable_tree_sitter);
-            if value == enabled
-                && let Some(sender) = sender.take()
-            {
-                sender.send(()).unwrap();
-            }
-        };
-        check(cx);
-        cx.observe_global::<settings::SettingsStore>(check)
-    });
-    receiver
-        .with_timeout(std::time::Duration::from_secs(3), &cx.executor())
-        .await
-        .expect("remote root setting should be synchronized")
-        .unwrap();
-}
-
 #[gpui::test(iterations = 5)]
-async fn syntax_symbols_remote_root_settings_override_global(
+async fn syntax_symbols_remote_roots_toggle_independently(
     cx: &mut TestAppContext,
     server_cx: &mut TestAppContext,
 ) {
     let (project, buffer, headless) = setup(cx, server_cx).await;
-    cx.update(|cx| {
-        settings::SettingsStore::update(cx, |settings, cx| {
-            settings.update_user_settings(cx, |content| {
-                content.project.enable_tree_sitter = Some(false);
-            });
-        });
-    });
     let fs = headless.read_with(server_cx, |project, _| project.fs.clone());
     let root = std::path::Path::new("/remote-symbols");
     fs.create_dir(&root.join(".zed")).await.unwrap();
@@ -675,7 +657,7 @@ async fn syntax_symbols_remote_root_settings_override_global(
     cx.run_until_parked();
 
     let root_id = buffer.read_with(cx, |buffer, cx| buffer.file().unwrap().worktree_id(cx));
-    wait_for_remote_root_setting(root_id, Some(true), cx).await;
+
     let enabled_offset = buffer.read_with(cx, |buffer, _| buffer.text().rfind("reset").unwrap());
     assert!(
         project
@@ -731,10 +713,35 @@ async fn syntax_symbols_remote_root_settings_override_global(
             .is_some_and(|locations| !locations.is_empty())
     );
 
+    project.update(cx, |project, cx| {
+        project.lsp_store().update(cx, |store, cx| {
+            store.refresh_symbol_worktree(root_id, true, cx)
+        })
+    });
+    cx.run_until_parked();
+    server_cx
+        .executor()
+        .advance_clock(std::time::Duration::from_millis(250));
+    cx.run_until_parked();
+    let lines = headless.read_with(server_cx, |project, cx| {
+        project.lsp_store.read(cx).syntax_index_log_since(0).2
+    });
+    assert!(
+        lines
+            .iter()
+            .rev()
+            .find(|line| line.contains("disk reused"))
+            .is_some_and(|line| line.contains("0 disk reused, 0 memory reused"))
+    );
     fs.write(&root.join(".zed/settings.json"), b"{}")
         .await
         .unwrap();
-    wait_for_remote_root_setting(root_id, None, cx).await;
+    project.update(cx, |project, cx| {
+        project.lsp_store().update(cx, |store, cx| {
+            store.set_symbol_worktree_enabled(root_id, false, cx)
+        })
+    });
+    cx.run_until_parked();
     assert!(
         project
             .update(cx, |project, cx| project.definitions(

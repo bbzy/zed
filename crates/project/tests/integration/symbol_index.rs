@@ -33,6 +33,12 @@ async fn setup(cx: &mut TestAppContext) -> (Arc<FakeFs>, Entity<Project>, Entity
     )
     .await;
     let project = Project::test(fs.clone(), [path!("/symbols").as_ref()], cx).await;
+    project.update(cx, |project, cx| {
+        let id = project.visible_worktrees(cx).next().unwrap().read(cx).id();
+        project.lsp_store().update(cx, |store, cx| {
+            store.set_symbol_worktree_enabled(id, true, cx)
+        });
+    });
     project
         .read_with(cx, |project, _| project.languages().clone())
         .add(cpp_language());
@@ -177,6 +183,12 @@ async fn syntax_symbols_preserve_lsp_results_and_fall_back_on_empty(cx: &mut Tes
     fs.insert_tree(path!("/symbols"), json!({ "main.cpp": text }))
         .await;
     let project = Project::test(fs, [path!("/symbols").as_ref()], cx).await;
+    project.update(cx, |project, cx| {
+        let id = project.visible_worktrees(cx).next().unwrap().read(cx).id();
+        project.lsp_store().update(cx, |store, cx| {
+            store.set_symbol_worktree_enabled(id, true, cx)
+        });
+    });
     let languages = project.read_with(cx, |project, _| project.languages().clone());
     languages.add(cpp_language());
     let mut servers = languages.register_fake_lsp(
@@ -398,6 +410,12 @@ async fn syntax_symbols_normalize_crlf_and_decode_bom_files(cx: &mut TestAppCont
         .await;
     }
     let project = Project::test(fs, [path!("/symbols").as_ref()], cx).await;
+    project.update(cx, |project, cx| {
+        let id = project.visible_worktrees(cx).next().unwrap().read(cx).id();
+        project.lsp_store().update(cx, |store, cx| {
+            store.set_symbol_worktree_enabled(id, true, cx)
+        });
+    });
     project
         .read_with(cx, |project, _| project.languages().clone())
         .add(cpp_language());

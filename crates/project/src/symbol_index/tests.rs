@@ -32,6 +32,7 @@ async fn setup(cx: &mut TestAppContext) -> (Arc<FakeFs>, Entity<Project>, Entity
         "widget.hpp": "struct Widget { void reset(); int field; };"
     })).await;
     let project = Project::test(fs.clone(), [std::path::Path::new("/symbols")], cx).await;
+    set_tree_sitter(&project, true, cx);
     project.read_with(cx, |project, _| project.languages().add(cpp_language()));
     let buffer = project
         .update(cx, |project, cx| {
@@ -41,6 +42,70 @@ async fn setup(cx: &mut TestAppContext) -> (Arc<FakeFs>, Entity<Project>, Entity
         .unwrap();
     cx.run_until_parked();
     (fs, project, buffer)
+}
+
+#[gpui::test]
+async fn incremental_refresh_finds_header_after_missed_file_events(cx: &mut TestAppContext) {
+    let (fs, project, buffer) = setup(cx).await;
+    let source = "#include \"texture.hpp\"\nvoid use(Texture *texture) { texture->PixelFormat(); }";
+    buffer.update(cx, |buffer, cx| buffer.set_text(source, cx));
+    let offset = source.find("PixelFormat").unwrap();
+    let definitions = |cx: &mut TestAppContext| {
+        project.update(cx, |project, cx| project.definitions(&buffer, offset, cx))
+    };
+    assert!(
+        definitions(cx)
+            .await
+            .unwrap()
+            .is_none_or(|targets| targets.is_empty())
+    );
+    fs.pause_events();
+    fs.insert_file(
+        "/symbols/texture.hpp",
+        b"struct Texture { int PixelFormat(); };".to_vec(),
+    )
+    .await;
+    fs.clear_buffered_events();
+    fs.unpause_events_and_flush();
+    let refresh = |cx: &mut TestAppContext| {
+        project.update(cx, |project, cx| {
+            let id = project_path(&buffer, cx).unwrap().worktree_id;
+            project
+                .lsp_store()
+                .update(cx, |store, cx| store.refresh_symbol_worktree(id, false, cx));
+        });
+        scheduled_prebuild(&project, cx)
+    };
+    let disk = refresh(cx).await.unwrap();
+    assert!(
+        disk.entries
+            .keys()
+            .any(|file| file.path.as_unix_str() == "texture.hpp")
+    );
+    assert!(
+        definitions(cx)
+            .await
+            .unwrap()
+            .is_some_and(|targets| !targets.is_empty())
+    );
+    fs.pause_events();
+    fs::Fs::remove_file(
+        &*fs,
+        std::path::Path::new("/symbols/texture.hpp"),
+        Default::default(),
+    )
+    .await
+    .unwrap();
+    fs.clear_buffered_events();
+    fs.unpause_events_and_flush();
+    assert!(
+        !refresh(cx)
+            .await
+            .unwrap()
+            .entries
+            .keys()
+            .any(|file| file.path.as_unix_str() == "texture.hpp")
+    );
 }
 
 #[gpui::test]
@@ -719,6 +784,7 @@ async fn syntax_index_retries_files_after_a_failed_read(cx: &mut TestAppContext)
         &mut IndexProgress::new(async_channel::unbounded().0),
         &AtomicBool::new(false),
         &HashSet::default(),
+        &HashMap::default(),
     )
     .await
     .unwrap();
@@ -749,6 +815,7 @@ async fn syntax_index_retries_files_after_a_failed_read(cx: &mut TestAppContext)
             &mut IndexProgress::new(progress_tx.clone()),
             &AtomicBool::new(false),
             &HashSet::default(),
+            &HashMap::default(),
         )
         .await
         .unwrap();
@@ -769,6 +836,7 @@ async fn syntax_index_retries_files_after_a_failed_read(cx: &mut TestAppContext)
         &mut IndexProgress::new(progress_tx.clone()),
         &AtomicBool::new(false),
         &HashSet::default(),
+        &HashMap::default(),
     )
     .await
     .unwrap();
@@ -1167,19 +1235,17 @@ fn scheduled_prebuild(project: &Entity<Project>, cx: &mut TestAppContext) -> Sha
     })
 }
 
-fn set_tree_sitter(enabled: bool, cx: &mut TestAppContext) {
-    cx.update(|cx| {
-        SettingsStore::update(cx, |settings, cx| {
-            settings.update_user_settings(cx, |content| {
-                content.project.enable_tree_sitter = Some(enabled);
-            });
+fn set_tree_sitter(project: &Entity<Project>, enabled: bool, cx: &mut TestAppContext) {
+    project.update(cx, |project, cx| {
+        let id = project.visible_worktrees(cx).next().unwrap().read(cx).id();
+        project.lsp_store().update(cx, |store, cx| {
+            store.set_symbol_worktree_enabled(id, enabled, cx)
         });
     });
-    cx.run_until_parked();
 }
 
 #[gpui::test]
-async fn syntax_index_global_setting_cancels_prebuild_and_resumes(cx: &mut TestAppContext) {
+async fn syntax_index_root_toggle_cancels_prebuild_and_resumes(cx: &mut TestAppContext) {
     let (_, project, buffer) = setup(cx).await;
     let store = project.read_with(cx, |project, _| project.lsp_store());
     let build_lock = store.read_with(cx, |store, _| store.syntax_index_build_lock_for_test());
@@ -1187,7 +1253,7 @@ async fn syntax_index_global_setting_cancels_prebuild_and_resumes(cx: &mut TestA
     let pending = scheduled_prebuild(&project, cx);
     assert!(store.read_with(cx, |store, _| store.syntax_index_progress().is_some()));
 
-    set_tree_sitter(false, cx);
+    set_tree_sitter(&project, false, cx);
     assert!(store.read_with(cx, |store, _| store.syntax_index_progress().is_none()));
     assert!(store.read_with(cx, |store, _| store.symbol_index.scans.lock().is_empty()));
     assert!(!project.read_with(cx, |project, cx| {
@@ -1204,7 +1270,7 @@ async fn syntax_index_global_setting_cancels_prebuild_and_resumes(cx: &mut TestA
     assert!(pending.await.is_err());
     drop(guard);
 
-    set_tree_sitter(true, cx);
+    set_tree_sitter(&project, true, cx);
     assert!(scheduled_prebuild(&project, cx).await.is_ok());
     assert!(
         project
@@ -1216,9 +1282,8 @@ async fn syntax_index_global_setting_cancels_prebuild_and_resumes(cx: &mut TestA
 }
 
 #[gpui::test]
-async fn syntax_index_uses_only_opened_root_settings(cx: &mut TestAppContext) {
+async fn syntax_index_uses_only_explicitly_enabled_roots(cx: &mut TestAppContext) {
     let (fs, project, parent_buffer) = setup(cx).await;
-    set_tree_sitter(false, cx);
     fs.insert_tree(
         "/symbols/child",
         json!({
@@ -1331,19 +1396,10 @@ async fn syntax_index_uses_only_opened_root_settings(cx: &mut TestAppContext) {
     );
     drop(prepared);
 
-    fs.insert_file("/symbols/.zed/settings.json", b"{}".to_vec())
-        .await;
-    cx.run_until_parked();
+    set_tree_sitter(&project, false, cx);
     assert!(!project.read_with(cx, |project, cx| {
         project.supports_syntax_symbols(&parent_buffer, cx)
     }));
-
-    set_tree_sitter(true, cx);
-    project.read_with(cx, |project, cx| {
-        assert!(project.supports_syntax_symbols(&parent_buffer, cx));
-        assert!(project.supports_syntax_symbols(&other_buffer, cx));
-        assert!(!project.supports_syntax_symbols(&child_buffer, cx));
-    });
 }
 
 #[gpui::test]
@@ -1369,6 +1425,10 @@ async fn syntax_index_uses_rkyv_postings_for_definitions_and_references(cx: &mut
         .unwrap();
     }
     let project = Project::test(fs::RealFs::new(cx.executor()), [root.as_path()], cx).await;
+    cx.executor().advance_clock(Duration::from_millis(250));
+    cx.run_until_parked();
+    assert!(!root.join(".tree-sitter").exists());
+    set_tree_sitter(&project, true, cx);
     project.read_with(cx, |project, _| project.languages().add(cpp_language()));
     let archive = ArchiveDirectory::open(&root).unwrap();
     let writer = archive.lock().unwrap();
@@ -1420,10 +1480,10 @@ async fn syntax_index_uses_rkyv_postings_for_definitions_and_references(cx: &mut
                 })
         );
     });
+    let cold_reads_for_refresh = cold.source_reads;
     drop((definitions, references, buffer, project, cold));
     cx.run_until_parked();
 
-    set_tree_sitter(false, cx);
     let reopened = Project::test(fs::RealFs::new(cx.executor()), [root.as_path()], cx).await;
     reopened.read_with(cx, |project, _| project.languages().add(cpp_language()));
     cx.executor().advance_clock(Duration::from_millis(250));
@@ -1434,22 +1494,7 @@ async fn syntax_index_uses_rkyv_postings_for_definitions_and_references(cx: &mut
         assert!(store.symbol_index.scans.lock().is_empty());
     });
 
-    let worktree_id = reopened.read_with(cx, |project, cx| {
-        project.visible_worktrees(cx).next().unwrap().read(cx).id()
-    });
-    cx.update(|cx| {
-        SettingsStore::update(cx, |settings, cx| {
-            settings
-                .set_local_settings(
-                    worktree_id,
-                    settings::LocalSettingsPath::InWorktree(RelPath::empty_arc()),
-                    settings::LocalSettingsKind::Settings,
-                    Some(r#"{ "enable_tree_sitter": true }"#),
-                    cx,
-                )
-                .unwrap();
-        });
-    });
+    set_tree_sitter(&reopened, true, cx);
     let warm = scheduled_prebuild(&reopened, cx).await.unwrap();
     assert_eq!(warm.source_reads, 0);
     assert!(!warm.archives.is_empty());
@@ -1466,6 +1511,28 @@ async fn syntax_index_uses_rkyv_postings_for_definitions_and_references(cx: &mut
         );
         assert_eq!(store.syntax_index_progress(), None);
     });
+
+    let refresh = |full, cx: &mut TestAppContext| {
+        reopened.update(cx, |project, cx| {
+            let id = project.visible_worktrees(cx).next().unwrap().read(cx).id();
+            project
+                .lsp_store()
+                .update(cx, |store, cx| store.refresh_symbol_worktree(id, full, cx));
+        });
+        scheduled_prebuild(&reopened, cx)
+    };
+    std::fs::write(root.join("new.hpp"), "struct NewlyAdded {};").unwrap();
+    let incremental = refresh(false, cx).await.unwrap();
+    assert!(
+        incremental
+            .entries
+            .keys()
+            .any(|path| path.path.as_unix_str() == "new.hpp")
+    );
+    assert!(incremental.source_reads < cold_reads_for_refresh);
+    let rebuilt = refresh(true, cx).await.unwrap();
+    assert!(rebuilt.source_reads >= cold_reads_for_refresh);
+    assert_eq!(rebuilt.entries.len(), incremental.entries.len());
 }
 
 #[test]

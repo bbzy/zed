@@ -5455,18 +5455,6 @@ async fn test_disabling_symbol_indexing_preserves_buffer_highlights(cx: &mut Tes
         assert_highlights(&buffer.snapshot(), "original");
     });
 
-    cx.update(|cx| {
-        cx.update_global::<SettingsStore, _>(|settings, cx| {
-            settings.update_user_settings(cx, |content| {
-                content.project.enable_tree_sitter = Some(false)
-            });
-        });
-    });
-    cx.run_until_parked();
-    buffer.read_with(cx, |buffer, _| {
-        assert_highlights(&buffer.snapshot(), "original");
-    });
-
     let opened =
         cx.new(|cx| Buffer::local("fn opened() {}", cx).with_language(language.clone(), cx));
     cx.run_until_parked();

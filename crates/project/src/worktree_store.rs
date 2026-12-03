@@ -927,38 +927,40 @@ impl WorktreeStore {
         cx.background_spawn(async move { task.await.map_err(|error| (*error).cloned()) })
     }
 
-    pub(super) fn sync_tree_sitter_settings(&mut self, force: bool, cx: &App) {
-        let Some((client, _)) = self.upstream_client() else {
-            return;
-        };
-        if !client.supports_tree_sitter_settings() {
+    pub(crate) fn tree_sitter_enabled(&self, id: WorktreeId) -> bool {
+        self.tree_sitter_settings
+            .as_ref()
+            .is_some_and(|settings| settings.enabled_worktree_ids.contains(&id.to_proto()))
+    }
+
+    pub(crate) fn set_tree_sitter_enabled(&mut self, id: WorktreeId, enabled: bool) {
+        if enabled == self.tree_sitter_enabled(id) {
             return;
         }
+        let settings = self.tree_sitter_settings.get_or_insert_default();
+        if enabled {
+            settings.enabled_worktree_ids.push(id.to_proto());
+        } else {
+            settings
+                .enabled_worktree_ids
+                .retain(|other| *other != id.to_proto());
+        }
+        self.sync_tree_sitter_settings();
+    }
 
-        let enabled = language::language_settings::TreeSitterSettings::symbol_index_enabled(cx);
-        if force
-            || self
-                .tree_sitter_settings
-                .as_ref()
-                .is_none_or(|state| state.enabled != enabled)
+    pub(super) fn sync_tree_sitter_settings(&mut self) {
+        if let Some((client, _)) = self.upstream_client()
+            && client.supports_tree_sitter_settings()
         {
-            let settings = self.tree_sitter_settings(enabled);
-            client.send(settings).log_err();
+            client.send(self.next_tree_sitter_settings()).log_err();
         }
     }
 
-    fn tree_sitter_settings(&mut self, enabled: bool) -> proto::UpdateTreeSitterSettings {
-        let revision = self
-            .tree_sitter_settings
-            .as_ref()
-            .map_or(1, |state| state.revision + 1);
-        let settings = proto::UpdateTreeSitterSettings {
-            project_id: REMOTE_SERVER_PROJECT_ID,
-            revision,
-            enabled,
-        };
-        self.tree_sitter_settings = Some(settings.clone());
-        settings
+    fn next_tree_sitter_settings(&mut self) -> proto::UpdateTreeSitterSettings {
+        let settings = self.tree_sitter_settings.get_or_insert_default();
+        settings.project_id = REMOTE_SERVER_PROJECT_ID;
+        settings.revision += 1;
+        settings.clone()
     }
 
     fn create_remote_worktree(
@@ -982,8 +984,7 @@ impl WorktreeStore {
         }
 
         let tree_sitter_settings = if client.supports_tree_sitter_settings() {
-            let enabled = language::language_settings::TreeSitterSettings::symbol_index_enabled(cx);
-            Some(self.tree_sitter_settings(enabled))
+            Some(self.next_tree_sitter_settings())
         } else {
             None
         };

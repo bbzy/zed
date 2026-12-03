@@ -453,7 +453,8 @@ message Envelope {
     UpdateSyntaxIndexProgress update_syntax_index_progress = 510;
     GetRemoteServerVersion get_remote_server_version = 511;
     GetRemoteServerVersionResponse get_remote_server_version_response = 512;
-    UpdateTreeSitterSettings update_tree_sitter_settings = 513; // current max
+    UpdateTreeSitterSettings update_tree_sitter_settings = 513;
+    RefreshTreeSitterIndex refresh_tree_sitter_index = 514; // current max
   }
 
   reserved 87 to 88;

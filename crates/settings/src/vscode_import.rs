@@ -532,7 +532,6 @@ impl VsCodeSettings {
                 file_types: self.file_types(),
             },
             worktree: self.worktree_settings_content(),
-            enable_tree_sitter: None,
             lsp: Default::default(),
             terminal: None,
             dap: Default::default(),

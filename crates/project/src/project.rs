@@ -1649,12 +1649,6 @@ impl Project {
             });
 
             cx.subscribe(&remote, Self::on_remote_client_event).detach();
-            cx.observe_global::<SettingsStore>(|project, cx| {
-                project.worktree_store.update(cx, |store, cx| {
-                    store.sync_tree_sitter_settings(false, cx);
-                });
-            })
-            .detach();
 
             let this = Self {
                 buffer_ordered_messages_tx: tx,
@@ -3853,8 +3847,8 @@ impl Project {
                 cx.emit(Event::DisconnectedFromRemote { server_not_running });
             }
             &remote::RemoteClientEvent::Reconnected => {
-                self.worktree_store.update(cx, |store, cx| {
-                    store.sync_tree_sitter_settings(true, cx);
+                self.worktree_store.update(cx, |store, _| {
+                    store.sync_tree_sitter_settings();
                 });
             }
         }

@@ -36,7 +36,14 @@ message Entry {
 message UpdateTreeSitterSettings {
   uint64 project_id = 1;
   uint64 revision = 2;
-  bool enabled = 3;
+  bool enabled = 3; // Compatibility with clients using the legacy global setting.
+  repeated uint64 enabled_worktree_ids = 4;
+}
+
+message RefreshTreeSitterIndex {
+  uint64 project_id = 1;
+  uint64 worktree_id = 2;
+  bool full = 3;
 }
 
 message AddWorktree {

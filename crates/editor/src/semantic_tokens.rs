@@ -2496,6 +2496,17 @@ mod tests {
                 },
             );
 
+        let workspace = cx.workspace.clone();
+        let set_index = |enabled, cx: &mut EditorLspTestContext| {
+            cx.update(|_, cx| {
+                let project = workspace.read(cx).project().read(cx);
+                let id = project.visible_worktrees(cx).next().unwrap().read(cx).id();
+                project.lsp_store().update(cx, |store, cx| {
+                    store.set_symbol_worktree_enabled(id, enabled, cx)
+                });
+            });
+        };
+        set_index(true, &mut cx);
         cx.set_state("ˇfn main() {}");
         assert!(full_request.next().await.is_some());
         cx.run_until_parked();
@@ -2506,13 +2517,7 @@ mod tests {
             "Semantic tokens should be present before disabling the setting"
         );
 
-        cx.update(|_, cx| {
-            SettingsStore::update_global(cx, |store, cx| {
-                store.update_user_settings(cx, |settings| {
-                    settings.project.enable_tree_sitter = Some(false)
-                });
-            });
-        });
+        set_index(false, &mut cx);
         cx.run_until_parked();
         assert_eq!(
             extract_semantic_highlights(&cx.editor, &cx),

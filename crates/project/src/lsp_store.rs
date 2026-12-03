@@ -4849,6 +4849,7 @@ impl LspStore {
         client.add_entity_message_handler(Self::handle_cancel_syntax_symbols);
         client.add_entity_message_handler(Self::handle_syntax_index_progress);
         client.add_entity_message_handler(Self::handle_update_tree_sitter_settings);
+        client.add_entity_message_handler(Self::handle_refresh_tree_sitter_index);
         client.add_entity_message_handler(Self::handle_lsp_query_response);
         client.add_entity_request_handler(Self::handle_restart_language_servers);
         client.add_entity_request_handler(Self::handle_stop_language_servers);

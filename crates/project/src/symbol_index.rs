@@ -21,7 +21,7 @@ use gpui::{App, AppContext as _, Context, Entity, FutureExt as _, Global, Priori
 use language::{
     Buffer, BufferSnapshot, CodeLabel, Language, LanguageRegistry, Location, ToOffset,
     ToPointUtf16,
-    language_settings::{AllLanguageSettings, TreeSitterSettings},
+    language_settings::AllLanguageSettings,
     symbol_index::{Document, Index, IndexFile, IndexSource, SymbolLanguage, SymbolLocation},
 };
 use parking_lot::Mutex;
@@ -205,10 +205,6 @@ impl SymbolIndexStore {
     pub(super) fn local(cx: &mut App) -> Self {
         Self {
             build_lock: cx.default_global::<SymbolIndexBuildQueue>().0.clone(),
-            scope: RefCell::new(SymbolIndexScope {
-                fallback_enabled: TreeSitterSettings::symbol_index_enabled(cx),
-                ..Default::default()
-            }),
             ..Self::default()
         }
     }
@@ -216,13 +212,13 @@ impl SymbolIndexStore {
 
 #[derive(Default, PartialEq, Eq)]
 struct SymbolIndexScope {
-    fallback_enabled: bool,
     enabled_worktrees: HashSet<worktree::WorktreeId>,
 }
 
 #[derive(Default)]
 pub(super) struct IndexJobs {
     pub(super) generation: usize,
+    manual_refresh: HashMap<worktree::WorktreeId, bool>,
     settings_generation: usize,
     settings: Option<Arc<DiskLanguageSettings>>,
     disk: Option<Arc<DiskIndex>>,
@@ -1848,27 +1844,88 @@ impl LspStore {
     fn symbol_source_enabled(&self, path: Option<&ProjectPath>, cx: &App) -> bool {
         match path {
             Some(path) => self.symbol_worktree_enabled(path.worktree_id, cx),
-            None => self.symbol_index_fallback_enabled(cx),
+            None => false,
         }
     }
 
-    fn symbol_worktree_enabled(&self, id: worktree::WorktreeId, cx: &App) -> bool {
-        // With no explicit root value, the SSH client's global value also participates.
-        cx.try_global::<SettingsStore>()
-            .and_then(|settings| settings.local_settings(id).next())
-            .filter(|(path, _)| path.as_ref() == RelPath::empty())
-            .and_then(|(_, root)| root.enable_tree_sitter)
-            .unwrap_or_else(|| self.symbol_index_fallback_enabled(cx))
+    pub fn symbol_worktree_enabled(&self, id: worktree::WorktreeId, cx: &App) -> bool {
+        if let Some(settings) = self.symbol_index.remote_settings.borrow().as_ref() {
+            return settings.enabled_worktree_ids.contains(&id.to_proto());
+        }
+        self.worktree_store().read(cx).tree_sitter_enabled(id)
     }
 
-    fn symbol_index_fallback_enabled(&self, cx: &App) -> bool {
-        TreeSitterSettings::symbol_index_enabled(cx)
-            && self
-                .symbol_index
-                .remote_settings
-                .borrow()
-                .as_ref()
-                .is_none_or(|settings| settings.enabled)
+    pub fn set_symbol_worktree_enabled(
+        &self,
+        id: worktree::WorktreeId,
+        enabled: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.worktree_store()
+            .update(cx, |store, _| store.set_tree_sitter_enabled(id, enabled));
+        self.update_symbol_index_settings(cx);
+        cx.notify();
+    }
+
+    pub fn refresh_symbol_worktree(
+        &self,
+        id: worktree::WorktreeId,
+        full: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.symbol_worktree_enabled(id, cx) {
+            return;
+        }
+        if let Some((client, project_id)) = self.upstream_client() {
+            client
+                .send(proto::RefreshTreeSitterIndex {
+                    project_id,
+                    worktree_id: id.to_proto(),
+                    full,
+                })
+                .log_err();
+            return;
+        }
+        let index = &self.symbol_index;
+        index.disk_build.lock().take();
+        index.scans.lock().remove(&id);
+        if full {
+            let mut cache = index.cache.lock();
+            let removed: Vec<_> = cache
+                .entries
+                .keys()
+                .filter(|path| path.worktree_id == id)
+                .cloned()
+                .collect();
+            for path in removed {
+                cache.remove(&path);
+            }
+        }
+        {
+            let mut jobs = index.jobs.lock();
+            jobs.generation = jobs.generation.wrapping_add(1);
+            jobs.pending.clear();
+            jobs.manual_refresh
+                .entry(id)
+                .and_modify(|previous| *previous |= full)
+                .or_insert(full);
+        }
+        self.refresh_symbol_index(cx);
+    }
+
+    pub(super) async fn handle_refresh_tree_sitter_index(
+        this: Entity<Self>,
+        envelope: TypedEnvelope<proto::RefreshTreeSitterIndex>,
+        mut cx: gpui::AsyncApp,
+    ) -> Result<()> {
+        this.update(&mut cx, |store, cx| {
+            store.refresh_symbol_worktree(
+                worktree::WorktreeId::from_proto(envelope.payload.worktree_id),
+                envelope.payload.full,
+                cx,
+            );
+        });
+        Ok(())
     }
 
     pub fn apply_remote_tree_sitter_settings(
@@ -1950,6 +2007,8 @@ impl LspStore {
             let mut jobs = index.jobs.lock();
             jobs.settings_generation = jobs.settings_generation.wrapping_add(1);
             jobs.pending.clear();
+            jobs.manual_refresh
+                .retain(|id, _| self.symbol_worktree_enabled(*id, cx));
             jobs.changes.clear();
             jobs.disk.take()
         };
@@ -1980,7 +2039,6 @@ impl LspStore {
 
     pub(super) fn update_symbol_index_settings(&self, cx: &mut Context<Self>) {
         let scope = SymbolIndexScope {
-            fallback_enabled: self.symbol_index_fallback_enabled(cx),
             enabled_worktrees: self
                 .worktree_store()
                 .read(cx)
@@ -1995,10 +2053,9 @@ impl LspStore {
             let previous = self.symbol_index.scope.borrow();
             // Opening a header outside the project adds an invisible worktree.
             // Its discovery must not invalidate the query that opened it.
-            let added_only_hidden = previous.fallback_enabled == scope.fallback_enabled
-                && previous
-                    .enabled_worktrees
-                    .is_subset(&scope.enabled_worktrees)
+            let added_only_hidden = previous
+                .enabled_worktrees
+                .is_subset(&scope.enabled_worktrees)
                 && scope
                     .enabled_worktrees
                     .difference(&previous.enabled_worktrees)
@@ -2200,6 +2257,7 @@ impl LspStore {
         })
         .detach();
 
+        let mut manual_refresh = state.manual_refresh.clone();
         let mut changes = state.changes.clone();
         let mut scans = self.symbol_scan_tasks(&worktrees, &fs, &changes, cx);
         let obsolete = Arc::new(AtomicBool::new(false));
@@ -2239,6 +2297,7 @@ impl LspStore {
                         let trace = trace.clone();
                         let obsolete = obsolete_for_worker.clone();
                         let lock = build_lock.clone();
+                        let refresh = manual_refresh.clone();
                         async move {
                             let _guard = lock.lock().await;
                             let mut changed = HashSet::default();
@@ -2261,6 +2320,7 @@ impl LspStore {
                                 &mut progress,
                                 &obsolete,
                                 &changed,
+                                &refresh,
                             )
                             .await;
                             (disk.map(Arc::new), progress)
@@ -2291,6 +2351,10 @@ impl LspStore {
                                     "Syntax index settings changed during the scan"
                                 )));
                             }
+                            for id in manual_refresh.keys() {
+                                jobs.manual_refresh.remove(id);
+                            }
+                            manual_refresh.clear();
                             let processed: Vec<_> = jobs.changes.drain(..consumed).collect();
                             cx.background_spawn(async move { drop(processed) }).detach();
                             if jobs.generation == generation.worktree {
@@ -3167,6 +3231,7 @@ async fn build_disk_index(
     progress: &mut IndexProgress,
     obsolete: &AtomicBool,
     changed: &HashSet<ProjectPath>,
+    refresh: &HashMap<worktree::WorktreeId, bool>,
 ) -> Option<DiskIndex> {
     let mut supported = HashMap::default();
     let mut failed_grammars = HashSet::default();
@@ -3227,6 +3292,30 @@ async fn build_disk_index(
     progress.start_files(total).await;
     for (worktree, full_root) in worktrees {
         let root = worktree.root_name_str();
+        // A manual refresh only rescans its requested roots. Preserve the other
+        // roots' published documents unless filesystem events also affected them.
+        if !refresh.is_empty()
+            && !refresh.contains_key(&worktree.id())
+            && !changed.iter().any(|path| path.worktree_id == worktree.id())
+            && let Some(index) = reusable.filter(|index| index.retry_after.is_none())
+            && index
+                .archives
+                .get(&worktree.id())
+                .is_none_or(|(archive, _)| !archive.needs_repair())
+        {
+            entries.extend(
+                index
+                    .entries
+                    .iter()
+                    .filter(|(path, _)| path.worktree_id == worktree.id())
+                    .map(|(path, entry)| (path.clone(), entry.clone())),
+            );
+            if let Some(archive) = index.archives.get(&worktree.id()) {
+                archives.insert(worktree.id(), archive.clone());
+            }
+            scanned += worktree.visible_file_count() as u64;
+            continue;
+        }
         let absolute_root: &std::path::Path = worktree.abs_path().as_ref();
         let relative_error = |error: &anyhow::Error| {
             format!("{error:#}").replace(absolute_root.to_string_lossy().as_ref(), root)
@@ -3300,9 +3389,12 @@ async fn build_disk_index(
             None
         };
         let archive_key = format!("{}:{grammar_versions}", settings.archive_key(worktree.id()));
+        let manual = refresh.get(&worktree.id()).copied();
+        let reusable = reusable.filter(|_| manual != Some(true));
         let old_manifest = archive
             .as_ref()
             .and_then(|(_, _, manifest)| manifest.as_ref())
+            .filter(|_| manual != Some(true))
             .filter(|manifest| manifest.settings == archive_key && failed_grammars.is_empty());
         let storage = archive.as_ref().map(|(archive, _, _)| archive);
         let mut manifest = Manifest::new(archive_key);
@@ -3339,7 +3431,9 @@ async fn build_disk_index(
                 .and_then(|index| index.entries.get(&path))
                 .filter(|cached| cached.matches(entry) && storage.is_none());
             // A rescan can report a write that preserved the inode, size and mtime.
-            let may_reuse = if changed.contains(&path) && (archived.is_some() || cached.is_some()) {
+            let may_reuse = if (manual == Some(false) || changed.contains(&path))
+                && (archived.is_some() || cached.is_some())
+            {
                 let document = archived.and_then(|r| r.document.as_ref());
                 let memory = cached.and_then(|e| e.document.as_ref());
                 if document.is_none() && memory.is_none() {
@@ -3499,6 +3593,14 @@ async fn build_disk_index(
                     document,
                 },
             );
+        }
+        if manual == Some(true) && counts.failed != 0 {
+            progress
+                .phase(format!(
+                    "Full refresh failed for {root}; keeping its previous index"
+                ))
+                .await;
+            return None;
         }
         if let Some((archive, _guard, _)) = &archive {
             if obsolete.load(Ordering::Relaxed) {

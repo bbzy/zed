@@ -27,25 +27,6 @@ use shellexpand;
 use std::{num::NonZeroU32, path::Path, sync::Arc, time::Duration};
 use text::ToOffset;
 
-#[derive(RegisterSetting)]
-pub struct TreeSitterSettings {
-    symbol_index_enabled: bool,
-}
-
-impl TreeSitterSettings {
-    pub fn symbol_index_enabled(cx: &App) -> bool {
-        Self::try_get(cx).is_none_or(|settings| settings.symbol_index_enabled)
-    }
-}
-
-impl Settings for TreeSitterSettings {
-    fn from_settings(content: &settings::SettingsContent) -> Self {
-        Self {
-            symbol_index_enabled: content.project.enable_tree_sitter.unwrap_or(true),
-        }
-    }
-}
-
 /// Returns the settings for all languages from the provided file.
 pub fn all_language_settings<'a>(
     file: Option<&'a Arc<dyn File>>,

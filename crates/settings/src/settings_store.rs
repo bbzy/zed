@@ -3477,7 +3477,7 @@ mod tests {
 
         assert!(user_schema_str.contains("\"auto_update\""));
         assert!(!project_schema_str.contains("\"auto_update\""));
-        assert!(user_schema_str.contains("\"enable_tree_sitter\""));
-        assert!(project_schema_str.contains("\"enable_tree_sitter\""));
+        assert!(!user_schema_str.contains("\"enable_tree_sitter\""));
+        assert!(!project_schema_str.contains("\"enable_tree_sitter\""));
     }
 }

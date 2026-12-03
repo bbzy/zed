@@ -1320,8 +1320,6 @@
   },
   // Whether the screen sharing icon is shown in the os status bar.
   "show_call_status_icon": true,
-  // Whether Tree-sitter indexes project symbols. This is a global setting.
-  "enable_tree_sitter": true,
   // Whether to use language servers to provide code intelligence.
   "enable_language_server": true,
   // Whether to perform linked edits of associated ranges, if the language server supports it.
