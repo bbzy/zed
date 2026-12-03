@@ -23564,7 +23564,3 @@ dependencies = [
 name = "gix-path"
 version = "0.14.1"
 source = "git+file:///data/workspace/cargo-git/kk/4c1daff8c6feeb4ce7dd218945abfe11037af8e3.git?rev=515c12902bf17b8c3d4aaed9adc0680e34b5a1ec#515c12902bf17b8c3d4aaed9adc0680e34b5a1ec"
-
-[[patch.unused]]
-name = "sqlx-sqlite"
-version = "0.8.6"

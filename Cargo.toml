@@ -1025,7 +1025,6 @@ features = [
 
 [patch.crates-io]
 gix-path = { git = "file:///data/workspace/cargo-git/kk/4c1daff8c6feeb4ce7dd218945abfe11037af8e3.git", rev = "515c12902bf17b8c3d4aaed9adc0680e34b5a1ec" }
-sqlx-sqlite = { path = "sqlx-sqlite-0.8.6" }
 cpal = { git = "https://github.com/RustAudio/cpal", rev = "e1612d5d98152f8dc2a62e1b51ef7cbf4f7f26b7" }
 # Unify `tree_sitter_language::LanguageFn` between crates.io grammar crates and
 # the git tree-sitter above; two instances of the crate would make grammar
