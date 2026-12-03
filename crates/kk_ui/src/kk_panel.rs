@@ -3675,8 +3675,8 @@ impl KkPanel {
             if let Some(intent) = intent {
                 menu = menu.separator();
                 let mut categories = [
-                    Category::Pending,
                     Category::Reviewed,
+                    Category::Pending,
                     Category::Rejected,
                     Category::Debug,
                 ]

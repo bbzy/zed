@@ -194,8 +194,8 @@ impl KkPanel {
 
         if first.target.comparison.is_some() {
             for category in [
-                Category::Pending,
                 Category::Reviewed,
+                Category::Pending,
                 Category::Rejected,
                 Category::Debug,
             ] {
