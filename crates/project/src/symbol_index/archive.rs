@@ -1,5 +1,5 @@
+use super::SymbolLanguage;
 use anyhow::{Context as _, Result};
-use language::symbol_index::{Document, SymbolLanguage};
 use rkyv::{Archive, Deserialize, Serialize, rancor::Error};
 use sha2::{Digest as _, Sha256};
 use std::{
@@ -10,7 +10,7 @@ use std::{
     sync::Arc,
 };
 
-const FORMAT_VERSION: u32 = 9;
+const FORMAT_VERSION: u32 = 10;
 
 type Blob = [u8; 32];
 
@@ -19,7 +19,6 @@ pub(super) struct Manifest {
     format: u32,
     pub settings: String,
     pub files: BTreeMap<String, FileRecord>,
-    shards: BTreeMap<u16, Blob>,
 }
 
 impl Manifest {
@@ -60,25 +59,9 @@ pub(super) struct FileRecord {
 
 #[derive(Clone, Archive, Serialize, Deserialize)]
 pub(super) struct DocumentRecord {
-    blob: Blob,
-    pub source_words: Option<Arc<[String]>>,
-    pub text_digest: [u8; 32],
+    pub text_digest: Blob,
     pub language: SymbolLanguage,
-    pub includes: Vec<String>,
-    pub package: String,
-    pub bases: Vec<(String, String)>,
-    pub aliased_imports: Vec<String>,
-    declarations: Vec<String>,
-    references: Vec<String>,
 }
-
-#[derive(Default, Archive, Serialize, Deserialize)]
-struct Postings {
-    declarations: Vec<String>,
-    references: Vec<String>,
-}
-
-type Shard = BTreeMap<String, Postings>;
 
 pub(super) struct ArchiveDirectory {
     path: PathBuf,
@@ -136,12 +119,11 @@ impl ArchiveDirectory {
             let result = (|| {
                 let mut retained = BTreeSet::new();
                 if let Some(existing) = existing {
-                    retained.extend(existing.shards.values().map(|blob| hex(blob)));
                     retained.extend(
                         existing
                             .files
                             .values()
-                            .filter_map(|file| Some(hex(&file.document.as_ref()?.blob))),
+                            .filter_map(|file| Some(hex(&file.document.as_ref()?.text_digest))),
                     );
                 }
                 for entry in fs::read_dir(self.path.join("blobs"))? {
@@ -209,30 +191,9 @@ impl ArchiveDirectory {
     }
 
     pub fn contains_document(&self, record: &DocumentRecord) -> bool {
-        (record.source_words.is_none() || record.blob == record.text_digest)
-            && !self.corrupt.lock().contains(&record.blob)
-            && ensure_regular_if_present(&self.blob_path(&record.blob)).is_ok_and(|exists| exists)
-    }
-
-    pub fn document(&self, record: &DocumentRecord, path: Option<String>) -> Result<Arc<Document>> {
-        let result = (|| {
-            let bytes = self.read_blob(&record.blob)?;
-            let mut document = rkyv::from_bytes::<Document, Error>(&bytes)?;
-            document.path = path;
-            anyhow::ensure!(
-                document.language == record.language,
-                "Indexed language changed"
-            );
-            anyhow::ensure!(
-                document.valid_archive(),
-                "Invalid Tree-sitter document positions"
-            );
-            Ok(Arc::new(document))
-        })();
-        if result.is_err() {
-            self.corrupt.lock().insert(record.blob);
-        }
-        result
+        !self.corrupt.lock().contains(&record.text_digest)
+            && ensure_regular_if_present(&self.blob_path(&record.text_digest))
+                .is_ok_and(|exists| exists)
     }
 
     pub fn source_text(&self, digest: &Blob) -> Result<Arc<str>> {
@@ -240,135 +201,13 @@ impl ArchiveDirectory {
     }
 
     pub fn store_source(&self, language: SymbolLanguage, text: &str) -> Result<DocumentRecord> {
-        let blob = self.store_blob(text.as_bytes())?;
         Ok(DocumentRecord {
-            blob,
-            text_digest: blob,
-            source_words: Some(super::source_words(text)),
+            text_digest: self.store_blob(text.as_bytes())?,
             language,
-            includes: Vec::new(),
-            package: String::new(),
-            bases: Vec::new(),
-            aliased_imports: Vec::new(),
-            declarations: Vec::new(),
-            references: Vec::new(),
         })
     }
 
-    pub fn store_document(&self, document: &Document) -> Result<DocumentRecord> {
-        let bytes = rkyv::to_bytes::<Error>(document)?;
-        let declarations = document
-            .symbols
-            .iter()
-            .map(|symbol| symbol.name.clone())
-            .collect::<BTreeSet<_>>()
-            .into_iter()
-            .collect();
-        let references = document
-            .occurrences
-            .iter()
-            .map(|occurrence| occurrence.name.clone())
-            .collect::<BTreeSet<_>>()
-            .into_iter()
-            .collect();
-        Ok(DocumentRecord {
-            blob: self.store_blob(&bytes)?,
-            source_words: None,
-            text_digest: Sha256::digest(document.text.as_bytes()).into(),
-            language: document.language,
-            includes: document.includes.clone(),
-            package: document.package.clone(),
-            bases: document.bases.clone(),
-            aliased_imports: document
-                .imports
-                .iter()
-                .filter(|import| !import.wildcard && !import.alias.is_empty())
-                .map(|import| import.path.clone())
-                .collect(),
-            declarations,
-            references,
-        })
-    }
-
-    pub fn store_manifest(
-        &self,
-        mut manifest: Manifest,
-        old: Option<&Manifest>,
-    ) -> Result<Manifest> {
-        let mut dirty = BTreeSet::new();
-        if let Some(old) = old {
-            manifest.shards = old.shards.clone();
-            for (path, before) in &old.files {
-                let before = before.document.as_ref();
-                let after = manifest
-                    .files
-                    .get(path)
-                    .and_then(|record| record.document.as_ref());
-                if before.map(|record| record.blob) != after.map(|record| record.blob) {
-                    dirty.extend(
-                        before
-                            .into_iter()
-                            .chain(after)
-                            .flat_map(DocumentRecord::shard_keys),
-                    );
-                }
-            }
-            for (path, after) in &manifest.files {
-                if !old.files.contains_key(path) {
-                    dirty.extend(after.document.iter().flat_map(DocumentRecord::shard_keys));
-                }
-            }
-            for (key, blob) in &old.shards {
-                if self.corrupt.lock().contains(blob)
-                    || !ensure_regular_if_present(&self.blob_path(blob)).unwrap_or(false)
-                {
-                    dirty.insert(*key);
-                }
-            }
-        } else {
-            dirty.extend(
-                manifest
-                    .files
-                    .values()
-                    .flat_map(|record| record.document.iter().flat_map(DocumentRecord::shard_keys)),
-            );
-        }
-        let mut shards = BTreeMap::<u16, Shard>::new();
-        if !dirty.is_empty() {
-            for (path, record) in &manifest.files {
-                let Some(document) = &record.document else {
-                    continue;
-                };
-                for (names, references) in [
-                    (&document.declarations, false),
-                    (&document.references, true),
-                ] {
-                    for name in names {
-                        let key = shard_key(name);
-                        if dirty.contains(&key) {
-                            let postings = shards
-                                .entry(key)
-                                .or_default()
-                                .entry(name.clone())
-                                .or_default();
-                            if references {
-                                postings.references.push(path.clone());
-                            } else {
-                                postings.declarations.push(path.clone());
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        for key in dirty {
-            if let Some(shard) = shards.remove(&key) {
-                let bytes = rkyv::to_bytes::<Error>(&shard)?;
-                manifest.shards.insert(key, self.store_blob(&bytes)?);
-            } else {
-                manifest.shards.remove(&key);
-            }
-        }
+    pub fn store_manifest(&self, mut manifest: Manifest) -> Result<Manifest> {
         manifest.format = FORMAT_VERSION;
         let mut bytes = rkyv::to_bytes::<Error>(&manifest)?;
         let checksum = Sha256::digest(&bytes);
@@ -379,52 +218,6 @@ impl ArchiveDirectory {
         }
         self.corrupt.lock().clear();
         Ok(manifest)
-    }
-
-    pub fn postings(
-        &self,
-        manifest: &Manifest,
-        name: &str,
-        prefix: bool,
-        references: bool,
-    ) -> Result<Vec<String>> {
-        let key = shard_key(name);
-        let keys = if !prefix || name.len() >= 2 {
-            key..=key
-        } else if name.is_empty() {
-            0..=u16::MAX
-        } else {
-            key..=(key | 255)
-        };
-        let mut postings = Vec::new();
-        for (_, blob) in manifest.shards.range(keys) {
-            let bytes = self.read_blob(blob)?;
-            let shard = rkyv::access::<ArchivedShard, Error>(&bytes).inspect_err(|_| {
-                self.corrupt.lock().insert(*blob);
-            })?;
-            if prefix {
-                for (key, found) in shard
-                    .iter()
-                    .filter(|(key, _)| key.as_str().starts_with(name))
-                {
-                    let _ = key;
-                    postings.extend(
-                        found
-                            .declarations
-                            .iter()
-                            .map(|path| path.as_str().to_owned()),
-                    );
-                }
-            } else if let Some(found) = shard.get(name) {
-                let paths = if references {
-                    &found.references
-                } else {
-                    &found.declarations
-                };
-                postings.extend(paths.iter().map(|path| path.as_str().to_owned()));
-            }
-        }
-        Ok(postings)
     }
 
     fn read_blob(&self, blob: &Blob) -> Result<Vec<u8>> {
@@ -447,7 +240,7 @@ impl ArchiveDirectory {
 
     #[cfg(test)]
     pub(super) fn corrupt_for_test(&self, record: &DocumentRecord) -> Result<()> {
-        fs::write(self.blob_path(&record.blob), b"invalid archive")?;
+        fs::write(self.blob_path(&record.text_digest), b"invalid archive")?;
         Ok(())
     }
 
@@ -464,30 +257,6 @@ impl ArchiveDirectory {
             atomic_write(&path, bytes)?;
         }
         Ok(id)
-    }
-}
-
-impl DocumentRecord {
-    pub fn for_queries(&self) -> Self {
-        Self {
-            blob: self.blob,
-            source_words: None,
-            text_digest: self.text_digest,
-            language: self.language,
-            includes: self.includes.clone(),
-            package: self.package.clone(),
-            bases: self.bases.clone(),
-            aliased_imports: self.aliased_imports.clone(),
-            declarations: Vec::new(),
-            references: Vec::new(),
-        }
-    }
-
-    fn shard_keys(&self) -> impl Iterator<Item = u16> + '_ {
-        self.declarations
-            .iter()
-            .chain(&self.references)
-            .map(|name| shard_key(name))
     }
 }
 
@@ -509,15 +278,6 @@ fn open_lock(path: &Path) -> Result<File> {
         .create(true)
         .truncate(false)
         .open(path)?)
-}
-
-type ArchivedShard = <Shard as Archive>::Archived;
-
-fn shard_key(name: &str) -> u16 {
-    let mut key = [0; 2];
-    let len = name.len().min(key.len());
-    key[..len].copy_from_slice(&name.as_bytes()[..len]);
-    u16::from_be_bytes(key)
 }
 
 pub(super) fn hex(bytes: &[u8]) -> String {

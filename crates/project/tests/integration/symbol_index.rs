@@ -116,7 +116,7 @@ async fn syntax_symbols_unsaved_overlay_and_disk_changes(cx: &mut TestAppContext
         .await
         .unwrap();
     header.update(cx, |buffer, cx| {
-        buffer.set_text("struct Widget { void refresh(); };", cx)
+        buffer.set_text("struct Widget { void refresh() {} };", cx)
     });
     buffer.update(cx, |buffer, cx| {
         buffer.set_text("void run(Widget widget) { widget.refresh(); }", cx)
@@ -160,26 +160,47 @@ async fn syntax_symbols_ignored_files_and_comments(cx: &mut TestAppContext) {
             .unwrap()
             .is_none()
     );
-    let end = buffer.read_with(cx, |buffer, _| buffer.len());
-    assert!(
-        project
-            .update(cx, |project, cx| project.completions(
-                &buffer,
-                end,
-                DEFAULT_COMPLETION_CONTEXT,
-                cx
-            ))
-            .await
-            .unwrap()
-            .is_empty()
-    );
+    let source = buffer.read_with(cx, |buffer, _| buffer.text());
+    let path = "/symbols/main.cpp";
+    let mut native = bvss::Project::default();
+    for (file, text) in [
+        (path, source.as_str()),
+        (
+            "/symbols/widget.hpp",
+            "struct Widget { void reset(); int field; };",
+        ),
+        (
+            "/symbols/widget.cpp",
+            "#include \"widget.hpp\"\nvoid Widget::reset() {}",
+        ),
+    ] {
+        assert!(native.update(file, "1", text, "cpp"));
+    }
+    let expected: Vec<_> = native
+        .snapshot()
+        .completions(path, source.encode_utf16().count() as u32)
+        .into_iter()
+        .map(|item| item.insert_text)
+        .collect();
+    let items = project
+        .update(cx, |project, cx| {
+            project.completions(&buffer, source.len(), DEFAULT_COMPLETION_CONTEXT, cx)
+        })
+        .await
+        .unwrap();
+    let actual: Vec<_> = items
+        .into_iter()
+        .flat_map(|response| response.completions)
+        .map(|item| item.new_text)
+        .collect();
+    assert_eq!(actual, expected);
 }
 
 #[gpui::test]
 async fn syntax_symbols_preserve_lsp_results_and_fall_back_on_empty(cx: &mut TestAppContext) {
     init_test(cx);
     let fs = FakeFs::new(cx.executor());
-    let text = "struct Widget { void reset(); }; void run(Widget widget) { widget.reset(); }";
+    let text = "struct Widget { void reset() {} }; void run(Widget widget) { widget.reset(); }";
     fs.insert_tree(path!("/symbols"), json!({ "main.cpp": text }))
         .await;
     let project = Project::test(fs, [path!("/symbols").as_ref()], cx).await;
@@ -402,7 +423,7 @@ async fn syntax_symbols_normalize_crlf_and_decode_bom_files(cx: &mut TestAppCont
         ("bom.hpp", "Bom", encoding_rs::UTF_8, true),
         ("utf16.hpp", "Utf16", encoding_rs::UTF_16LE, true),
     ] {
-        let text = format!("// 😀\r\nstruct {class} {{\r\n    void reset();\r\n}};\r\n");
+        let text = format!("// 😀\r\nstruct {class} {{\r\n    void reset() {{}}\r\n}};\r\n");
         fs.insert_file(
             Path::new(path!("/symbols")).join(name),
             file_content::encode_text(text, encoding, bom),

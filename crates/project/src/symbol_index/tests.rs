@@ -51,7 +51,7 @@ async fn incremental_refresh_finds_header_after_missed_file_events(cx: &mut Test
     buffer.update(cx, |buffer, cx| buffer.set_text(source, cx));
     let offset = source.find("PixelFormat").unwrap();
     let definitions = |cx: &mut TestAppContext| {
-        project.update(cx, |project, cx| project.definitions(&buffer, offset, cx))
+        project.update(cx, |project, cx| project.declarations(&buffer, offset, cx))
     };
     assert!(
         definitions(cx)
@@ -109,26 +109,8 @@ async fn incremental_refresh_finds_header_after_missed_file_events(cx: &mut Test
 }
 
 #[gpui::test]
-async fn syntax_index_rejects_invalid_positions_without_building_a_query(cx: &mut TestAppContext) {
-    let (fs, project, buffer) = setup(cx).await;
-    fs.insert_file(
-        std::path::Path::new("/symbols/other.hpp"),
-        "struct Other {};".into(),
-    )
-    .await;
-    cx.run_until_parked();
-    project.read_with(cx, |project, cx| {
-        assert!(
-            project
-                .lsp_store
-                .read(cx)
-                .symbol_index
-                .cache
-                .lock()
-                .entries
-                .is_empty()
-        );
-    });
+async fn syntax_index_returns_no_definition_in_a_comment(cx: &mut TestAppContext) {
+    let (_, project, buffer) = setup(cx).await;
     let offset = buffer.read_with(cx, |buffer, _| buffer.text().find("comment").unwrap());
     assert!(
         project
@@ -137,35 +119,82 @@ async fn syntax_index_rejects_invalid_positions_without_building_a_query(cx: &mu
             .unwrap()
             .is_none()
     );
-    project.read_with(cx, |project, cx| {
-        let store = &project.lsp_store.read(cx).symbol_index;
-        assert!(store.jobs.lock().pending.is_empty());
-        assert_eq!(store.cache.lock().entries.len(), 1);
+}
+
+#[gpui::test]
+async fn syntax_index_excludes_rust_local_bindings(cx: &mut TestAppContext) {
+    let (_, project, buffer) = setup(cx).await;
+    let source = "fn work() {} fn main() { work(); }";
+    buffer.update(cx, |buffer, cx| {
+        let language = Language::new(
+            LanguageConfig {
+                name: "Rust".into(),
+                ..Default::default()
+            },
+            Some(language::tree_sitter_rust::LANGUAGE.into()),
+        );
+        buffer.set_language(Some(Arc::new(language)), cx);
+        buffer.set_text(source, cx);
     });
-    let include = "#include HEADER\nvoid call() {}";
-    buffer.update(cx, |buffer, cx| buffer.set_text(include, cx));
-    cx.run_until_parked();
-    let operand = include.find("HEADER").unwrap() + 2;
-    let snapshot = buffer.read_with(cx, |buffer, _| buffer.snapshot());
-    assert!(!snapshot.is_symbol_identifier(operand));
+    assert!(!project.read_with(cx, |project, cx| {
+        project.supports_syntax_symbols(&buffer, cx)
+    }));
+    let offset = source.rfind("work").unwrap();
     assert!(
         project
-            .update(cx, |p, cx| p.definitions(&buffer, operand, cx))
+            .update(cx, |project, cx| project.definitions(&buffer, offset, cx))
+            .await
+            .unwrap()
+            .is_none_or(|locations| locations.is_empty())
+    );
+}
+
+#[gpui::test]
+async fn syntax_index_preserves_bvss_miss_for_tsx_parameter(cx: &mut TestAppContext) {
+    let (fs, project, _) = setup(cx).await;
+    let source = "function View(item: string) { return <div>{item}</div>; }";
+    let path = "/symbols/view.tsx";
+    let offset = source.rfind("item").unwrap();
+    let mut native = bvss::Project::default();
+    assert!(native.update(path, "1", source, "tsx"));
+    assert!(
+        native
+            .snapshot()
+            .declarations(path, offset as u32)
+            .is_empty()
+    );
+
+    let language = Language::new(
+        LanguageConfig {
+            name: "TSX".into(),
+            matcher: LanguageMatcher {
+                path_suffixes: vec!["tsx".into()],
+                ..Default::default()
+            }
+            .into(),
+            ..Default::default()
+        },
+        Some(language::tree_sitter_typescript::LANGUAGE_TSX.into()),
+    )
+    .with_outline_query(include_str!("../../../grammars/src/tsx/outline.scm"))
+    .unwrap();
+    project.read_with(cx, |project, _| project.languages().add(Arc::new(language)));
+    fs.insert_file(std::path::Path::new(path), source.as_bytes().to_vec())
+        .await;
+    let buffer = project
+        .update(cx, |project, cx| project.open_local_buffer(path, cx))
+        .await
+        .unwrap();
+    assert!(project.read_with(cx, |project, cx| {
+        project.supports_syntax_symbols(&buffer, cx)
+    }));
+    assert!(
+        project
+            .update(cx, |project, cx| project.declarations(&buffer, offset, cx))
             .await
             .unwrap()
             .is_none()
     );
-    project.read_with(cx, |p, cx| {
-        assert!(
-            p.lsp_store
-                .read(cx)
-                .symbol_index
-                .jobs
-                .lock()
-                .pending
-                .is_empty()
-        )
-    });
 }
 
 #[gpui::test(iterations = 10)]
@@ -177,14 +206,12 @@ async fn syntax_index_finishes_disk_scan_after_queries_are_cancelled(cx: &mut Te
                 store.prepare_symbol_index(
                     &buffer,
                     project_path(&buffer, cx),
-                    None,
                     Some(SymbolQueryTrace::new("definition")),
                     cx,
                 ),
                 store.prepare_symbol_index(
                     &buffer,
                     project_path(&buffer, cx),
-                    None,
                     Some(SymbolQueryTrace::new("references")),
                     cx,
                 ),
@@ -207,7 +234,7 @@ async fn syntax_index_finishes_disk_scan_after_queries_are_cancelled(cx: &mut Te
     let task = project.update(cx, |project, cx| {
         project.lsp_store.update(cx, |store, cx| {
             store.symbol_index.jobs.lock().generation += 1;
-            store.prepare_symbol_index(&buffer, project_path(&buffer, cx), None, None, cx)
+            store.prepare_symbol_index(&buffer, project_path(&buffer, cx), None, cx)
         })
     });
     cx.run_until_parked();
@@ -264,7 +291,7 @@ async fn syntax_index_reconciles_updates_without_replacing_active_build(cx: &mut
         queries.push(project.update(cx, |project, cx| {
             project.lsp_store.update(cx, |store, cx| {
                 let query =
-                    store.prepare_symbol_index(&buffer, project_path(&buffer, cx), None, None, cx);
+                    store.prepare_symbol_index(&buffer, project_path(&buffer, cx), None, cx);
                 (query, *store.symbol_index.progress_build.lock())
             })
         }));
@@ -283,21 +310,14 @@ async fn syntax_index_reconciles_updates_without_replacing_active_build(cx: &mut
         assert!(paths.contains(&"new.cpp"));
         assert!(!paths.contains(&"old.cpp"));
         assert!(!paths.contains(&"widget.hpp"));
-        let (path, entry) = index
+        let (_, entry) = index
             .disk
             .entries
             .iter()
             .find(|(path, _)| path.path.as_unix_str() == "new.cpp")
             .unwrap();
         assert_eq!(
-            entry
-                .document
-                .as_ref()
-                .unwrap()
-                .load(path)
-                .unwrap()
-                .text
-                .as_ref(),
+            entry.document.as_ref().unwrap().text().unwrap().as_ref(),
             "void latest() {}"
         );
         project.read_with(cx, |project, cx| {
@@ -335,46 +355,9 @@ async fn syntax_index_checks_content_after_rescan_with_unchanged_stamp(cx: &mut 
         (entry.modified, entry.inode, entry.size)
     );
     assert_eq!(
-        current
-            .document
-            .as_ref()
-            .unwrap()
-            .load(path)
-            .unwrap()
-            .text
-            .as_ref(),
+        current.document.as_ref().unwrap().text().unwrap().as_ref(),
         updated
     );
-}
-
-#[test]
-fn syntax_index_buffer_cache_evicts_least_recently_used_document() {
-    let language = cpp_language();
-    let document = index_text("struct Widget { void reset(); };", &language, None).unwrap();
-    let path = |name| ProjectPath {
-        worktree_id: worktree::WorktreeId::from_usize(1),
-        path: rel_path(name).into(),
-    };
-    let cost = document.memory_cost();
-    let mut cache = DocumentCache {
-        budget: cost * 2,
-        ..Default::default()
-    };
-    cache.insert(path("one.hpp"), "one".into(), document.clone());
-    cache.insert(path("two.hpp"), "two".into(), document.clone());
-    for name in ["one.hpp", "two.hpp"] {
-        cache.entries.get_mut(&path(name)).unwrap().accessed_at -= Duration::from_secs(1);
-    }
-    assert!(cache.get(&path("one.hpp"), "one").is_some());
-    cache.insert(path("hot.cpp"), "hot".into(), document);
-    assert_eq!(cache.bytes, cost * 2);
-    assert!(cache.get(&path("one.hpp"), "one").is_some());
-    assert!(cache.get(&path("two.hpp"), "two").is_none());
-    assert_eq!(cache.entries.len(), 2);
-    assert_eq!(cache.evictions, 1);
-    assert!(cache.get(&path("hot.cpp"), "hot").is_some());
-    assert!(cache.get(&path("hot.cpp"), "changed").is_none());
-    assert_eq!(cache.bytes, cost);
 }
 
 #[gpui::test]
@@ -559,7 +542,6 @@ async fn syntax_index_cancellation_before_request_prevents_scan(cx: &mut TestApp
                 .is_empty()
         );
         assert!(store.symbol_index.jobs.lock().pending.is_empty());
-        assert!(store.symbol_index.cache.lock().entries.is_empty());
     });
 }
 
@@ -569,7 +551,7 @@ async fn syntax_index_reuses_disk_documents_and_refreshes_changed_files(cx: &mut
     let query = |cx: &mut TestAppContext| {
         project.update(cx, |project, cx| {
             let offset = buffer.read(cx).text().find("reset").unwrap();
-            project.definitions(&buffer, offset, cx)
+            project.declarations(&buffer, offset, cx)
         })
     };
     assert!(query(cx).await.unwrap().is_some());
@@ -645,8 +627,8 @@ async fn syntax_index_reuses_disk_documents_and_refreshes_changed_files(cx: &mut
         .unwrap();
     let after = next.entries.get(before.0).unwrap();
     assert!(Arc::ptr_eq(
-        &before.1.document.as_ref().unwrap().load(before.0).unwrap(),
-        &after.document.as_ref().unwrap().load(before.0).unwrap()
+        &before.1.document.as_ref().unwrap().source,
+        &after.document.as_ref().unwrap().source
     ));
     cx.update(|cx| {
         SettingsStore::update_global(cx, |store, cx| {
@@ -817,10 +799,7 @@ async fn syntax_index_retries_files_after_a_failed_read(cx: &mut TestAppContext)
         path: rel_path("marked.data").into(),
     };
     let entry = disk.entries.get_mut(&path).unwrap();
-    assert_eq!(
-        entry.document.as_ref().unwrap().language(),
-        SymbolLanguage::Cpp
-    );
+    assert_eq!(entry.document.as_ref().unwrap().kind, SymbolLanguage::Cpp);
     entry.modified = None;
     fs::Fs::remove_file(fs.as_ref(), header, fs::RemoveOptions::default())
         .await
@@ -894,7 +873,7 @@ async fn syntax_index_keeps_clean_overlays_and_avoids_navigation_from_an_incompl
         .unwrap();
     let prepared = store
         .update(cx, |store, cx| {
-            store.prepare_symbol_index(&buffer, project_path(&buffer, cx), None, None, cx)
+            store.prepare_symbol_index(&buffer, project_path(&buffer, cx), None, cx)
         })
         .await
         .unwrap();
@@ -915,16 +894,8 @@ async fn syntax_index_keeps_clean_overlays_and_avoids_navigation_from_an_incompl
             .get(header_document.path.as_ref().unwrap())
             .unwrap();
         assert!(Arc::ptr_eq(
-            &cached
-                .document
-                .as_ref()
-                .unwrap()
-                .load(header_document.path.as_ref().unwrap())
-                .unwrap(),
-            &header_document
-                .document
-                .load(header_document.path.as_ref())
-                .unwrap()
+            &cached.document.as_ref().unwrap().source,
+            &header_document.document.source
         ));
         jobs.disk = Some(Arc::new(DiskIndex {
             bellevue: None,
@@ -949,9 +920,7 @@ async fn syntax_index_keeps_clean_overlays_and_avoids_navigation_from_an_incompl
         project.update(cx, |project, cx| project.definitions(&buffer, offset, cx))
     };
     assert!(definitions("reset", cx).await.unwrap().is_none());
-    let local = definitions("local", cx).await.unwrap().unwrap();
-    assert_eq!(local.len(), 1);
-    assert_eq!(local[0].target.buffer, buffer);
+    assert!(definitions("local", cx).await.unwrap().is_none());
     drop(header);
 }
 
@@ -960,26 +929,26 @@ async fn syntax_index_survives_lazy_load_and_caches_unavailable_grammars(cx: &mu
     let (_, project, buffer) = setup(cx).await;
     let languages = project.read_with(cx, |project, _| project.languages().clone());
     languages.register_test_language(LanguageConfig {
-        name: "Java".into(),
+        name: "JavaScript".into(),
         ..Default::default()
     });
     let loader_ready = Arc::new(AtomicBool::new(false));
-    let kotlin = LanguageConfig {
-        name: "Kotlin".into(),
+    let typescript = LanguageConfig {
+        name: "TypeScript".into(),
         grammar: Some("test-grammar".into()),
         ..Default::default()
     };
     languages.register_native_grammars([("test-grammar", tree_sitter_cpp::LANGUAGE)]);
     languages.register_language(
-        kotlin.name.clone(),
-        kotlin.grammar.clone(),
-        kotlin.matcher.clone(),
+        typescript.name.clone(),
+        typescript.grammar.clone(),
+        typescript.matcher.clone(),
         false,
         None,
         Arc::new({
             let loader_ready = loader_ready.clone();
             move || {
-                let config = kotlin.clone();
+                let config = typescript.clone();
                 let ready = loader_ready.load(Ordering::Acquire);
                 async move {
                     anyhow::ensure!(ready, "test language not readable yet");
@@ -1000,7 +969,7 @@ async fn syntax_index_survives_lazy_load_and_caches_unavailable_grammars(cx: &mu
     let store = project.read_with(cx, |project, _| project.lsp_store.clone());
     let prepare = |cx: &mut TestAppContext| {
         store.update(cx, |store, cx| {
-            store.prepare_symbol_index(&buffer, project_path(&buffer, cx), None, None, cx)
+            store.prepare_symbol_index(&buffer, project_path(&buffer, cx), None, cx)
         })
     };
     let first = prepare(cx).await.unwrap();
@@ -1014,7 +983,11 @@ async fn syntax_index_survives_lazy_load_and_caches_unavailable_grammars(cx: &mu
     let first_disk = store.read_with(cx, |store, _| {
         store.symbol_index.jobs.lock().disk.clone().unwrap()
     });
-    assert!(first_disk.failed_grammars.contains(&SymbolLanguage::Kotlin));
+    assert!(
+        first_disk
+            .failed_grammars
+            .contains(&SymbolLanguage::TypeScript)
+    );
     drop(first);
     let second = prepare(cx).await.unwrap();
     assert!(second.complete);
@@ -1027,7 +1000,7 @@ async fn syntax_index_survives_lazy_load_and_caches_unavailable_grammars(cx: &mu
     loader_ready.store(true, Ordering::Release);
     assert!(
         languages
-            .language_for_name("Kotlin")
+            .language_for_name("TypeScript")
             .await
             .unwrap()
             .grammar()
@@ -1053,7 +1026,7 @@ async fn syntax_index_rejects_a_scan_after_relevant_settings_change(cx: &mut Tes
     let build_lock = store.read_with(cx, |store, _| store.symbol_index.build_lock.clone());
     let guard = build_lock.lock().await;
     let task = store.update(cx, |store, cx| {
-        store.prepare_symbol_index(&buffer, project_path(&buffer, cx), None, None, cx)
+        store.prepare_symbol_index(&buffer, project_path(&buffer, cx), None, cx)
     });
     cx.update(|cx| {
         SettingsStore::update_global(cx, |store, cx| {
@@ -1176,15 +1149,13 @@ fn syntax_index_archives_more_than_sixty_four_mib_and_repairs_corruption() {
     let archive = ArchiveDirectory::open(project.path()).unwrap();
     let guard = archive.lock().unwrap();
     archive.reuse_or_collect(None).unwrap();
-    let language = cpp_language();
     let mut manifest = Manifest::new("test".to_owned());
     let padding = " ".repeat(2 * 1024 * 1024 + 1);
     let mut path = String::new();
     for index in 0..33 {
         path = format!("deep/nested/source_{index}.cpp");
         let source = format!("{padding}void archived_{index}() {{}}");
-        let document = index_text(&source, &language, None).unwrap();
-        let record = archive.store_document(&document).unwrap();
+        let record = archive.store_source(SymbolLanguage::Cpp, &source).unwrap();
         manifest.files.insert(
             path.clone(),
             FileRecord {
@@ -1198,7 +1169,7 @@ fn syntax_index_archives_more_than_sixty_four_mib_and_repairs_corruption() {
             },
         );
     }
-    archive.store_manifest(manifest, None).unwrap();
+    archive.store_manifest(manifest).unwrap();
     drop((guard, archive));
 
     let archive = ArchiveDirectory::open(project.path()).unwrap();
@@ -1206,35 +1177,20 @@ fn syntax_index_archives_more_than_sixty_four_mib_and_repairs_corruption() {
     let manifest = archive.manifest().unwrap();
     archive.reuse_or_collect(Some(&manifest)).unwrap();
     assert_eq!(manifest.files.len(), 33);
-    assert_eq!(
-        archive
-            .postings(&manifest, "archived_32", false, false)
-            .unwrap(),
-        [path.clone()]
-    );
-    assert_eq!(
-        archive
-            .postings(&manifest, "archived_3", true, false)
-            .unwrap()
-            .len(),
-        4
-    );
     let record = manifest.files[&path].document.as_ref().unwrap();
-    let loaded = archive.document(record, Some(path.clone())).unwrap();
-    assert!(loaded.symbols[0].range.start > 2 * 1024 * 1024);
+    let loaded = archive.source_text(&record.text_digest).unwrap();
+    assert!(loaded.ends_with("void archived_32() {}"));
     assert!(project.path().join(".tree-sitter/.gitignore").is_file());
 
     archive.corrupt_for_test(record).unwrap();
-    assert!(archive.document(record, None).is_err());
+    assert!(archive.source_text(&record.text_digest).is_err());
     assert!(archive.needs_repair());
     assert!(!archive.contains_document(record));
-    archive.store_document(&loaded).unwrap();
-    let manifest = archive
-        .store_manifest(manifest.clone(), Some(&manifest))
-        .unwrap();
+    archive.store_source(SymbolLanguage::Cpp, &loaded).unwrap();
+    let manifest = archive.store_manifest(manifest.clone()).unwrap();
     assert!(
         archive
-            .document(manifest.files[&path].document.as_ref().unwrap(), None)
+            .source_text(&manifest.files[&path].document.as_ref().unwrap().text_digest)
             .is_ok()
     );
     assert!(!archive.needs_repair());
@@ -1285,7 +1241,7 @@ async fn syntax_index_root_toggle_cancels_prebuild_and_resumes(cx: &mut TestAppC
     let offset = buffer.read_with(cx, |buffer, _| buffer.text().find("reset").unwrap());
     assert!(
         project
-            .update(cx, |project, cx| project.definitions(&buffer, offset, cx))
+            .update(cx, |project, cx| project.declarations(&buffer, offset, cx))
             .await
             .unwrap()
             .is_none_or(|locations| locations.is_empty())
@@ -1297,7 +1253,7 @@ async fn syntax_index_root_toggle_cancels_prebuild_and_resumes(cx: &mut TestAppC
     assert!(scheduled_prebuild(&project, cx).await.is_ok());
     assert!(
         project
-            .update(cx, |project, cx| project.definitions(&buffer, offset, cx))
+            .update(cx, |project, cx| project.declarations(&buffer, offset, cx))
             .await
             .unwrap()
             .is_some_and(|locations| !locations.is_empty())
@@ -1395,7 +1351,6 @@ async fn syntax_index_uses_only_explicitly_enabled_roots(cx: &mut TestAppContext
                     &parent_buffer,
                     project_path(&parent_buffer, cx),
                     None,
-                    None,
                     cx,
                 )
             })
@@ -1426,9 +1381,7 @@ async fn syntax_index_uses_only_explicitly_enabled_roots(cx: &mut TestAppContext
 }
 
 #[gpui::test]
-async fn syntax_index_bvss_queries_skip_legacy_extraction_after_disk_prebuild(
-    cx: &mut TestAppContext,
-) {
+async fn syntax_index_bvss_queries_reuse_and_repair_archived_sources(cx: &mut TestAppContext) {
     cx.executor().allow_parking();
     cx.update(|cx| {
         let settings = SettingsStore::test(cx);
@@ -1490,36 +1443,12 @@ async fn syntax_index_bvss_queries_skip_legacy_extraction_after_disk_prebuild(
         root.join(".tree-sitter/zed-symbols/manifest.rkyv")
             .is_file()
     );
-    let check_parses = |after_miss: bool, cx: &TestAppContext| {
-        project.read_with(cx, |project, cx| {
-            let store = project.lsp_store.read(cx);
-            let jobs = store.symbol_index.jobs.lock();
-            let disk = jobs.disk.as_ref().unwrap();
-            let mut count = 0;
-            for (path, entry) in &disk.entries {
-                let Some(DiskDocument::Source(doc)) = &entry.document else {
-                    continue;
-                };
-                assert!(matches!(doc.source, DeferredSource::Archived(..)));
-                if after_miss && path.path.as_unix_str() == "main.cpp" {
-                    assert!(doc.parses.load(Ordering::Relaxed) > 0);
-                } else {
-                    assert_eq!(doc.parses.load(Ordering::Relaxed), 0, "{path:?}");
-                }
-                assert!(doc.fallback.lock().upgrade().is_none(), "{path:?}");
-                count += 1;
-            }
-            assert_eq!(count, 35);
-        });
-    };
-    check_parses(false, cx);
     let miss = source.find("i();").unwrap();
     let result = project
         .update(cx, |project, cx| project.definitions(&buffer, miss, cx))
         .await
         .unwrap();
     assert!(result.is_none_or(|targets| targets.is_empty()));
-    check_parses(true, cx);
     let cold_reads_for_refresh = cold.source_reads;
     drop((definitions, references, buffer, project, cold));
     cx.run_until_parked();
@@ -1588,7 +1517,7 @@ async fn syntax_index_bvss_queries_skip_legacy_extraction_after_disk_prebuild(
         .unwrap();
     record.text_digest[0] ^= 1;
     assert!(!archive.contains_document(record));
-    archive.store_manifest(manifest, None).unwrap();
+    archive.store_manifest(manifest).unwrap();
     drop((guard, archive));
 
     let repaired = Project::test(fs::RealFs::new(cx.executor()), [root.as_path()], cx).await;
@@ -1602,9 +1531,9 @@ async fn syntax_index_bvss_queries_skip_legacy_extraction_after_disk_prebuild(
     // A damaged spelling can still be structurally valid UTF-8 in a valid rkyv record.
     let manifest_path = root.join(".tree-sitter/zed-symbols/manifest.rkyv");
     let mut bytes = std::fs::read(&manifest_path).unwrap();
-    let word = b"archived_target";
+    let word = b"zz_target.cpp";
     let at = bytes.windows(word.len()).position(|s| s == word).unwrap();
-    bytes[at] = b'z';
+    bytes[at] ^= 1;
     std::fs::write(manifest_path, bytes).unwrap();
     assert!(archive.manifest().is_err());
 }
@@ -1612,13 +1541,13 @@ async fn syntax_index_bvss_queries_skip_legacy_extraction_after_disk_prebuild(
 #[test]
 fn syntax_index_keeps_previous_generations_readable_while_in_use() {
     let project = tempfile::tempdir().unwrap();
-    let language = cpp_language();
     let original = ArchiveDirectory::open(project.path()).unwrap();
     let writer = original.lock().unwrap();
     original.reuse_or_collect(None).unwrap();
     let mut manifest = Manifest::new("test".to_owned());
-    let document = index_text("void original_symbol() {}", &language, None).unwrap();
-    let record = original.store_document(&document).unwrap();
+    let record = original
+        .store_source(SymbolLanguage::Cpp, "void original_symbol() {}")
+        .unwrap();
     let stamp = FileStamp::from_metadata(fs::MTime::from_seconds_and_nanos(1, 0), 1, 1).unwrap();
     manifest.files.insert(
         "first.cpp".to_owned(),
@@ -1627,29 +1556,19 @@ fn syntax_index_keeps_previous_generations_readable_while_in_use() {
             document: Some(record.clone()),
         },
     );
-    let first = original.store_manifest(manifest, None).unwrap();
+    let first = original.store_manifest(manifest).unwrap();
     drop(writer);
 
     let updated = ArchiveDirectory::open(project.path()).unwrap();
     let writer = updated.lock().unwrap();
     updated.reuse_or_collect(Some(&first)).unwrap();
     let second = updated
-        .store_manifest(Manifest::new("test".to_owned()), Some(&first))
+        .store_manifest(Manifest::new("test".to_owned()))
         .unwrap();
     drop(writer);
-    assert!(
-        updated
-            .postings(&second, "original_symbol", false, false)
-            .unwrap()
-            .is_empty()
-    );
-    assert_eq!(
-        original
-            .postings(&first, "original_symbol", false, false)
-            .unwrap(),
-        ["first.cpp"]
-    );
-    assert!(original.document(&record, None).is_ok());
+    assert!(second.files.is_empty());
+    assert!(first.files.contains_key("first.cpp"));
+    assert!(original.source_text(&record.text_digest).is_ok());
     drop((updated, original));
 
     let reloaded = ArchiveDirectory::open(project.path()).unwrap();
@@ -1669,7 +1588,7 @@ fn syntax_index_falls_back_when_project_storage_is_unavailable() {
     let writer = archive.lock().unwrap();
     archive.reuse_or_collect(None).unwrap();
     archive
-        .store_manifest(Manifest::new("test".to_owned()), None)
+        .store_manifest(Manifest::new("test".to_owned()))
         .unwrap();
     assert!(path.join("manifest.rkyv").is_file());
     drop((writer, archive));
@@ -1698,7 +1617,7 @@ async fn syntax_index_bvss_keeps_unsaved_header_in_query_view(cx: &mut TestAppCo
     let store = project.read_with(cx, |project, _| project.lsp_store.clone());
     let prepared = store
         .update(cx, |store, cx| {
-            store.prepare_symbol_index(&buffer, project_path(&buffer, cx), None, None, cx)
+            store.prepare_symbol_index(&buffer, project_path(&buffer, cx), None, cx)
         })
         .await
         .unwrap();

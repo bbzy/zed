@@ -1,7 +1,6 @@
 use super::{DiskIndexEntry, IndexedFile, ProjectIndex, ProjectPath};
 use anyhow::{Context as _, Result};
 use collections::{HashMap, HashSet};
-use language::symbol_index::SymbolLanguage;
 use parking_lot::Mutex;
 use sha2::{Digest as _, Sha256};
 use std::{
@@ -14,13 +13,43 @@ use std::{
 use text::{OffsetUtf16, Rope};
 use util::ResultExt as _;
 
-pub(super) fn grammar(kind: SymbolLanguage) -> Option<&'static str> {
-    match kind {
-        SymbolLanguage::Cpp => Some("cpp"),
-        SymbolLanguage::JavaScript => Some("javascript"),
-        SymbolLanguage::TypeScript => Some("typescript"),
-        SymbolLanguage::Tsx => Some("tsx"),
-        _ => None,
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, Hash, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize,
+)]
+pub(super) enum SymbolLanguage {
+    Cpp,
+    JavaScript,
+    TypeScript,
+    Tsx,
+}
+
+impl SymbolLanguage {
+    pub const ALL: [Self; 4] = [Self::Cpp, Self::JavaScript, Self::TypeScript, Self::Tsx];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Cpp => "C++",
+            Self::JavaScript => "JavaScript",
+            Self::TypeScript => "TypeScript",
+            Self::Tsx => "TSX",
+        }
+    }
+
+    pub fn for_name(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|kind| kind.name() == name)
+    }
+
+    fn grammar(self) -> &'static str {
+        match self {
+            Self::Cpp => "cpp",
+            Self::JavaScript => "javascript",
+            Self::TypeScript => "typescript",
+            Self::Tsx => "tsx",
+        }
+    }
+
+    pub fn compatible_with(self, other: Self) -> bool {
+        (self == Self::Cpp) == (other == Self::Cpp)
     }
 }
 
@@ -82,19 +111,17 @@ impl Generation {
             let Some(file) = &entry.document else {
                 continue;
             };
-            let Some(grammar) = grammar(file.language()) else {
-                continue;
-            };
+            let grammar = file.kind.grammar();
             let Some(key) = absolute(&roots, path) else {
                 continue;
             };
             let revision = format!("{grammar}:{}", super::archive::hex(&file.digest()));
-            if let Some((_, _, _, persisted)) = rows.get(&key) {
+            if let Some((_, _, persisted)) = rows.get(&key) {
                 if &revision != persisted {
                     shadowed.insert(path.clone());
                 }
             } else {
-                rows.insert(key, (path, file, grammar, revision));
+                rows.insert(key, (file, grammar, revision));
             }
         }
         let update = |database: &mut bvss::DiskIndex| -> Result<()> {
@@ -103,14 +130,14 @@ impl Generation {
                 .into_iter()
                 .map(|entry| (entry.path, entry.revision))
                 .collect();
-            for (key, &(path, file, grammar, ref revision)) in &rows {
+            for (key, &(file, grammar, ref revision)) in &rows {
                 if obsolete.load(Ordering::Relaxed) {
                     anyhow::bail!("BVSS index build superseded");
                 }
                 if remaining.remove(key).as_ref() == Some(revision) {
                     continue;
                 }
-                let text = file.text(path)?;
+                let text = file.text()?;
                 database
                     .update_disk(
                         key,
@@ -196,7 +223,6 @@ impl Generation {
     }
 
     pub fn overlay(&self, files: &[IndexedFile], kind: SymbolLanguage) -> Option<Query> {
-        grammar(kind)?;
         let state = self.writer.lock();
         if !Arc::ptr_eq(state.generation.as_ref()?, &self.generation) {
             return None;
@@ -205,45 +231,35 @@ impl Generation {
         drop(state);
         let mut paths: HashMap<String, usize> = HashMap::default();
         let mut source = None;
-        let mut includes_all_references = true;
         // Nested roots can assign different grammars to one filesystem path.
         // Select one owner before mutating the view and replay ambiguous rows.
-        let mut owners: HashMap<String, (usize, bool)> = HashMap::default();
+        let mut owners: HashMap<String, usize> = HashMap::default();
         for (id, file) in files.iter().enumerate() {
             let key = absolute(&self.roots, file.path.as_ref()?)?;
             let rank = |id: usize| {
                 (
                     id == 0,
                     files[id].overlay,
-                    files[id].document.language().compatible_with(kind),
+                    files[id].document.kind.compatible_with(kind),
                 )
             };
             owners
                 .entry(key)
-                .and_modify(|(owner, collision)| {
-                    *collision = true;
+                .and_modify(|owner| {
                     if rank(id) > rank(*owner) {
                         *owner = id;
                     }
                 })
-                .or_insert((id, false));
+                .or_insert(id);
         }
-        for (key, (id, collision)) in owners {
+        for (key, id) in owners {
             let file = &files[id];
-            let file_kind = file.document.language();
+            let file_kind = file.document.kind;
             if !file_kind.compatible_with(kind) {
-                if collision || file.overlay || grammar(file_kind).is_some() {
-                    view.remove(&key);
-                }
+                view.remove(&key);
                 continue;
             }
-            let Some(grammar) = grammar(file_kind) else {
-                if collision || file.overlay {
-                    view.remove(&key);
-                }
-                includes_all_references = false;
-                continue;
-            };
+            let grammar = file_kind.grammar();
             if id == 0 {
                 source = Some(key.clone());
             }
@@ -253,7 +269,7 @@ impl Generation {
                     .as_ref()
                     .is_some_and(|path| self.shadowed.contains(path))
             {
-                let text = file.document.text(file.path.as_ref()).ok()?;
+                let text = file.document.text().ok()?;
                 let revision = format!("overlay:{:x}", Sha256::digest(text.as_bytes()));
                 if !view.update(&key, &revision, &text, grammar) {
                     return None;
@@ -266,7 +282,6 @@ impl Generation {
             view: Mutex::new(view),
             source: source?,
             paths,
-            includes_all_references,
         })
     }
 }
@@ -276,7 +291,6 @@ pub(super) struct Query {
     snapshot: bvss::Snapshot,
     source: String,
     paths: HashMap<String, usize>,
-    includes_all_references: bool,
 }
 
 impl Query {
@@ -333,9 +347,6 @@ impl Query {
         files: &ProjectIndex,
         offset: u32,
     ) -> Option<Vec<(usize, Vec<std::ops::Range<usize>>, Arc<str>)>> {
-        if !self.includes_all_references {
-            return None;
-        }
         let mut result = std::collections::BTreeMap::new();
         for hit in self.snapshot.references(&self.source, offset, true) {
             let id = *self.paths.get(&hit.path)?;
@@ -410,7 +421,7 @@ fn range(text: &Rope, start: u32, length: u32) -> Option<std::ops::Range<usize>>
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::symbol_index::{DeferredSource, DiskDocument, tests::cpp_language};
+    use crate::symbol_index::{DeferredSource, DiskDocument};
     use util::rel_path::rel_path;
     use worktree::WorktreeId;
 
@@ -448,14 +459,12 @@ mod tests {
                 _lease: None,
             })),
         };
-        let language = cpp_language();
         let files = [
             IndexedFile {
                 path: Some((child, rel_path("source")).into()),
                 overlay: false,
                 document: DiskDocument::source(
                     SymbolLanguage::Cpp,
-                    &language,
                     DeferredSource::Text(text.into()),
                 ),
             },
@@ -464,7 +473,6 @@ mod tests {
                 overlay: false,
                 document: DiskDocument::source(
                     SymbolLanguage::JavaScript,
-                    &language,
                     DeferredSource::Text("function otherRoot() {}".into()),
                 ),
             },

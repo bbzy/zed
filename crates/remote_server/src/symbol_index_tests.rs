@@ -307,7 +307,7 @@ async fn syntax_symbols_remote_unsaved_overlays_and_missing_symbols(
         .await
         .unwrap();
     header.update(cx, |buffer, cx| {
-        buffer.set_text("struct Widget { void refresh(); };", cx)
+        buffer.set_text("struct Widget { void refresh() {} };", cx)
     });
     buffer.update(cx, |buffer, cx| {
         buffer.set_text("void run(Widget widget) { widget.refresh(); }", cx)

@@ -116,7 +116,6 @@ pub struct IndentConfig {
 }
 
 pub struct OutlineConfig {
-    pub source_hash: u64,
     pub query: Query,
     pub item_capture_ix: u32,
     pub name_capture_ix: u32,
@@ -533,11 +532,7 @@ impl Grammar {
                 Capture::Optional("annotation", &mut annotation_capture_ix),
             ],
         ) {
-            use std::hash::{DefaultHasher, Hash as _, Hasher as _};
-            let mut hasher = DefaultHasher::new();
-            source.hash(&mut hasher);
             self.outline_config = Some(OutlineConfig {
-                source_hash: hasher.finish(),
                 query,
                 item_capture_ix,
                 name_capture_ix,

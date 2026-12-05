@@ -53,7 +53,6 @@ parking_lot.workspace = true
 postage = { workspace = true, features = ["futures-traits", "logging", "blocking"] }
 rand = { workspace = true, optional = true }
 regex.workspace = true
-rkyv.workspace = true
 rpc.workspace = true
 semver.workspace = true
 serde.workspace = true
@@ -69,7 +68,6 @@ text.workspace = true
 theme.workspace = true
 tracing.workspace = true
 grammars = { workspace = true, optional = true }
-tree-sitter-cpp.workspace = true
 tree-sitter-json = { workspace = true, optional = true }
 tree-sitter-md = { workspace = true, optional = true }
 tree-sitter-python = { workspace = true, optional = true }
