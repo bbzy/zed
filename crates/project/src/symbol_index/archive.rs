@@ -10,7 +10,7 @@ use std::{
     sync::Arc,
 };
 
-const FORMAT_VERSION: u32 = 8;
+const FORMAT_VERSION: u32 = 9;
 
 type Blob = [u8; 32];
 
@@ -61,6 +61,7 @@ pub(super) struct FileRecord {
 #[derive(Clone, Archive, Serialize, Deserialize)]
 pub(super) struct DocumentRecord {
     blob: Blob,
+    pub source_words: Option<Arc<[String]>>,
     pub text_digest: [u8; 32],
     pub language: SymbolLanguage,
     pub includes: Vec<String>,
@@ -186,7 +187,16 @@ impl ArchiveDirectory {
         let path = self.path.join("manifest.rkyv");
         match read_archive(&path) {
             Ok(bytes) => {
-                let manifest = rkyv::from_bytes::<Manifest, Error>(&bytes)?;
+                let length = bytes
+                    .len()
+                    .checked_sub(32)
+                    .context("Missing symbol manifest checksum")?;
+                let (payload, checksum) = bytes.split_at(length);
+                anyhow::ensure!(
+                    &Sha256::digest(payload)[..] == checksum,
+                    "Invalid symbol manifest checksum"
+                );
+                let manifest = rkyv::from_bytes::<Manifest, Error>(payload)?;
                 anyhow::ensure!(
                     manifest.format == FORMAT_VERSION,
                     "Unsupported index format"
@@ -199,7 +209,8 @@ impl ArchiveDirectory {
     }
 
     pub fn contains_document(&self, record: &DocumentRecord) -> bool {
-        !self.corrupt.lock().contains(&record.blob)
+        (record.source_words.is_none() || record.blob == record.text_digest)
+            && !self.corrupt.lock().contains(&record.blob)
             && ensure_regular_if_present(&self.blob_path(&record.blob)).is_ok_and(|exists| exists)
     }
 
@@ -233,6 +244,7 @@ impl ArchiveDirectory {
         Ok(DocumentRecord {
             blob,
             text_digest: blob,
+            source_words: Some(super::source_words(text)),
             language,
             includes: Vec::new(),
             package: String::new(),
@@ -261,6 +273,7 @@ impl ArchiveDirectory {
             .collect();
         Ok(DocumentRecord {
             blob: self.store_blob(&bytes)?,
+            source_words: None,
             text_digest: Sha256::digest(document.text.as_bytes()).into(),
             language: document.language,
             includes: document.includes.clone(),
@@ -357,7 +370,9 @@ impl ArchiveDirectory {
             }
         }
         manifest.format = FORMAT_VERSION;
-        let bytes = rkyv::to_bytes::<Error>(&manifest)?;
+        let mut bytes = rkyv::to_bytes::<Error>(&manifest)?;
+        let checksum = Sha256::digest(&bytes);
+        bytes.extend_from_slice(&checksum);
         let path = self.path.join("manifest.rkyv");
         if !read_archive(&path).is_ok_and(|existing| existing.as_slice() == bytes.as_ref()) {
             atomic_write(&path, &bytes)?;
@@ -456,6 +471,7 @@ impl DocumentRecord {
     pub fn for_queries(&self) -> Self {
         Self {
             blob: self.blob,
+            source_words: None,
             text_digest: self.text_digest,
             language: self.language,
             includes: self.includes.clone(),

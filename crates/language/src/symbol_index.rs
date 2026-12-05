@@ -219,19 +219,46 @@ pub struct Document {
 }
 
 impl BufferSnapshot {
-    pub fn symbol_index(&self) -> Option<Document> {
+    pub fn is_symbol_identifier(&self, offset: usize) -> bool {
+        if offset >= self.len() {
+            return false;
+        }
+        let Some(node) = self
+            .symbol_root()
+            .and_then(|root| root.descendant_for_byte_range(offset, offset + 1))
+        else {
+            return false;
+        };
+        node.kind().ends_with("identifier")
+            && node.byte_range().contains(&offset)
+            && !std::iter::successors(Some(node), |n| n.parent()).any(|n| {
+                let kind = n.kind();
+                kind == "preproc_include"
+                    || kind.contains("comment")
+                    || kind.contains("string")
+                    || kind.contains("literal")
+            })
+    }
+    fn symbol_root(&self) -> Option<Node<'_>> {
         if !self.syntax.is_parsed_for_version(self.version()) {
             return None;
         }
         let language = self.language()?;
+        self.syntax_layers()
+            .find(|layer| {
+                layer.language.id() == language.id() && layer.node().byte_range() == (0..self.len())
+            })
+            .map(|layer| layer.node())
+    }
+
+    pub fn symbol_index(&self) -> Option<Document> {
+        let language = self.language()?;
         let language_kind = SymbolLanguage::for_name(language.name().as_ref())?;
-        let layer = self.syntax_layers().find(|layer| {
-            layer.language.id() == language.id() && layer.node().byte_range() == (0..self.len())
-        })?;
+        let root = self.symbol_root()?;
         Some(Document::extract_with_grammar(
             language_kind,
             self.text().into(),
-            layer.node(),
+            root,
             language.grammar()?,
         ))
     }
@@ -1532,9 +1559,13 @@ pub struct SymbolLocation {
 pub trait IndexSource {
     fn document(&self, index: usize) -> Option<&Document>;
     fn declaration_files(&self, name: &str, prefix: bool) -> Vec<usize>;
+    fn may_contain(&self, _document: usize, _name: &str) -> bool {
+        true
+    }
 }
 
 pub struct IndexFile<'a> {
+    pub deferred: bool,
     pub path: Option<&'a str>,
     pub includes: &'a [String],
     pub language: SymbolLanguage,
@@ -1569,7 +1600,8 @@ pub struct Index<'a> {
     documents: IndexDocuments<'a>,
     files: Vec<IndexFile<'a>>,
     symbols_by_name: BTreeMap<&'a str, Vec<SymbolLocation>>,
-    dependencies: Vec<Vec<usize>>,
+    paths: BTreeMap<&'a str, usize>,
+    file_names: BTreeMap<std::ffi::OsString, Vec<usize>>,
     dependency_sets: Vec<OnceCell<BTreeSet<usize>>>,
     active_lookups: RefCell<Vec<(usize, Occurrence)>>,
     conflicting_type: Cell<bool>,
@@ -1597,6 +1629,7 @@ impl<'a> Index<'a> {
         let files = documents
             .iter()
             .map(|document| IndexFile {
+                deferred: false,
                 path: document.path.as_deref(),
                 language: document.language,
                 includes: &document.includes,
@@ -1616,7 +1649,6 @@ impl<'a> Index<'a> {
         files: Vec<IndexFile<'a>>,
         symbols_by_name: BTreeMap<&'a str, Vec<SymbolLocation>>,
     ) -> Self {
-        let mut dependencies = vec![Vec::new(); files.len()];
         let paths: BTreeMap<_, _> = files
             .iter()
             .enumerate()
@@ -1631,46 +1663,13 @@ impl<'a> Index<'a> {
                     .push(*document);
             }
         }
-        for (source, document) in files.iter().enumerate() {
-            let Some(path) = document.path else {
-                continue;
-            };
-            let path = Path::new(path);
-            for include in document.includes {
-                let relative_path =
-                    normalize_path(&path.parent().unwrap_or_else(|| Path::new("")).join(include));
-                if let Some(target) = paths
-                    .get(relative_path.to_str().unwrap_or_default())
-                    .copied()
-                {
-                    dependencies[source].push(target);
-                    continue;
-                }
-                if document.language == SymbolLanguage::CMake {
-                    continue;
-                }
-                let candidates = Path::new(include)
-                    .file_name()
-                    .and_then(|name| file_names.get(name));
-                for target in candidates.into_iter().flatten() {
-                    let Some(candidate) = files[*target].path else {
-                        continue;
-                    };
-                    let candidate = Path::new(candidate);
-                    if path.components().next() == candidate.components().next()
-                        && candidate.ends_with(include)
-                    {
-                        dependencies[source].push(*target);
-                    }
-                }
-            }
-        }
         Self {
             documents,
             active_lookups: RefCell::default(),
             conflicting_type: Cell::new(false),
             symbols_by_name,
-            dependencies,
+            paths,
+            file_names,
             dependency_sets: (0..files.len()).map(|_| OnceCell::new()).collect(),
             files,
         }
@@ -2506,13 +2505,59 @@ impl<'a> Index<'a> {
         None
     }
 
+    fn append_dependencies(&self, source: usize, pending: &mut Vec<usize>) {
+        let document = &self.files[source];
+        let Some(path) = document.path else {
+            return;
+        };
+        let includes = if document.deferred {
+            let Some(doc) = self.documents.get(source) else {
+                return;
+            };
+            &doc.includes[..]
+        } else {
+            document.includes
+        };
+        let path = Path::new(path);
+        for include in includes {
+            let relative_path =
+                normalize_path(&path.parent().unwrap_or_else(|| Path::new("")).join(include));
+            if let Some(target) = self
+                .paths
+                .get(relative_path.to_str().unwrap_or_default())
+                .copied()
+            {
+                pending.push(target);
+                continue;
+            }
+            if document.language == SymbolLanguage::CMake {
+                continue;
+            }
+            let candidates = Path::new(include)
+                .file_name()
+                .and_then(|name| self.file_names.get(name));
+            for target in candidates.into_iter().flatten() {
+                let Some(candidate) = self.files[*target].path else {
+                    continue;
+                };
+                let candidate = Path::new(candidate);
+                if path.components().next() == candidate.components().next()
+                    && candidate.ends_with(include)
+                {
+                    pending.push(*target);
+                }
+            }
+        }
+    }
+
     fn dependencies_of(&self, source: usize) -> &BTreeSet<usize> {
         self.dependency_sets[source].get_or_init(|| {
             let mut dependencies = BTreeSet::new();
-            let mut pending = self.dependencies[source].clone();
+            let mut pending = Vec::new();
+            self.append_dependencies(source, &mut pending);
             while let Some(document) = pending.pop() {
                 if document != source && dependencies.insert(document) {
-                    pending.extend(self.dependencies[document].iter().copied());
+                    self.append_dependencies(document, &mut pending);
                 }
             }
             dependencies
@@ -2540,8 +2585,21 @@ impl<'a> Index<'a> {
                 {
                     continue;
                 }
-                for edge @ (derived, base) in document.bases {
-                    if qualify(&normalize(document.package), derived) != receiver
+                let (package, bases) = if document.deferred {
+                    if let IndexDocuments::Disk(provider) = &self.documents
+                        && !provider.may_contain(document_index, terminal(&receiver))
+                    {
+                        continue;
+                    }
+                    let Some(doc) = self.documents.get(document_index) else {
+                        continue;
+                    };
+                    (doc.package.as_str(), doc.bases.as_slice())
+                } else {
+                    (document.package, document.bases)
+                };
+                for edge @ (derived, base) in bases {
+                    if qualify(&normalize(package), derived) != receiver
                         || self.documents.get(document_index).is_none()
                     {
                         continue;

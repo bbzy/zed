@@ -447,6 +447,7 @@ impl<'a> QueryFiles<'a> {
                 let mut entry = IndexFile {
                     path: self.paths[id].as_deref(),
                     language,
+                    deferred: matches!(file.document, DiskDocument::Source(_)),
                     includes: &[],
                     package: "",
                     bases: &[],
@@ -455,10 +456,11 @@ impl<'a> QueryFiles<'a> {
                     entry.includes = &record.includes;
                     entry.package = &record.package;
                     entry.bases = &record.bases;
-                } else if self.project.files[self.project.source]
-                    .document
-                    .language()
-                    .compatible_with(language)
+                } else if !entry.deferred
+                    && self.project.files[self.project.source]
+                        .document
+                        .language()
+                        .compatible_with(language)
                     && let Some(document) = self.document(id)
                 {
                     entry.includes = &document.includes;
@@ -469,6 +471,13 @@ impl<'a> QueryFiles<'a> {
             })
             .collect();
         Index::from_source(self, files)
+    }
+
+    fn matches_spelling(&self, id: usize, name: &str, prefix: bool) -> bool {
+        match &self.project.files[id].document {
+            DiskDocument::Source(doc) => doc.matches_spelling(name, prefix),
+            _ => true,
+        }
     }
 
     fn postings(&self, name: &str, prefix: bool, references: bool) -> Vec<usize> {
@@ -495,21 +504,22 @@ impl<'a> QueryFiles<'a> {
         }
 
         candidates.extend(self.memory.iter().copied().filter(|id| {
-            self.document(*id).is_some_and(|document| {
-                if prefix {
-                    document
-                        .symbols
-                        .iter()
-                        .any(|symbol| symbol.name.starts_with(name))
-                } else if references {
-                    document
-                        .occurrences
-                        .iter()
-                        .any(|occurrence| occurrence.name == name)
-                } else {
-                    document.symbols.iter().any(|symbol| symbol.name == name)
-                }
-            })
+            self.matches_spelling(*id, name, prefix)
+                && self.document(*id).is_some_and(|document| {
+                    if prefix {
+                        document
+                            .symbols
+                            .iter()
+                            .any(|symbol| symbol.name.starts_with(name))
+                    } else if references {
+                        document
+                            .occurrences
+                            .iter()
+                            .any(|occurrence| occurrence.name == name)
+                    } else {
+                        document.symbols.iter().any(|symbol| symbol.name == name)
+                    }
+                })
         }));
         let candidates: Vec<_> = candidates.into_iter().collect();
         self.lookups.borrow_mut().insert(key, candidates.clone());
@@ -524,6 +534,12 @@ impl<'a> QueryFiles<'a> {
                 .document
                 .language()
                 .compatible_with(file.document.language())
+            {
+                continue;
+            }
+            if let DiskDocument::Source(doc) = &file.document
+                && (!doc.matches_word("import", false) && !doc.matches_word("using", false)
+                    || !doc.may_contain_fragment(name))
             {
                 continue;
             }
@@ -558,6 +574,13 @@ impl IndexSource for QueryFiles<'_> {
                     .log_err()
             })
             .as_deref()
+    }
+
+    fn may_contain(&self, index: usize, name: &str) -> bool {
+        let DiskDocument::Source(source) = &self.project.files[index].document else {
+            return true;
+        };
+        source.matches_spelling(name, false)
     }
 
     fn declaration_files(&self, name: &str, prefix: bool) -> Vec<usize> {
@@ -607,18 +630,94 @@ struct DeferredDocument {
     kind: SymbolLanguage,
     language: Arc<Language>,
     source: DeferredSource,
-    fallback: Mutex<Option<Arc<Document>>>,
+    words: std::sync::OnceLock<Arc<[String]>>,
+    fallback: Mutex<std::sync::Weak<Document>>,
+    #[cfg(test)]
+    parses: std::sync::atomic::AtomicUsize,
 }
 
 enum DeferredSource {
     Text(Arc<str>),
+    Buffer(text::Rope),
     Archived(Arc<ArchiveDirectory>, [u8; 32]),
 }
 
+// A conservative prefilter for the legacy resolver. It can admit extra files;
+// the resolver still verifies every symbol, import and inheritance edge.
+fn source_words(text: &str) -> Arc<[String]> {
+    text.split(|c: char| !c.is_alphanumeric() && c != '_')
+        .filter(|word| !word.is_empty())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .map(str::to_owned)
+        .collect()
+}
+
 impl DeferredDocument {
+    fn new(kind: SymbolLanguage, language: &Arc<Language>, source: DeferredSource) -> Self {
+        Self {
+            kind,
+            language: language.clone(),
+            source,
+            words: Default::default(),
+            fallback: Mutex::default(),
+            #[cfg(test)]
+            parses: Default::default(),
+        }
+    }
+
+    fn words(&self) -> &[String] {
+        self.words.get_or_init(|| match &self.source {
+            DeferredSource::Text(text) => source_words(text),
+            DeferredSource::Buffer(rope) => source_words(&rope.to_string()),
+            DeferredSource::Archived(..) => {
+                unreachable!("archive records carry a source word list")
+            }
+        })
+    }
+
+    fn matches_word(&self, word: &str, prefix: bool) -> bool {
+        let words = self.words();
+        let first = words.partition_point(|candidate| candidate.as_str() < word);
+        words.get(first).is_some_and(|candidate| {
+            if prefix {
+                candidate.starts_with(word)
+            } else {
+                candidate == word
+            }
+        })
+    }
+
+    fn matches_spelling(&self, name: &str, prefix: bool) -> bool {
+        if name.is_empty() {
+            return true;
+        }
+        // Conversion operators can be joined across whitespace in the legacy index.
+        if name.starts_with("operator") {
+            return self.matches_word("operator", true);
+        }
+        if name.chars().all(|c| c.is_alphanumeric() || c == '_') {
+            return self.matches_word(name, prefix);
+        }
+        self.may_contain_fragment(name)
+    }
+
+    fn may_contain_fragment(&self, name: &str) -> bool {
+        let Some(word) = name
+            .split(|c: char| !c.is_alphanumeric() && c != '_')
+            .find(|s| !s.is_empty())
+        else {
+            return true;
+        };
+        self.words()
+            .iter()
+            .any(|candidate| candidate.contains(word))
+    }
+
     fn text(&self) -> Result<Arc<str>> {
         match &self.source {
             DeferredSource::Text(text) => Ok(text.clone()),
+            DeferredSource::Buffer(rope) => Ok(rope.to_string().into()),
             DeferredSource::Archived(archive, digest) => archive.source_text(digest),
         }
     }
@@ -626,12 +725,7 @@ impl DeferredDocument {
 
 impl DiskDocument {
     fn source(kind: SymbolLanguage, language: &Arc<Language>, source: DeferredSource) -> Self {
-        Self::Source(Arc::new(DeferredDocument {
-            kind,
-            language: language.clone(),
-            source,
-            fallback: Mutex::default(),
-        }))
+        Self::Source(Arc::new(DeferredDocument::new(kind, language, source)))
     }
 
     fn archived(
@@ -639,12 +733,16 @@ impl DiskDocument {
         record: &DocumentRecord,
         languages: &HashMap<SymbolLanguage, Arc<Language>>,
     ) -> Self {
-        if let Some(language) = languages.get(&record.language) {
-            Self::source(
+        if let Some(language) = languages.get(&record.language)
+            && let Some(words) = &record.source_words
+        {
+            let doc = DeferredDocument::new(
                 record.language,
                 language,
                 DeferredSource::Archived(archive.clone(), record.text_digest),
-            )
+            );
+            doc.words.get_or_init(|| words.clone());
+            Self::Source(Arc::new(doc))
         } else {
             Self::Archived(archive.clone(), Arc::new(record.for_queries()))
         }
@@ -663,6 +761,13 @@ impl DiskDocument {
             Self::Memory(doc) => Sha256::digest(doc.text.as_bytes()).into(),
             Self::Source(source) => match &source.source {
                 DeferredSource::Text(text) => Sha256::digest(text.as_bytes()).into(),
+                DeferredSource::Buffer(rope) => {
+                    let mut hash = Sha256::new();
+                    for chunk in rope.chunks_in_range(0..rope.len()) {
+                        hash.update(chunk.as_bytes());
+                    }
+                    hash.finalize().into()
+                }
                 DeferredSource::Archived(_, digest) => *digest,
             },
         }
@@ -672,11 +777,13 @@ impl DiskDocument {
         match self {
             Self::Source(source) => {
                 let mut cached = source.fallback.lock();
-                if let Some(document) = cached.as_ref() {
-                    return Ok(document.clone());
+                if let Some(document) = cached.upgrade() {
+                    return Ok(document);
                 }
                 let document = index_text(&source.text()?, &source.language, path.into())?;
-                *cached = Some(document.clone());
+                *cached = Arc::downgrade(&document);
+                #[cfg(test)]
+                source.parses.fetch_add(1, Ordering::Relaxed);
                 Ok(document)
             }
             Self::Archived(archive, record) => archive.document(record, index_path(path.into())),
@@ -1430,18 +1537,12 @@ impl LspStore {
                 // Keep the legacy position check for ambiguous punctuation and trivia.
                 if let Some(kind) = SymbolLanguage::for_name(language.name().as_ref())
                     && bellevue::grammar(kind).is_some()
-                    && snapshot
-                        .syntax_ancestor(offset..offset)
-                        .is_some_and(|node| {
-                            node.kind().ends_with("identifier")
-                                && node.start_byte() <= offset
-                                && offset < node.end_byte()
-                        })
+                    && snapshot.is_symbol_identifier(offset)
                 {
                     return anyhow::Ok(Some(DiskDocument::source(
                         kind,
                         language,
-                        DeferredSource::Text(snapshot.text().into()),
+                        DeferredSource::Buffer(snapshot.as_rope().clone()),
                     )));
                 }
                 let document = if is_diff {
@@ -2663,7 +2764,6 @@ impl LspStore {
                         }
                     }
                     let documents = QueryFiles::new(&prepared);
-                    let index = documents.index();
                     let Some(source) = documents.document(prepared.source) else {
                         return (prepared.clone(), Vec::new(), documents.failed.get(), false);
                     };
@@ -2688,6 +2788,7 @@ impl LspStore {
                             occurrence.arity
                         ),
                     );
+                    let index = documents.index();
                     let (mut locations, diagnostics) =
                         index.resolve_with_diagnostics(prepared.source, &occurrence);
                     resolution_trace.record(
@@ -2964,7 +3065,6 @@ impl LspStore {
                         return (prepared.clone(), references, false);
                     }
                     let documents = QueryFiles::new(&prepared);
-                    let index = documents.index();
                     let mut references =
                         std::collections::BTreeMap::<usize, Vec<std::ops::Range<usize>>>::new();
                     if let Some(occurrence) = documents
@@ -2979,6 +3079,7 @@ impl LspStore {
                                 occurrence.receiver
                             ),
                         );
+                        let index = documents.index();
                         let (resolved, diagnostics) =
                             index.resolve_with_diagnostics(prepared.source, &occurrence);
                         resolution_trace.record(
@@ -3220,7 +3321,6 @@ impl LspStore {
                         }
                     }
                     let documents = QueryFiles::new(&prepared);
-                    let index = documents.index();
                     let Some((range, occurrence)) = documents
                         .document(prepared.source)
                         .and_then(|source| source.completion_context(offset))
@@ -3237,6 +3337,7 @@ impl LspStore {
                             occurrence.receiver
                         ),
                     );
+                    let index = documents.index();
                     let completions = index
                         .complete(prepared.source, &occurrence)
                         .into_iter()
@@ -3379,7 +3480,7 @@ fn buffer_index(
         return Ok(DiskDocument::source(
             kind,
             language,
-            DeferredSource::Text(snapshot.text().into()),
+            DeferredSource::Buffer(snapshot.as_rope().clone()),
         ));
     }
     cached_buffer_document(cache, path, snapshot, language).map(DiskDocument::Memory)

@@ -5,7 +5,7 @@ use language::{LanguageConfig, LanguageMatcher};
 use serde_json::json;
 use util::rel_path::rel_path;
 
-fn cpp_language() -> Arc<Language> {
+pub(super) fn cpp_language() -> Arc<Language> {
     Arc::new(Language::new(
         LanguageConfig {
             name: "C++".into(),
@@ -141,6 +141,30 @@ async fn syntax_index_rejects_invalid_positions_without_building_a_query(cx: &mu
         let store = &project.lsp_store.read(cx).symbol_index;
         assert!(store.jobs.lock().pending.is_empty());
         assert_eq!(store.cache.lock().entries.len(), 1);
+    });
+    let include = "#include HEADER\nvoid call() {}";
+    buffer.update(cx, |buffer, cx| buffer.set_text(include, cx));
+    cx.run_until_parked();
+    let operand = include.find("HEADER").unwrap() + 2;
+    let snapshot = buffer.read_with(cx, |buffer, _| buffer.snapshot());
+    assert!(!snapshot.is_symbol_identifier(operand));
+    assert!(
+        project
+            .update(cx, |p, cx| p.definitions(&buffer, operand, cx))
+            .await
+            .unwrap()
+            .is_none()
+    );
+    project.read_with(cx, |p, cx| {
+        assert!(
+            p.lsp_store
+                .read(cx)
+                .symbol_index
+                .jobs
+                .lock()
+                .pending
+                .is_empty()
+        )
     });
 }
 
@@ -1413,7 +1437,7 @@ async fn syntax_index_bvss_queries_skip_legacy_extraction_after_disk_prebuild(
     });
     let directory = tempfile::tempdir().unwrap();
     let root = directory.path().canonicalize().unwrap();
-    let source = "void call() { archived_target(); }";
+    let source = "void call() { archived_target(); i(); }";
     let offset = source.find("archived_target").unwrap();
     std::fs::write(root.join("main.cpp"), source).unwrap();
     std::fs::write(root.join("zz_target.cpp"), "void archived_target() {}").unwrap();
@@ -1466,21 +1490,36 @@ async fn syntax_index_bvss_queries_skip_legacy_extraction_after_disk_prebuild(
         root.join(".tree-sitter/zed-symbols/manifest.rkyv")
             .is_file()
     );
-    project.read_with(cx, |project, cx| {
-        let store = project.lsp_store.read(cx);
-        let jobs = store.symbol_index.jobs.lock();
-        assert!(
-            jobs.disk
-                .as_ref()
-                .unwrap()
-                .entries
-                .iter()
-                .any(|(path, entry)| {
-                    path.path.as_unix_str() == "zz_target.cpp"
-                        && matches!(&entry.document, Some(DiskDocument::Source(doc)) if matches!(&doc.source, DeferredSource::Archived(..)) && doc.fallback.lock().is_none())
-                })
-        );
-    });
+    let check_parses = |after_miss: bool, cx: &TestAppContext| {
+        project.read_with(cx, |project, cx| {
+            let store = project.lsp_store.read(cx);
+            let jobs = store.symbol_index.jobs.lock();
+            let disk = jobs.disk.as_ref().unwrap();
+            let mut count = 0;
+            for (path, entry) in &disk.entries {
+                let Some(DiskDocument::Source(doc)) = &entry.document else {
+                    continue;
+                };
+                assert!(matches!(doc.source, DeferredSource::Archived(..)));
+                if after_miss && path.path.as_unix_str() == "main.cpp" {
+                    assert!(doc.parses.load(Ordering::Relaxed) > 0);
+                } else {
+                    assert_eq!(doc.parses.load(Ordering::Relaxed), 0, "{path:?}");
+                }
+                assert!(doc.fallback.lock().upgrade().is_none(), "{path:?}");
+                count += 1;
+            }
+            assert_eq!(count, 35);
+        });
+    };
+    check_parses(false, cx);
+    let miss = source.find("i();").unwrap();
+    let result = project
+        .update(cx, |project, cx| project.definitions(&buffer, miss, cx))
+        .await
+        .unwrap();
+    assert!(result.is_none_or(|targets| targets.is_empty()));
+    check_parses(true, cx);
     let cold_reads_for_refresh = cold.source_reads;
     drop((definitions, references, buffer, project, cold));
     cx.run_until_parked();
@@ -1534,6 +1573,40 @@ async fn syntax_index_bvss_queries_skip_legacy_extraction_after_disk_prebuild(
     let rebuilt = refresh(true, cx).await.unwrap();
     assert!(rebuilt.source_reads >= cold_reads_for_refresh);
     assert_eq!(rebuilt.entries.len(), incremental.entries.len());
+
+    drop((warm, incremental, rebuilt, reopened));
+    cx.run_until_parked();
+    let archive = ArchiveDirectory::open(&root).unwrap();
+    let guard = archive.lock().unwrap();
+    let mut manifest = archive.manifest().unwrap();
+    let record = manifest
+        .files
+        .get_mut("zz_target.cpp")
+        .unwrap()
+        .document
+        .as_mut()
+        .unwrap();
+    record.text_digest[0] ^= 1;
+    assert!(!archive.contains_document(record));
+    archive.store_manifest(manifest, None).unwrap();
+    drop((guard, archive));
+
+    let repaired = Project::test(fs::RealFs::new(cx.executor()), [root.as_path()], cx).await;
+    repaired.read_with(cx, |project, _| project.languages().add(cpp_language()));
+    set_tree_sitter(&repaired, true, cx);
+    let recovered = scheduled_prebuild(&repaired, cx).await.unwrap();
+    assert_eq!(recovered.source_reads, 1);
+    let archive = ArchiveDirectory::open(&root).unwrap();
+    let manifest = archive.manifest().unwrap();
+    assert!(archive.contains_document(manifest.files["zz_target.cpp"].document.as_ref().unwrap()));
+    // A damaged spelling can still be structurally valid UTF-8 in a valid rkyv record.
+    let manifest_path = root.join(".tree-sitter/zed-symbols/manifest.rkyv");
+    let mut bytes = std::fs::read(&manifest_path).unwrap();
+    let word = b"archived_target";
+    let at = bytes.windows(word.len()).position(|s| s == word).unwrap();
+    bytes[at] = b'z';
+    std::fs::write(manifest_path, bytes).unwrap();
+    assert!(archive.manifest().is_err());
 }
 
 #[test]

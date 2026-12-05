@@ -1,6 +1,6 @@
 use super::{DiskIndexEntry, IndexedFile, ProjectIndex, ProjectPath};
 use anyhow::{Context as _, Result};
-use collections::HashMap;
+use collections::{HashMap, HashSet};
 use language::symbol_index::SymbolLanguage;
 use parking_lot::Mutex;
 use sha2::{Digest as _, Sha256};
@@ -46,6 +46,7 @@ pub(super) struct Generation {
     writer: Arc<Mutex<Writer>>,
     generation: Arc<()>,
     roots: Roots,
+    shadowed: HashSet<ProjectPath>,
 }
 
 fn open_database(path: &Path) -> Result<bvss::DiskIndex> {
@@ -68,36 +69,53 @@ impl Generation {
             .iter()
             .map(|(tree, _)| (tree.id(), tree.abs_path().as_ref().to_owned()))
             .collect();
+        // Select a stable persisted row for each absolute path. Remember only
+        // aliases whose semantic input actually differs from that row.
+        let mut ordered: Vec<_> = entries.iter().collect();
+        ordered.sort_unstable_by(|(left, _), (right, _)| left.cmp(right));
+        let mut rows = HashMap::default();
+        let mut shadowed = HashSet::default();
+        for (path, entry) in ordered {
+            if obsolete.load(Ordering::Relaxed) {
+                anyhow::bail!("BVSS index build superseded");
+            }
+            let Some(file) = &entry.document else {
+                continue;
+            };
+            let Some(grammar) = grammar(file.language()) else {
+                continue;
+            };
+            let Some(key) = absolute(&roots, path) else {
+                continue;
+            };
+            let revision = format!("{grammar}:{}", super::archive::hex(&file.digest()));
+            if let Some((_, _, _, persisted)) = rows.get(&key) {
+                if &revision != persisted {
+                    shadowed.insert(path.clone());
+                }
+            } else {
+                rows.insert(key, (path, file, grammar, revision));
+            }
+        }
         let update = |database: &mut bvss::DiskIndex| -> Result<()> {
             let mut remaining: HashMap<_, _> = database
                 .entries()
                 .into_iter()
                 .map(|entry| (entry.path, entry.revision))
                 .collect();
-            for (path, entry) in entries {
+            for (key, &(path, file, grammar, ref revision)) in &rows {
                 if obsolete.load(Ordering::Relaxed) {
                     anyhow::bail!("BVSS index build superseded");
                 }
-                let Some(file) = &entry.document else {
-                    continue;
-                };
-                let Some(grammar) = grammar(file.language()) else {
-                    continue;
-                };
-                let Some(key) = absolute(&roots, path) else {
-                    continue;
-                };
-                let digest = file.digest();
-                let revision = format!("{grammar}:{}", super::archive::hex(&digest));
-                if remaining.remove(&key).as_ref() == Some(&revision) {
+                if remaining.remove(key).as_ref() == Some(revision) {
                     continue;
                 }
                 let text = file.text(path)?;
                 database
                     .update_disk(
-                        &key,
+                        key,
                         bvss::SourceFile {
-                            revision,
+                            revision: revision.clone(),
                             text: text.to_string(),
                             grammar: grammar.into(),
                         },
@@ -173,6 +191,7 @@ impl Generation {
             writer,
             generation,
             roots,
+            shadowed,
         }))
     }
 
@@ -187,31 +206,53 @@ impl Generation {
         let mut paths: HashMap<String, usize> = HashMap::default();
         let mut source = None;
         let mut includes_all_references = true;
+        // Nested roots can assign different grammars to one filesystem path.
+        // Select one owner before mutating the view and replay ambiguous rows.
+        let mut owners: HashMap<String, (usize, bool)> = HashMap::default();
         for (id, file) in files.iter().enumerate() {
-            let key = match &file.path {
-                Some(path) => absolute(&self.roots, path)?,
-                None => return None,
+            let key = absolute(&self.roots, file.path.as_ref()?)?;
+            let rank = |id: usize| {
+                (
+                    id == 0,
+                    files[id].overlay,
+                    files[id].document.language().compatible_with(kind),
+                )
             };
-            if let Some(&existing) = paths.get(&key)
-                && (existing == 0 || files[existing].overlay || !file.overlay)
-            {
-                continue;
-            }
+            owners
+                .entry(key)
+                .and_modify(|(owner, collision)| {
+                    *collision = true;
+                    if rank(id) > rank(*owner) {
+                        *owner = id;
+                    }
+                })
+                .or_insert((id, false));
+        }
+        for (key, (id, collision)) in owners {
+            let file = &files[id];
             let file_kind = file.document.language();
             if !file_kind.compatible_with(kind) {
-                if grammar(file_kind).is_some() {
+                if collision || file.overlay || grammar(file_kind).is_some() {
                     view.remove(&key);
                 }
                 continue;
             }
             let Some(grammar) = grammar(file_kind) else {
+                if collision || file.overlay {
+                    view.remove(&key);
+                }
                 includes_all_references = false;
                 continue;
             };
             if id == 0 {
                 source = Some(key.clone());
             }
-            if file.overlay {
+            if file.overlay
+                || file
+                    .path
+                    .as_ref()
+                    .is_some_and(|path| self.shadowed.contains(path))
+            {
                 let text = file.document.text(file.path.as_ref()).ok()?;
                 let revision = format!("overlay:{:x}", Sha256::digest(text.as_bytes()));
                 if !view.update(&key, &revision, &text, grammar) {
@@ -249,10 +290,17 @@ impl Query {
         // Declarations in included headers take precedence over unrelated same-named headers.
         // Implementations and references can live outside that dependency closure.
         let hits = if declarations {
+            let indexed_dependency = |including: &str, spelling: &str| {
+                let path =
+                    util::paths::normalize_path(&Path::new(including).parent()?.join(spelling));
+                self.paths
+                    .get_key_value(path.to_str()?)
+                    .map(|(key, _)| key.clone())
+            };
             let scoped = self
                 .view
                 .lock()
-                .prepare_with(&self.source, |_| None, None, cancel)
+                .prepare_with(&self.source, |_| None, Some(&indexed_dependency), cancel)
                 .ok()??;
             let scoped = scoped.declarations(&self.source, offset);
             if scoped.is_empty() {
@@ -264,14 +312,18 @@ impl Query {
             self.snapshot.definitions(&self.source, offset)
         };
         let mut targets = Vec::new();
+        let mut texts = std::collections::BTreeMap::new();
         for hit in hits {
             let id = *self.paths.get(&hit.path)?;
-            let text = files.text(id).log_err()?;
-            targets.push((
-                id,
-                range(&Rope::from(text.as_ref()), hit.position, hit.length)?,
-                text,
-            ));
+            let (text, rope) = match texts.entry(id) {
+                std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+                std::collections::btree_map::Entry::Vacant(entry) => {
+                    let text = files.text(id).log_err()?;
+                    let rope = Rope::from(text.as_ref());
+                    entry.insert((text, rope))
+                }
+            };
+            targets.push((id, range(rope, hit.position, hit.length)?, text.clone()));
         }
         (!targets.is_empty()).then_some(targets)
     }
@@ -353,4 +405,80 @@ fn range(text: &Rope, start: u32, length: u32) -> Option<std::ops::Range<usize>>
         return None;
     }
     Some(text.offset_utf16_to_offset(start)..text.offset_utf16_to_offset(end))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::symbol_index::{DeferredSource, DiskDocument, tests::cpp_language};
+    use util::rel_path::rel_path;
+    use worktree::WorktreeId;
+
+    #[test]
+    fn syntax_index_overlapping_roots_replay_the_selected_source() {
+        let parent = WorktreeId::from_usize(1);
+        let child = WorktreeId::from_usize(2);
+        let roots = [
+            (parent, PathBuf::from("/project")),
+            (child, PathBuf::from("/project/lib")),
+        ]
+        .into_iter()
+        .collect();
+        let key = "/project/lib/source";
+        let text = "void chosen_function() {}";
+        let mut database = bvss::DiskIndex::open(":memory:").unwrap();
+        database
+            .update_disk(
+                key,
+                bvss::SourceFile {
+                    grammar: "javascript".into(),
+                    revision: "wrong-root".into(),
+                    text: "function otherRoot() {}".into(),
+                },
+            )
+            .unwrap();
+        let generation = Arc::new(());
+        let view = Generation {
+            shadowed: [(child, rel_path("source")).into()].into_iter().collect(),
+            roots,
+            generation: generation.clone(),
+            writer: Arc::new(Mutex::new(Writer {
+                database,
+                generation: Some(generation),
+                _lease: None,
+            })),
+        };
+        let language = cpp_language();
+        let files = [
+            IndexedFile {
+                path: Some((child, rel_path("source")).into()),
+                overlay: false,
+                document: DiskDocument::source(
+                    SymbolLanguage::Cpp,
+                    &language,
+                    DeferredSource::Text(text.into()),
+                ),
+            },
+            IndexedFile {
+                path: Some((parent, rel_path("lib/source")).into()),
+                overlay: false,
+                document: DiskDocument::source(
+                    SymbolLanguage::JavaScript,
+                    &language,
+                    DeferredSource::Text("function otherRoot() {}".into()),
+                ),
+            },
+        ];
+        let query = view.overlay(&files, SymbolLanguage::Cpp).unwrap();
+        assert_eq!(query.snapshot.named("chosen_function").len(), 1);
+        assert!(query.snapshot.named("otherRoot").is_empty());
+        assert_eq!(query.paths[key], 0);
+        let mut same = files;
+        same.swap(0, 1);
+        same[1].document = same[0].document.clone();
+        let query = view.overlay(&same, SymbolLanguage::JavaScript).unwrap();
+        let matches = query.snapshot.named("otherRoot");
+        assert_eq!(matches.len(), 1);
+        assert_eq!(matches[0].revision, "wrong-root");
+    }
 }
