@@ -10,7 +10,7 @@ use std::{
     sync::Arc,
 };
 
-const FORMAT_VERSION: u32 = 7;
+const FORMAT_VERSION: u32 = 8;
 
 type Blob = [u8; 32];
 
@@ -222,6 +222,25 @@ impl ArchiveDirectory {
             self.corrupt.lock().insert(record.blob);
         }
         result
+    }
+
+    pub fn source_text(&self, digest: &Blob) -> Result<Arc<str>> {
+        Ok(String::from_utf8(self.read_blob(digest)?)?.into())
+    }
+
+    pub fn store_source(&self, language: SymbolLanguage, text: &str) -> Result<DocumentRecord> {
+        let blob = self.store_blob(text.as_bytes())?;
+        Ok(DocumentRecord {
+            blob,
+            text_digest: blob,
+            language,
+            includes: Vec::new(),
+            package: String::new(),
+            bases: Vec::new(),
+            aliased_imports: Vec::new(),
+            declarations: Vec::new(),
+            references: Vec::new(),
+        })
     }
 
     pub fn store_document(&self, document: &Document) -> Result<DocumentRecord> {

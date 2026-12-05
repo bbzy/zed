@@ -1,7 +1,7 @@
-use super::{DiskDocument, DiskIndexEntry, FileDocument, IndexedFile, ProjectPath, QueryFiles};
+use super::{DiskIndexEntry, IndexedFile, ProjectIndex, ProjectPath};
 use anyhow::{Context as _, Result};
 use collections::HashMap;
-use language::symbol_index::{IndexSource as _, SymbolLanguage};
+use language::symbol_index::SymbolLanguage;
 use parking_lot::Mutex;
 use sha2::{Digest as _, Sha256};
 use std::{
@@ -12,8 +12,9 @@ use std::{
     },
 };
 use text::{OffsetUtf16, Rope};
+use util::ResultExt as _;
 
-fn grammar(kind: SymbolLanguage) -> Option<&'static str> {
+pub(super) fn grammar(kind: SymbolLanguage) -> Option<&'static str> {
     match kind {
         SymbolLanguage::Cpp => Some("cpp"),
         SymbolLanguage::JavaScript => Some("javascript"),
@@ -86,23 +87,18 @@ impl Generation {
                 let Some(key) = absolute(&roots, path) else {
                     continue;
                 };
-                let digest = match file {
-                    DiskDocument::Archived(_, record) => record.text_digest,
-                    DiskDocument::Memory(document) => {
-                        Sha256::digest(document.text.as_bytes()).into()
-                    }
-                };
+                let digest = file.digest();
                 let revision = format!("{grammar}:{}", super::archive::hex(&digest));
                 if remaining.remove(&key).as_ref() == Some(&revision) {
                     continue;
                 }
-                let document = file.load(path)?;
+                let text = file.text(path)?;
                 database
                     .update_disk(
                         &key,
                         bvss::SourceFile {
                             revision,
-                            text: document.text.to_string(),
+                            text: text.to_string(),
                             grammar: grammar.into(),
                         },
                     )
@@ -197,15 +193,11 @@ impl Generation {
                 None => return None,
             };
             if let Some(&existing) = paths.get(&key)
-                && (matches!(files[existing].document, FileDocument::Memory(_))
-                    || matches!(file.document, FileDocument::Disk(_)))
+                && (existing == 0 || files[existing].overlay || !file.overlay)
             {
                 continue;
             }
-            let file_kind = match &file.document {
-                FileDocument::Memory(document) => document.language,
-                FileDocument::Disk(document) => document.language(),
-            };
+            let file_kind = file.document.language();
             if !file_kind.compatible_with(kind) {
                 if grammar(file_kind).is_some() {
                     view.remove(&key);
@@ -219,9 +211,10 @@ impl Generation {
             if id == 0 {
                 source = Some(key.clone());
             }
-            if let FileDocument::Memory(doc) = &file.document {
-                let revision = format!("overlay:{:x}", Sha256::digest(doc.text.as_bytes()));
-                if !view.update(&key, &revision, &doc.text, grammar) {
+            if file.overlay {
+                let text = file.document.text(file.path.as_ref()).ok()?;
+                let revision = format!("overlay:{:x}", Sha256::digest(text.as_bytes()));
+                if !view.update(&key, &revision, &text, grammar) {
                     return None;
                 }
             }
@@ -248,7 +241,7 @@ pub(super) struct Query {
 impl Query {
     pub fn targets(
         &self,
-        files: &QueryFiles<'_>,
+        files: &ProjectIndex,
         offset: u32,
         declarations: bool,
         cancel: &bvss::CancelHandle,
@@ -256,17 +249,10 @@ impl Query {
         // Declarations in included headers take precedence over unrelated same-named headers.
         // Implementations and references can live outside that dependency closure.
         let hits = if declarations {
-            let resolve = |including: &str, spelling: &str| {
-                let path =
-                    util::paths::normalize_path(&Path::new(including).parent()?.join(spelling));
-                self.paths
-                    .get_key_value(path.to_str()?)
-                    .map(|(path, _)| path.clone())
-            };
             let scoped = self
                 .view
                 .lock()
-                .prepare_with(&self.source, |_| None, Some(&resolve), cancel)
+                .prepare_with(&self.source, |_| None, None, cancel)
                 .ok()??;
             let scoped = scoped.declarations(&self.source, offset);
             if scoped.is_empty() {
@@ -280,15 +266,11 @@ impl Query {
         let mut targets = Vec::new();
         for hit in hits {
             let id = *self.paths.get(&hit.path)?;
-            let document = files.document(id)?;
+            let text = files.text(id).log_err()?;
             targets.push((
                 id,
-                range(
-                    &Rope::from(document.text.as_ref()),
-                    hit.position,
-                    hit.length,
-                )?,
-                document.text.clone(),
+                range(&Rope::from(text.as_ref()), hit.position, hit.length)?,
+                text,
             ));
         }
         (!targets.is_empty()).then_some(targets)
@@ -296,7 +278,7 @@ impl Query {
 
     pub fn references(
         &self,
-        files: &QueryFiles<'_>,
+        files: &ProjectIndex,
         offset: u32,
     ) -> Option<Vec<(usize, Vec<std::ops::Range<usize>>, Arc<str>)>> {
         if !self.includes_all_references {
@@ -305,10 +287,14 @@ impl Query {
         let mut result = std::collections::BTreeMap::new();
         for hit in self.snapshot.references(&self.source, offset, true) {
             let id = *self.paths.get(&hit.path)?;
-            let doc = files.document(id)?;
-            let ranges = result
-                .entry(id)
-                .or_insert_with(|| (Vec::new(), doc.text.clone(), Rope::from(doc.text.as_ref())));
+            let ranges = match result.entry(id) {
+                std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+                std::collections::btree_map::Entry::Vacant(entry) => {
+                    let text = files.text(id).log_err()?;
+                    let rope = Rope::from(text.as_ref());
+                    entry.insert((Vec::new(), text, rope))
+                }
+            };
             ranges.0.push(range(&ranges.2, hit.position, hit.length)?);
         }
         (!result.is_empty()).then(|| {

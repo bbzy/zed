@@ -361,12 +361,8 @@ impl Drop for RemoteQueryCancellation {
 
 struct IndexedFile {
     path: Option<ProjectPath>,
-    document: FileDocument,
-}
-
-enum FileDocument {
-    Memory(Arc<Document>),
-    Disk(DiskDocument),
+    document: DiskDocument,
+    overlay: bool,
 }
 
 struct ProjectIndex {
@@ -377,6 +373,13 @@ struct ProjectIndex {
     complete: bool,
     retry_disk: bool,
     disk: Arc<DiskIndex>,
+}
+
+impl ProjectIndex {
+    fn text(&self, id: usize) -> Result<Arc<str>> {
+        let file = self.files.get(id).context("Unknown symbol query file")?;
+        file.document.text(file.path.as_ref())
+    }
 }
 
 struct QueryFiles<'a> {
@@ -399,12 +402,19 @@ impl<'a> QueryFiles<'a> {
             .enumerate()
             .map(|(id, file)| {
                 match (&file.document, &file.path) {
-                    (FileDocument::Disk(DiskDocument::Archived(..)), Some(path))
+                    (DiskDocument::Archived(..), Some(path))
                         if project.disk.archives.contains_key(&path.worktree_id) =>
                     {
                         ids.insert((path.worktree_id, path.path.as_unix_str()), id);
                     }
-                    _ => memory.push(id),
+                    _ if project.files[project.source]
+                        .document
+                        .language()
+                        .compatible_with(file.document.language()) =>
+                    {
+                        memory.push(id)
+                    }
+                    _ => {}
                 }
                 index_path(file.path.as_ref())
             })
@@ -415,7 +425,13 @@ impl<'a> QueryFiles<'a> {
             ids,
             memory,
             documents: (0..project.files.len()).map(|_| OnceCell::new()).collect(),
-            failed: Cell::new(false),
+            failed: Cell::new(
+                project
+                    .disk
+                    .archives
+                    .values()
+                    .any(|(archive, _)| archive.needs_repair()),
+            ),
             lookups: RefCell::new(HashMap::default()),
         }
     }
@@ -427,28 +443,29 @@ impl<'a> QueryFiles<'a> {
             .iter()
             .enumerate()
             .map(|(id, file)| {
-                let (language, includes, package, bases) = match &file.document {
-                    FileDocument::Disk(DiskDocument::Archived(_, record)) => (
-                        record.language,
-                        &record.includes,
-                        record.package.as_str(),
-                        &record.bases,
-                    ),
-                    FileDocument::Memory(document)
-                    | FileDocument::Disk(DiskDocument::Memory(document)) => (
-                        document.language,
-                        &document.includes,
-                        document.package.as_str(),
-                        &document.bases,
-                    ),
-                };
-                IndexFile {
+                let language = file.document.language();
+                let mut entry = IndexFile {
                     path: self.paths[id].as_deref(),
-                    includes,
                     language,
-                    package,
-                    bases,
+                    includes: &[],
+                    package: "",
+                    bases: &[],
+                };
+                if let DiskDocument::Archived(_, record) = &file.document {
+                    entry.includes = &record.includes;
+                    entry.package = &record.package;
+                    entry.bases = &record.bases;
+                } else if self.project.files[self.project.source]
+                    .document
+                    .language()
+                    .compatible_with(language)
+                    && let Some(document) = self.document(id)
+                {
+                    entry.includes = &document.includes;
+                    entry.package = &document.package;
+                    entry.bases = &document.bases;
                 }
+                entry
             })
             .collect();
         Index::from_source(self, files)
@@ -503,8 +520,15 @@ impl<'a> QueryFiles<'a> {
         let mut result: BTreeSet<_> = self.postings(name, false, true).into_iter().collect();
         result.extend(self.postings(name, false, false));
         for (id, file) in self.project.files.iter().enumerate() {
+            if !self.project.files[self.project.source]
+                .document
+                .language()
+                .compatible_with(file.document.language())
+            {
+                continue;
+            }
             let matches_alias = match &file.document {
-                FileDocument::Disk(DiskDocument::Archived(_, record)) => record
+                DiskDocument::Archived(_, record) => record
                     .aliased_imports
                     .iter()
                     .any(|path| path.ends_with(name)),
@@ -527,15 +551,11 @@ impl IndexSource for QueryFiles<'_> {
     fn document(&self, index: usize) -> Option<&Document> {
         let file = self.project.files.get(index)?;
         self.documents[index]
-            .get_or_init(|| match &file.document {
-                FileDocument::Memory(document) => Some(document.clone()),
-                FileDocument::Disk(document) => {
-                    let result = document.load(file.path.as_ref()?);
-                    if result.is_err() {
-                        self.failed.set(true);
-                    }
-                    result.log_err()
-                }
+            .get_or_init(|| {
+                file.document
+                    .load(file.path.as_ref())
+                    .inspect_err(|_| self.failed.set(true))
+                    .log_err()
             })
             .as_deref()
     }
@@ -576,14 +596,90 @@ struct DiskIndexEntry {
 
 #[derive(Clone)]
 enum DiskDocument {
+    Source(Arc<DeferredDocument>),
     Archived(Arc<ArchiveDirectory>, Arc<DocumentRecord>),
     Memory(Arc<Document>),
 }
 
+// BVSS indexes the decoded source directly. Materialize the Zed symbol document
+// only when a query needs semantics absent from the bundled grammar.
+struct DeferredDocument {
+    kind: SymbolLanguage,
+    language: Arc<Language>,
+    source: DeferredSource,
+    fallback: Mutex<Option<Arc<Document>>>,
+}
+
+enum DeferredSource {
+    Text(Arc<str>),
+    Archived(Arc<ArchiveDirectory>, [u8; 32]),
+}
+
+impl DeferredDocument {
+    fn text(&self) -> Result<Arc<str>> {
+        match &self.source {
+            DeferredSource::Text(text) => Ok(text.clone()),
+            DeferredSource::Archived(archive, digest) => archive.source_text(digest),
+        }
+    }
+}
+
 impl DiskDocument {
-    fn load(&self, path: &ProjectPath) -> Result<Arc<Document>> {
+    fn source(kind: SymbolLanguage, language: &Arc<Language>, source: DeferredSource) -> Self {
+        Self::Source(Arc::new(DeferredDocument {
+            kind,
+            language: language.clone(),
+            source,
+            fallback: Mutex::default(),
+        }))
+    }
+
+    fn archived(
+        archive: &Arc<ArchiveDirectory>,
+        record: &DocumentRecord,
+        languages: &HashMap<SymbolLanguage, Arc<Language>>,
+    ) -> Self {
+        if let Some(language) = languages.get(&record.language) {
+            Self::source(
+                record.language,
+                language,
+                DeferredSource::Archived(archive.clone(), record.text_digest),
+            )
+        } else {
+            Self::Archived(archive.clone(), Arc::new(record.for_queries()))
+        }
+    }
+
+    fn text<'a>(&self, path: impl Into<Option<&'a ProjectPath>>) -> Result<Arc<str>> {
         match self {
-            Self::Archived(archive, record) => archive.document(record, index_path(Some(path))),
+            Self::Source(source) => source.text(),
+            _ => Ok(self.load(path)?.text.clone()),
+        }
+    }
+
+    fn digest(&self) -> [u8; 32] {
+        match self {
+            Self::Archived(_, record) => record.text_digest,
+            Self::Memory(doc) => Sha256::digest(doc.text.as_bytes()).into(),
+            Self::Source(source) => match &source.source {
+                DeferredSource::Text(text) => Sha256::digest(text.as_bytes()).into(),
+                DeferredSource::Archived(_, digest) => *digest,
+            },
+        }
+    }
+
+    fn load<'a>(&self, path: impl Into<Option<&'a ProjectPath>>) -> Result<Arc<Document>> {
+        match self {
+            Self::Source(source) => {
+                let mut cached = source.fallback.lock();
+                if let Some(document) = cached.as_ref() {
+                    return Ok(document.clone());
+                }
+                let document = index_text(&source.text()?, &source.language, path.into())?;
+                *cached = Some(document.clone());
+                Ok(document)
+            }
+            Self::Archived(archive, record) => archive.document(record, index_path(path.into())),
             Self::Memory(document) => Ok(document.clone()),
         }
     }
@@ -593,24 +689,17 @@ impl DiskDocument {
             return false;
         }
         let chunks = snapshot.as_rope().chunks_in_range(0..snapshot.len());
-        match self {
-            Self::Archived(_, record) => {
-                let mut digest = Sha256::new();
-                for chunk in chunks {
-                    digest.update(chunk.as_bytes());
-                }
-                let actual: [u8; 32] = digest.finalize().into();
-                actual == record.text_digest
-            }
-            Self::Memory(document) => {
-                snapshot.len() == document.text.len()
-                    && chunks.flat_map(str::bytes).eq(document.text.bytes())
-            }
+        let mut digest = Sha256::new();
+        for chunk in chunks {
+            digest.update(chunk.as_bytes());
         }
+        let actual: [u8; 32] = digest.finalize().into();
+        actual == self.digest()
     }
 
     fn language(&self) -> SymbolLanguage {
         match self {
+            Self::Source(source) => source.kind,
             Self::Archived(_, record) => record.language,
             Self::Memory(document) => document.language,
         }
@@ -1337,6 +1426,24 @@ impl LspStore {
                 let language = snapshot
                     .language()
                     .context("No language for syntax index")?;
+                // The editor already has the syntax tree for ordinary identifiers.
+                // Keep the legacy position check for ambiguous punctuation and trivia.
+                if let Some(kind) = SymbolLanguage::for_name(language.name().as_ref())
+                    && bellevue::grammar(kind).is_some()
+                    && snapshot
+                        .syntax_ancestor(offset..offset)
+                        .is_some_and(|node| {
+                            node.kind().ends_with("identifier")
+                                && node.start_byte() <= offset
+                                && offset < node.end_byte()
+                        })
+                {
+                    return anyhow::Ok(Some(DiskDocument::source(
+                        kind,
+                        language,
+                        DeferredSource::Text(snapshot.text().into()),
+                    )));
+                }
                 let document = if is_diff {
                     index_text(&snapshot.text(), language, path.as_ref())?
                 } else {
@@ -1355,7 +1462,7 @@ impl LspStore {
                                 .iter()
                                 .any(|range| range.contains(&offset)))
                 };
-                anyhow::Ok(valid.then_some(document))
+                anyhow::Ok(valid.then_some(DiskDocument::Memory(document)))
             }
         });
         let buffer = buffer.clone();
@@ -1606,7 +1713,7 @@ impl LspStore {
         &self,
         source: &Entity<Buffer>,
         source_path: Option<ProjectPath>,
-        source_document: Option<Arc<Document>>,
+        source_document: Option<DiskDocument>,
         trace: Option<SymbolQueryTrace>,
         cx: &mut Context<Self>,
     ) -> Task<Result<Arc<ProjectIndex>>> {
@@ -1706,18 +1813,28 @@ impl LspStore {
                         .context("No language for syntax index")?;
                     let source_document = match source_document {
                         Some(document) => document,
-                        None => cached_buffer_document(
+                        None => buffer_index(
                             &cache,
                             source_path.as_ref(),
                             &source_snapshot,
                             source_language,
                         )?,
                     };
-                    let source_kind = source_document.language;
+                    let saved_source = source_path
+                        .as_ref()
+                        .and_then(|path| disk.entries.get(path))
+                        .and_then(|entry| entry.document.as_ref())
+                        .filter(|doc| {
+                            matches!(doc, DiskDocument::Source(_))
+                                && doc
+                                    .matches_snapshot(&source_snapshot, source_document.language())
+                        });
+                    let source_kind = source_document.language();
                     let mut overlay_failed = false;
                     let mut files = vec![IndexedFile {
                         path: source_path.clone(),
-                        document: FileDocument::Memory(source_document),
+                        document: saved_source.cloned().unwrap_or(source_document),
+                        overlay: saved_source.is_none(),
                     }];
                     let mut seen = HashSet::default();
                     if let Some(path) = &source_path {
@@ -1755,12 +1872,8 @@ impl LspStore {
                             seen.remove(&path);
                             continue;
                         }
-                        let document = match cached_buffer_document(
-                            &cache,
-                            Some(&path),
-                            &snapshot,
-                            language,
-                        ) {
+                        let document = match buffer_index(&cache, Some(&path), &snapshot, language)
+                        {
                             Ok(document) => document,
                             Err(error) => {
                                 log::warn!("Indexing open buffer {path:?}: {error:#}");
@@ -1772,7 +1885,8 @@ impl LspStore {
                         };
                         files.push(IndexedFile {
                             path: Some(path),
-                            document: FileDocument::Memory(document),
+                            document,
+                            overlay: true,
                         });
                     }
 
@@ -1782,7 +1896,8 @@ impl LspStore {
                         }
                         Some(IndexedFile {
                             path: Some(path.clone()),
-                            document: FileDocument::Disk(entry.document.clone()?),
+                            document: entry.document.clone()?,
+                            overlay: false,
                         })
                     }));
                     files[1..].sort_by(|left, right| left.path.cmp(&right.path));
@@ -2536,18 +2651,18 @@ impl LspStore {
             });
             let (prepared, targets, archive_failed, refine) = cx
                 .background_spawn(async move {
-                    let documents = QueryFiles::new(&prepared);
                     if prepared.complete
                         && let Some(query) = &prepared.bellevue
                         && let Ok(caret) =
                             u32::try_from(prepared.source_snapshot.offset_to_offset_utf16(offset).0)
                         && let Some(targets) =
-                            query.targets(&documents, caret, declarations, &cancel)
+                            query.targets(&prepared, caret, declarations, &cancel)
                     {
                         if !is_diff || targets.iter().all(|(id, _, _)| *id == prepared.source) {
-                            return (prepared.clone(), targets, documents.failed.get(), false);
+                            return (prepared.clone(), targets, false, false);
                         }
                     }
+                    let documents = QueryFiles::new(&prepared);
                     let index = documents.index();
                     let Some(source) = documents.document(prepared.source) else {
                         return (prepared.clone(), Vec::new(), documents.failed.get(), false);
@@ -2840,15 +2955,15 @@ impl LspStore {
             let resolution_trace = trace.clone();
             let (prepared, references, archive_failed) = cx
                 .background_spawn(async move {
-                    let documents = QueryFiles::new(&prepared);
                     if prepared.complete
                         && let Some(query) = &prepared.bellevue
                         && let Ok(caret) =
                             u32::try_from(prepared.source_snapshot.offset_to_offset_utf16(offset).0)
-                        && let Some(references) = query.references(&documents, caret)
+                        && let Some(references) = query.references(&prepared, caret)
                     {
-                        return (prepared.clone(), references, documents.failed.get());
+                        return (prepared.clone(), references, false);
                     }
+                    let documents = QueryFiles::new(&prepared);
                     let index = documents.index();
                     let mut references =
                         std::collections::BTreeMap::<usize, Vec<std::ops::Range<usize>>>::new();
@@ -3094,7 +3209,6 @@ impl LspStore {
             let resolution_trace = trace.clone();
             let (completions, archive_failed) = cx
                 .background_spawn(async move {
-                    let documents = QueryFiles::new(&prepared);
                     if prepared.complete
                         && let Some(query) = &prepared.bellevue
                         && let Ok(caret) =
@@ -3105,6 +3219,7 @@ impl LspStore {
                             return (items, false);
                         }
                     }
+                    let documents = QueryFiles::new(&prepared);
                     let index = documents.index();
                     let Some((range, occurrence)) = documents
                         .document(prepared.source)
@@ -3252,6 +3367,24 @@ fn project_path(buffer: &Entity<Buffer>, cx: &App) -> Option<ProjectPath> {
     })
 }
 
+fn buffer_index(
+    cache: &Mutex<DocumentCache>,
+    path: Option<&ProjectPath>,
+    snapshot: &BufferSnapshot,
+    language: &Arc<Language>,
+) -> Result<DiskDocument> {
+    if let Some(kind) = SymbolLanguage::for_name(language.name().as_ref())
+        && bellevue::grammar(kind).is_some()
+    {
+        return Ok(DiskDocument::source(
+            kind,
+            language,
+            DeferredSource::Text(snapshot.text().into()),
+        ));
+    }
+    cached_buffer_document(cache, path, snapshot, language).map(DiskDocument::Memory)
+}
+
 fn cached_buffer_document(
     cache: &Mutex<DocumentCache>,
     path: Option<&ProjectPath>,
@@ -3307,6 +3440,13 @@ async fn build_disk_index(
         }
     }
 
+    let native_languages = supported
+        .values()
+        .filter_map(|language| {
+            let kind = SymbolLanguage::for_name(language.name().as_ref())?;
+            bellevue::grammar(kind).map(|_| (kind, language.clone()))
+        })
+        .collect();
     let mut grammar_versions = supported
         .values()
         .map(|language| {
@@ -3499,10 +3639,7 @@ async fn build_disk_index(
                     language::LineEnding::normalize(&mut decoded.text);
                     let digest: [u8; 32] = Sha256::digest(decoded.text.as_bytes()).into();
                     document.is_some_and(|r| r.text_digest == digest)
-                        || memory.is_some_and(|doc| match doc {
-                            DiskDocument::Memory(doc) => doc.text.as_ref() == decoded.text.as_str(),
-                            DiskDocument::Archived(_, record) => record.text_digest == digest,
-                        })
+                        || memory.is_some_and(|doc| doc.digest() == digest)
                 } else {
                     false
                 }
@@ -3518,9 +3655,10 @@ async fn build_disk_index(
                 } else {
                     counts.skipped += 1;
                 }
-                record.document.as_ref().map(|record| {
-                    DiskDocument::Archived(archive.clone(), Arc::new(record.for_queries()))
-                })
+                record
+                    .document
+                    .as_ref()
+                    .map(|record| DiskDocument::archived(archive, record, &native_languages))
             } else if let Some(cached) = cached {
                 if cached.document.is_some() {
                     counts.memory += 1;
@@ -3560,13 +3698,20 @@ async fn build_disk_index(
                                     display_file(root, relative)
                                 ));
                                 if let Some(document) = document {
-                                    failed_files.insert(path, document.language);
+                                    failed_files.insert(path, document.language());
                                 }
                                 continue;
                             }
 
                             let record = match document.as_ref() {
-                                Some(document) => archive.store_document(document).map(Some),
+                                Some(DiskDocument::Source(source)) => source
+                                    .text()
+                                    .and_then(|text| archive.store_source(source.kind, &text))
+                                    .map(Some),
+                                Some(document) => document
+                                    .load(&path)
+                                    .and_then(|doc| archive.store_document(&doc))
+                                    .map(Some),
                                 None => Ok(None),
                             };
                             match record {
@@ -3579,10 +3724,7 @@ async fn build_disk_index(
                                         },
                                     );
                                     record.map(|record| {
-                                        DiskDocument::Archived(
-                                            archive.clone(),
-                                            Arc::new(record.for_queries()),
-                                        )
+                                        DiskDocument::archived(archive, &record, &native_languages)
                                     })
                                 }
                                 Err(error) => {
@@ -3593,11 +3735,11 @@ async fn build_disk_index(
                                         relative_error(&error)
                                     ));
                                     retry_needed = true;
-                                    document.map(DiskDocument::Memory)
+                                    document
                                 }
                             }
                         } else {
-                            document.map(DiskDocument::Memory)
+                            document
                         };
                         if indexed {
                             counts.indexed += 1;
@@ -3739,7 +3881,7 @@ async fn read_disk_document(
     path: &ProjectPath,
     worktree: &worktree::Snapshot,
     full_root: &std::path::Path,
-) -> Result<Option<Arc<Document>>> {
+) -> Result<Option<DiskDocument>> {
     let path_style = worktree.path_style();
     let (full_path, absolute_path) = disk_paths(path, worktree, full_root);
     let mut file = fs.open_sync(&absolute_path).await?;
@@ -3816,7 +3958,19 @@ async fn read_disk_document(
         )
         .and_then(|id| supported.get(&id));
     language
-        .map(|language| index_text(&text, language, Some(path)))
+        .map(|language| {
+            let kind = SymbolLanguage::for_name(language.name().as_ref())
+                .context("Unsupported symbol language")?;
+            if bellevue::grammar(kind).is_some() {
+                Ok(DiskDocument::source(
+                    kind,
+                    language,
+                    DeferredSource::Text(text.into()),
+                ))
+            } else {
+                index_text(&text, language, Some(path)).map(DiskDocument::Memory)
+            }
+        })
         .transpose()
 }
 

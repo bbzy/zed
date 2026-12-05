@@ -897,12 +897,10 @@ async fn syntax_index_keeps_clean_overlays_and_avoids_navigation_from_an_incompl
                 .unwrap()
                 .load(header_document.path.as_ref().unwrap())
                 .unwrap(),
-            &match &header_document.document {
-                FileDocument::Disk(document) => document
-                    .load(header_document.path.as_ref().unwrap())
-                    .unwrap(),
-                FileDocument::Memory(document) => document.clone(),
-            }
+            &header_document
+                .document
+                .load(header_document.path.as_ref())
+                .unwrap()
         ));
         jobs.disk = Some(Arc::new(DiskIndex {
             bellevue: None,
@@ -1404,7 +1402,9 @@ async fn syntax_index_uses_only_explicitly_enabled_roots(cx: &mut TestAppContext
 }
 
 #[gpui::test]
-async fn syntax_index_uses_rkyv_postings_for_definitions_and_references(cx: &mut TestAppContext) {
+async fn syntax_index_bvss_queries_skip_legacy_extraction_after_disk_prebuild(
+    cx: &mut TestAppContext,
+) {
     cx.executor().allow_parking();
     cx.update(|cx| {
         let settings = SettingsStore::test(cx);
@@ -1477,7 +1477,7 @@ async fn syntax_index_uses_rkyv_postings_for_definitions_and_references(cx: &mut
                 .iter()
                 .any(|(path, entry)| {
                     path.path.as_unix_str() == "zz_target.cpp"
-                        && matches!(entry.document, Some(DiskDocument::Archived(..)))
+                        && matches!(&entry.document, Some(DiskDocument::Source(doc)) if matches!(&doc.source, DeferredSource::Archived(..)) && doc.fallback.lock().is_none())
                 })
         );
     });
@@ -1631,13 +1631,12 @@ async fn syntax_index_bvss_keeps_unsaved_header_in_query_view(cx: &mut TestAppCo
         .unwrap();
     let query = prepared.bellevue.as_ref().expect("BVSS query available");
     let caret = u32::try_from(prepared.source_snapshot.offset_to_offset_utf16(offset).0).unwrap();
-    let entries = QueryFiles::new(&prepared);
     let targets = query
-        .targets(&entries, caret, true, &bvss::CancelHandle::new())
+        .targets(&prepared, caret, true, &bvss::CancelHandle::new())
         .unwrap();
     assert_eq!(targets.len(), 1);
     assert_eq!(&targets[0].2[targets[0].1.clone()], "edit_only");
-    let refs = query.references(&entries, caret).unwrap();
+    let refs = query.references(&prepared, caret).unwrap();
     assert!(refs.iter().any(|(doc, ranges, _)| *doc == prepared.source
         && ranges.contains(&(offset..offset + "edit_only".len()))));
     let candidates = query.completions(&prepared.source_snapshot, caret + 4);
