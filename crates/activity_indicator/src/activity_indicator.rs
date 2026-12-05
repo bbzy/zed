@@ -406,19 +406,15 @@ impl ActivityIndicator {
                 tooltip_message: None,
             });
         }
-        if let Some((processed, total)) = self
+        if let Some(message) = self
             .project
             .read(cx)
             .lsp_store()
             .read(cx)
-            .syntax_index_progress()
+            .syntax_index_status()
         {
-            let message = match total {
-                Some(total) => format!("Tree-sitter indexing… {processed}/{total}"),
-                None => "Tree-sitter indexing…".to_owned(),
-            };
             return Some(Content {
-                icon: ActivityIcon::LoadingSpinner,
+                icon: ActivityIcon::Icon(IconName::Warning),
                 message,
                 on_click: Some(Arc::new(|_, _, cx| {
                     cx.emit(Event::ShowIndexLog);

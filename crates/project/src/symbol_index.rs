@@ -1,4 +1,3 @@
-mod archive;
 mod bellevue;
 mod progress;
 
@@ -10,7 +9,6 @@ use crate::{
     lsp_command::{GetCompletions, GetDeclarations, GetDefinitions, GetReferences, LspCommand},
 };
 use anyhow::{Context as _, Result};
-use archive::{ArchiveDirectory, DocumentRecord, FileRecord, FileStamp, Manifest};
 use bellevue::SymbolLanguage;
 use client::TypedEnvelope;
 use collections::{HashMap, HashSet};
@@ -24,7 +22,7 @@ use language::{
     ToPointUtf16, language_settings::AllLanguageSettings,
 };
 use parking_lot::Mutex;
-use progress::{IndexCounts, IndexProgress, SyntaxIndexActivity, display_file};
+use progress::SyntaxIndexActivity;
 use rpc::{AnyProtoClient, proto};
 use settings::SettingsStore;
 use sha2::{Digest as _, Sha256};
@@ -151,12 +149,7 @@ impl Drop for QueryTraceState {
 const DISK_RETRY_DELAY: Duration = Duration::from_secs(1);
 const REMOTE_QUERY_TIMEOUT: Duration = Duration::from_secs(10);
 
-type ScanTask = Shared<BoxFuture<'static, Result<Entity<worktree::Worktree>, Arc<anyhow::Error>>>>;
-
-struct SymbolScan {
-    root: Arc<std::path::Path>,
-    task: ScanTask,
-}
+type SymbolRoot = (worktree::LocalSnapshot, PathBuf, worktree::WorktreeSettings);
 
 type IndexTask = BoxFuture<'static, Result<Arc<ProjectIndex>, Arc<anyhow::Error>>>;
 type SharedIndex = Shared<IndexTask>;
@@ -188,9 +181,7 @@ pub(super) struct SymbolIndexStore {
     build_lock: Arc<futures::lock::Mutex<()>>,
     disk_build: Mutex<Option<DiskBuild>>,
     remote_queries: Arc<Mutex<RemoteQueries>>,
-    scans: Mutex<HashMap<worktree::WorktreeId, SymbolScan>>,
     progress: Mutex<SyntaxIndexActivity>,
-    progress_build: Mutex<Option<u64>>,
     refresh: Mutex<Option<Task<()>>>,
     refresh_pending: Arc<AtomicBool>,
     scope: RefCell<SymbolIndexScope>,
@@ -220,7 +211,7 @@ pub(super) struct IndexJobs {
     settings: Option<Arc<DiskLanguageSettings>>,
     disk: Option<Arc<DiskIndex>>,
     pending: HashMap<String, IndexJob>,
-    changes: Vec<(worktree::WorktreeId, worktree::UpdatedEntriesSet)>,
+    changes: Vec<(ProjectPath, bool)>,
 }
 
 impl IndexJobs {
@@ -281,6 +272,7 @@ impl Drop for RemoteQueryCancellation {
     }
 }
 
+#[derive(Clone)]
 struct IndexedFile {
     path: Option<ProjectPath>,
     document: DiskDocument,
@@ -289,19 +281,23 @@ struct IndexedFile {
 
 struct ProjectIndex {
     bellevue: Option<bellevue::Query>,
-    files: Vec<IndexedFile>,
-    source: usize,
+    source_path: Option<ProjectPath>,
     source_snapshot: BufferSnapshot,
     complete: bool,
     retry_disk: bool,
+    #[cfg(test)]
     disk: Arc<DiskIndex>,
 }
 
-impl ProjectIndex {
-    fn text(&self, id: usize) -> Result<Arc<str>> {
-        let file = self.files.get(id).context("Unknown symbol query file")?;
-        file.document.text()
+fn matches_revision(snapshot: &BufferSnapshot, revision: &str) -> bool {
+    let Some((_, digest)) = revision.split_once(':') else {
+        return false;
+    };
+    let mut hash = Sha256::new();
+    for chunk in snapshot.as_rope().chunks_in_range(0..snapshot.len()) {
+        hash.update(chunk.as_bytes());
     }
+    format!("{:x}", hash.finalize()) == digest
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -312,11 +308,13 @@ struct DiskGeneration {
 }
 
 struct DiskIndex {
+    warning: Option<String>,
+    watches: sum_tree::TreeMap<ProjectPath, Arc<fs::fs_watcher::DirectoryWatch>>,
     bellevue: Option<bellevue::Generation>,
     generation: DiskGeneration,
-    entries: HashMap<ProjectPath, DiskIndexEntry>,
-    archives: HashMap<worktree::WorktreeId, (Arc<ArchiveDirectory>, Manifest)>,
+    entries: sum_tree::TreeMap<ProjectPath, DiskIndexEntry>,
     retry_after: Option<Instant>,
+    incomplete: bool,
     failed_files: HashMap<ProjectPath, SymbolLanguage>,
     failed_grammars: HashSet<SymbolLanguage>,
     #[cfg(test)]
@@ -327,10 +325,8 @@ struct DiskIndex {
 
 #[derive(Clone)]
 struct DiskIndexEntry {
-    modified: Option<fs::MTime>,
-    size: u64,
-    inode: u64,
-    document: Option<DiskDocument>,
+    kind: SymbolLanguage,
+    digest: [u8; 32],
 }
 
 #[derive(Clone)]
@@ -342,7 +338,6 @@ struct DiskDocument {
 enum DeferredSource {
     Text(Arc<str>),
     Buffer(text::Rope),
-    Archived(Arc<ArchiveDirectory>, [u8; 32]),
 }
 
 impl DiskDocument {
@@ -353,18 +348,10 @@ impl DiskDocument {
         }
     }
 
-    fn archived(archive: &Arc<ArchiveDirectory>, record: &DocumentRecord) -> Self {
-        Self::source(
-            record.language,
-            DeferredSource::Archived(archive.clone(), record.text_digest),
-        )
-    }
-
-    fn text(&self) -> Result<Arc<str>> {
+    fn text(&self) -> Arc<str> {
         match self.source.as_ref() {
-            DeferredSource::Text(text) => Ok(text.clone()),
-            DeferredSource::Buffer(rope) => Ok(rope.to_string().into()),
-            DeferredSource::Archived(archive, digest) => archive.source_text(digest),
+            DeferredSource::Text(text) => text.clone(),
+            DeferredSource::Buffer(rope) => rope.to_string().into(),
         }
     }
 
@@ -378,10 +365,11 @@ impl DiskDocument {
                 }
                 hash.finalize().into()
             }
-            DeferredSource::Archived(_, digest) => *digest,
         }
     }
+}
 
+impl DiskIndexEntry {
     fn matches_snapshot(&self, snapshot: &BufferSnapshot, language: SymbolLanguage) -> bool {
         if self.kind != language {
             return false;
@@ -392,16 +380,7 @@ impl DiskDocument {
             digest.update(chunk.as_bytes());
         }
         let actual: [u8; 32] = digest.finalize().into();
-        actual == self.digest()
-    }
-}
-
-impl DiskIndexEntry {
-    fn matches(&self, file: &worktree::Entry) -> bool {
-        self.modified.is_some()
-            && self.modified == file.mtime
-            && self.size == file.size
-            && self.inode == file.inode
+        actual == self.digest
     }
 }
 
@@ -450,32 +429,6 @@ impl DiskLanguageSettings {
                     .get(name)
                     .is_some_and(|(_, other)| patterns == other)
             })
-    }
-
-    fn archive_key(&self, id: worktree::WorktreeId) -> String {
-        let file_types = |settings: &AllLanguageSettings| {
-            let mut patterns = settings
-                .file_types
-                .iter()
-                .map(|(name, (_, patterns))| format!("{name:?}:{patterns:?}"))
-                .collect::<Vec<_>>();
-            patterns.sort();
-            patterns.join(",")
-        };
-        let mut local = self
-            .local
-            .iter()
-            .filter(|(worktree, _, _)| *worktree == id)
-            .map(|(_, path, settings)| format!("{path:?}={}", file_types(settings)))
-            .collect::<Vec<_>>();
-        local.sort();
-        format!(
-            "{:?}:{}:{}:{}",
-            option_env!("ZED_COMMIT_SHA"),
-            self.modeline_lines,
-            file_types(&self.global),
-            local.join(";")
-        )
     }
 
     fn matches(&self, other: &Self) -> bool {
@@ -1107,17 +1060,20 @@ impl LspStore {
         cx.background_spawn(async move { task.await.map(Some) })
     }
 
-    fn symbol_worktrees(&self, cx: &App) -> Vec<(worktree::Snapshot, PathBuf)> {
+    fn symbol_worktrees(&self, cx: &App) -> Vec<SymbolRoot> {
         self.worktree_store()
             .read(cx)
             .worktrees()
-            .filter(|worktree| {
+            .filter_map(|worktree| {
                 let worktree = worktree.read(cx);
-                worktree.is_local() && self.symbol_worktree_enabled(worktree.id(), cx)
-            })
-            .map(|worktree| {
-                let worktree = worktree.read(cx);
-                (worktree.snapshot(), worktree.full_path(RelPath::empty()))
+                let local = worktree.as_local()?;
+                self.symbol_worktree_enabled(worktree.id(), cx).then(|| {
+                    (
+                        local.snapshot(),
+                        worktree.full_path(RelPath::empty()),
+                        local.settings(),
+                    )
+                })
             })
             .collect()
     }
@@ -1177,7 +1133,7 @@ impl LspStore {
 
                 let worktree_ids = worktrees
                     .iter()
-                    .map(|(tree, _)| tree.id())
+                    .map(|(tree, _, _)| tree.id())
                     .collect::<Vec<_>>();
                 let settings = state.update_settings(DiskLanguageSettings::new(cx, &worktree_ids));
                 let generation = DiskGeneration {
@@ -1200,127 +1156,33 @@ impl LspStore {
         }));
     }
 
-    pub(super) fn record_symbol_index_changes(
+    pub(super) fn invalidate_symbol_paths(
         &self,
         id: worktree::WorktreeId,
-        entries: &worktree::UpdatedEntriesSet,
+        paths: impl Iterator<Item = Arc<RelPath>>,
+        rescan: bool,
+        cx: &mut Context<Self>,
     ) {
-        if self.symbol_index.scans.lock().contains_key(&id) {
-            self.symbol_index
-                .jobs
-                .lock()
-                .changes
-                .push((id, entries.clone()));
+        if !self.symbol_worktree_enabled(id, cx) || self.as_local().is_none() {
+            return;
         }
-    }
-
-    fn symbol_scan_tasks(
-        &self,
-        worktrees: &[(worktree::Snapshot, PathBuf)],
-        fs: &Arc<dyn fs::Fs>,
-        changes: &[(worktree::WorktreeId, worktree::UpdatedEntriesSet)],
-        cx: &Context<Self>,
-    ) -> Vec<(String, ScanTask)> {
-        let mut scans = self.symbol_index.scans.lock();
-        scans.retain(|id, scan| {
-            !scan.task.peek().is_some_and(Result::is_err)
-                && worktrees
-                    .iter()
-                    .any(|(tree, _)| tree.id() == *id && tree.abs_path() == &scan.root)
-        });
-
-        worktrees
-            .iter()
-            .filter(|(tree, _)| tree.root_entry().is_some_and(|entry| entry.is_dir()))
-            .map(|(tree, _)| {
-                let id = tree.id();
-                let scan = scans.entry(id).or_insert_with(|| {
-                    let root = tree.abs_path().clone();
-                    let scan_root = root.clone();
-                    let fs = fs.clone();
-                    let task = cx
-                        .spawn(async move |_, cx| {
-                            let tree =
-                                worktree::Worktree::local_for_symbol_index(scan_root, fs, id, cx)
-                                    .await
-                                    .map_err(Arc::new)?;
-                            if let Some(initial_scan) = tree.read_with(cx, |tree, _| {
-                                tree.as_local().map(|tree| tree.scan_complete())
-                            }) {
-                                initial_scan.await;
-                            }
-                            Ok(tree)
-                        })
-                        .boxed()
-                        .shared();
-                    SymbolScan { root, task }
-                });
-
-                let batches: Vec<_> = changes
-                    .iter()
-                    .filter(|(tree_id, _)| *tree_id == id)
-                    .map(|(_, batch)| batch.clone())
-                    .collect();
-                if !batches.is_empty() {
-                    let ordinary = tree.clone();
-                    let previous = scan.task.clone();
-                    scan.task = cx
-                        .spawn(async move |_, cx| {
-                            let tree = previous.await?;
-                            let indexed = tree.read_with(cx, |tree, _| tree.snapshot());
-                            let paths = cx
-                                .background_executor()
-                                .spawn_with_priority(Priority::Low, async move {
-                                    let paths: HashSet<_> = batches
-                                        .iter()
-                                        .flat_map(|batch| {
-                                            batch.iter().filter_map(|(path, _, change)| {
-                                                (*change != worktree::PathChange::Loaded)
-                                                    .then(|| path.clone())
-                                            })
-                                        })
-                                        .collect();
-                                    paths
-                                        .into_iter()
-                                        .filter(|path| {
-                                            // The ordinary worktree also reports child changes.
-                                            // Rescanning a retained parent would walk its whole subtree.
-                                            !indexed.entry_for_path(path).is_some_and(|before| {
-                                                before.is_dir()
-                                                    && ordinary.entry_for_path(path).is_some_and(
-                                                        |after| {
-                                                            after.is_dir()
-                                                                && before.inode == after.inode
-                                                                && before.canonical_path
-                                                                    == after.canonical_path
-                                                                && before.is_ignored
-                                                                    == after.is_ignored
-                                                        },
-                                                    )
-                                            })
-                                        })
-                                        .collect::<Vec<_>>()
-                                })
-                                .await;
-                            if paths.is_empty() {
-                                return Ok(tree);
-                            }
-                            let refresh = tree.read_with(cx, |tree, _| {
-                                tree.as_local()
-                                    .map(|tree| tree.refresh_symbol_index_paths(paths))
-                            });
-                            if let Some(refresh) = refresh {
-                                refresh.await;
-                            }
-                            Ok(tree)
-                        })
-                        .boxed()
-                        .shared();
-                }
-
-                (tree.root_name_str().to_owned(), scan.task.clone())
-            })
-            .collect()
+        let mut jobs = self.symbol_index.jobs.lock();
+        let start = jobs.changes.len();
+        jobs.changes.extend(paths.map(|path| {
+            (
+                ProjectPath {
+                    worktree_id: id,
+                    path,
+                },
+                rescan,
+            )
+        }));
+        if jobs.changes.len() == start {
+            return;
+        }
+        jobs.generation = jobs.generation.wrapping_add(1);
+        drop(jobs);
+        self.refresh_symbol_index(cx);
     }
 
     fn prepare_symbol_index(
@@ -1363,7 +1225,7 @@ impl LspStore {
         overlay_keys.sort();
         let worktree_ids: Vec<_> = worktrees
             .iter()
-            .map(|(worktree, _)| worktree.id())
+            .map(|(worktree, _, _)| worktree.id())
             .collect();
         let settings = DiskLanguageSettings::new(cx, &worktree_ids);
         let mut state = jobs.lock();
@@ -1386,13 +1248,7 @@ impl LspStore {
             if let Some(trace) = &trace {
                 trace.record("index_join", format_args!("scan_request={}", job.trace_id));
             }
-            if let Some(ready) = job.ready.upgrade()
-                && !ready
-                    .disk
-                    .archives
-                    .values()
-                    .any(|(archive, _)| archive.needs_repair())
-            {
+            if let Some(ready) = job.ready.upgrade() {
                 return Task::ready(Ok(ready));
             }
             if let Some(task) = job.task.upgrade().filter(|task| task.peek().is_none()) {
@@ -1427,12 +1283,11 @@ impl LspStore {
                     let saved_source = source_path
                         .as_ref()
                         .and_then(|path| disk.entries.get(path))
-                        .and_then(|entry| entry.document.as_ref())
                         .filter(|doc| doc.matches_snapshot(&source_snapshot, source_document.kind));
                     let source_kind = source_document.kind;
                     let mut files = vec![IndexedFile {
                         path: source_path.clone(),
-                        document: saved_source.cloned().unwrap_or(source_document),
+                        document: source_document,
                         overlay: saved_source.is_none(),
                     }];
                     let mut seen = HashSet::default();
@@ -1446,10 +1301,7 @@ impl LspStore {
                             continue;
                         }
 
-                        let disk_document = disk
-                            .entries
-                            .get(&path)
-                            .and_then(|entry| entry.document.as_ref());
+                        let disk_document = disk.entries.get(&path);
                         // A buffer in plain-text mode can still overlay a supported disk file.
                         let kind = snapshot
                             .language()
@@ -1459,7 +1311,6 @@ impl LspStore {
                         if disk_document
                             .is_some_and(|document| document.matches_snapshot(&snapshot, kind))
                         {
-                            seen.remove(&path);
                             continue;
                         }
                         let document = DiskDocument::source(
@@ -1473,17 +1324,6 @@ impl LspStore {
                         });
                     }
 
-                    files.extend(disk.entries.iter().filter_map(|(path, entry)| {
-                        if seen.contains(path) {
-                            return None;
-                        }
-                        Some(IndexedFile {
-                            path: Some(path.clone()),
-                            document: entry.document.clone()?,
-                            overlay: false,
-                        })
-                    }));
-                    files[1..].sort_by(|left, right| left.path.cmp(&right.path));
                     if let Some(trace) = &trace {
                         trace.record("index_ready", format_args!("indexed={}", files.len()));
                     }
@@ -1493,18 +1333,19 @@ impl LspStore {
                         .and_then(|generation| generation.overlay(&files, source_kind));
                     anyhow::Ok(ProjectIndex {
                         bellevue,
-                        files,
-                        source: 0,
+                        source_path,
                         source_snapshot,
-                        complete: !disk
-                            .failed_files
-                            .values()
-                            .any(|kind| kind.compatible_with(source_kind))
+                        complete: !disk.incomplete
+                            && !disk
+                                .failed_files
+                                .values()
+                                .any(|kind| kind.compatible_with(source_kind))
                             && !disk
                                 .failed_grammars
                                 .iter()
                                 .any(|kind| kind.compatible_with(source_kind)),
                         retry_disk: disk.retry_after.is_some() || !disk.failed_grammars.is_empty(),
+                        #[cfg(test)]
                         disk,
                     })
                 }
@@ -1590,7 +1431,6 @@ impl LspStore {
         }
         let index = &self.symbol_index;
         index.disk_build.lock().take();
-        index.scans.lock().remove(&id);
         {
             let mut jobs = index.jobs.lock();
             jobs.generation = jobs.generation.wrapping_add(1);
@@ -1686,13 +1526,12 @@ impl LspStore {
         })
     }
 
-    fn reset_symbol_index(&self, disabled: bool, cx: &mut Context<Self>) {
+    fn reset_symbol_index(&self, cx: &mut Context<Self>) {
         let index = &self.symbol_index;
         let refresh = index.refresh.lock().take();
         index.refresh_pending.store(false, Ordering::Relaxed);
         let build = index.disk_build.lock().take();
         drop(build);
-        let scans = std::mem::take(&mut *index.scans.lock());
         let disk = {
             let mut jobs = index.jobs.lock();
             jobs.settings_generation = jobs.settings_generation.wrapping_add(1);
@@ -1705,25 +1544,15 @@ impl LspStore {
         for query in index.remote_queries.lock().active.values() {
             query.abort();
         }
-        *index.progress_build.lock() = None;
-        if self.syntax_index_progress().is_some() {
-            let message = if disabled {
-                "Tree-sitter indexing disabled"
-            } else {
-                "Tree-sitter indexing directories changed"
-            }
-            .to_owned();
-            self.publish_syntax_index_progress(
-                proto::UpdateSyntaxIndexProgress {
-                    status: Some(message.clone()),
-                    log_lines: vec![message],
-                    ..Default::default()
-                },
-                self.as_local().is_none(),
-                cx,
-            );
-        }
-        drop((refresh, scans));
+        self.publish_syntax_index_progress(
+            proto::UpdateSyntaxIndexProgress {
+                diagnostics_only: true,
+                ..Default::default()
+            },
+            self.as_local().is_none(),
+            cx,
+        );
+        drop(refresh);
         cx.background_spawn(async move { drop(disk) }).detach();
     }
 
@@ -1755,12 +1584,30 @@ impl LspStore {
                             .worktree_for_id(*id, cx)
                             .is_some_and(|tree| !tree.read(cx).is_visible())
                     });
+            if added_only_hidden {
+                let mut jobs = self.symbol_index.jobs.lock();
+                jobs.generation = jobs.generation.wrapping_add(1);
+                jobs.changes.extend(
+                    scope
+                        .enabled_worktrees
+                        .difference(&previous.enabled_worktrees)
+                        .map(|id| {
+                            (
+                                ProjectPath {
+                                    worktree_id: *id,
+                                    path: RelPath::empty_arc(),
+                                },
+                                true,
+                            )
+                        }),
+                );
+            }
             drop(previous);
             self.symbol_index.scope.replace(scope);
             if !added_only_hidden {
                 let revision = &self.symbol_index.scope_revision;
                 revision.set(revision.get().wrapping_add(1));
-                self.reset_symbol_index(disabled, cx);
+                self.reset_symbol_index(cx);
             }
             self.refresh_symbol_index(cx);
         }
@@ -1798,10 +1645,6 @@ impl LspStore {
         self.symbol_index.build_lock.clone()
     }
 
-    pub fn syntax_index_progress(&self) -> Option<(u64, Option<u64>)> {
-        self.symbol_index.progress.lock().progress
-    }
-
     pub fn syntax_index_status(&self) -> Option<String> {
         self.symbol_index.progress.lock().status.clone()
     }
@@ -1816,18 +1659,14 @@ impl LspStore {
     }
 
     pub(super) fn syntax_index_disconnected(&self, cx: &mut Context<Self>) {
-        if self.syntax_index_progress().is_some() {
-            let message = "Tree-sitter indexing interrupted by remote disconnect".to_owned();
-            self.publish_syntax_index_progress(
-                proto::UpdateSyntaxIndexProgress {
-                    status: Some(message.clone()),
-                    log_lines: vec![message],
-                    ..Default::default()
-                },
-                true,
-                cx,
-            );
-        }
+        self.publish_syntax_index_progress(
+            proto::UpdateSyntaxIndexProgress {
+                diagnostics_only: true,
+                ..Default::default()
+            },
+            true,
+            cx,
+        );
     }
 
     fn publish_syntax_index_progress(
@@ -1873,17 +1712,13 @@ impl LspStore {
         fs: Arc<dyn fs::Fs>,
         languages: Arc<LanguageRegistry>,
         settings: Arc<DiskLanguageSettings>,
-        mut worktrees: Vec<(worktree::Snapshot, PathBuf)>,
+        mut worktrees: Vec<SymbolRoot>,
         trace: Option<SymbolQueryTrace>,
         cx: &Context<Self>,
     ) -> Shared<DiskTask> {
         let previous = state.disk.clone();
         if let Some(disk) = previous.as_ref().filter(|disk| {
             disk.generation == generation
-                && !disk
-                    .archives
-                    .values()
-                    .any(|(archive, _)| archive.needs_repair())
                 && disk.retry_after.is_none_or(|retry| Instant::now() < retry)
                 && !disk
                     .failed_grammars
@@ -1907,78 +1742,42 @@ impl LspStore {
             return task;
         }
 
+        let initial_scans = if previous.is_none() {
+            self.worktree_store()
+                .read(cx)
+                .worktrees()
+                .filter_map(|tree| {
+                    let tree = tree.read(cx);
+                    if tree.completed_scan_id() != 0 || !self.symbol_worktree_enabled(tree.id(), cx)
+                    {
+                        return None;
+                    }
+                    Some(tree.as_local()?.scan_complete())
+                })
+                .collect::<Vec<_>>()
+        } else {
+            Vec::new()
+        };
         let jobs = self.symbol_index.jobs.clone();
         let build_lock = self.symbol_index.build_lock.clone();
         let use_blocking_worker = !fs.is_fake();
-        let (progress_tx, progress_rx) = async_channel::bounded(8);
-        let build_id = rand::random::<u64>();
-        *self.symbol_index.progress_build.lock() = Some(build_id);
-        let superseded = self.syntax_index_progress().is_some();
-        cx.spawn(async move |this, cx| {
-            while let Ok(progress) = progress_rx.recv().await {
-                if this
-                    .update(cx, |store, cx| {
-                        if *store.symbol_index.progress_build.lock() == Some(build_id) {
-                            store.publish_syntax_index_progress(progress, false, cx);
-                        }
-                    })
-                    .is_err()
-                {
-                    return;
-                }
-            }
-            this.update(cx, |store, cx| {
-                if *store.symbol_index.progress_build.lock() == Some(build_id)
-                    && store.syntax_index_progress().is_some()
-                {
-                    let message = "Tree-sitter indexing interrupted".to_owned();
-                    store.publish_syntax_index_progress(
-                        proto::UpdateSyntaxIndexProgress {
-                            status: Some(message.clone()),
-                            log_lines: vec![message],
-                            ..Default::default()
-                        },
-                        false,
-                        cx,
-                    );
-                }
-            })
-            .log_err();
-        })
-        .detach();
-
         let mut manual_refresh = state.manual_refresh.clone();
         let mut changes = state.changes.clone();
-        let mut scans = self.symbol_scan_tasks(&worktrees, &fs, &changes, cx);
         let obsolete = Arc::new(AtomicBool::new(false));
         let obsolete_for_worker = obsolete.clone();
         let (abort, cancellation) = AbortHandle::new_pair();
         let (sender, receiver) = futures::channel::oneshot::channel();
         cx.spawn(async move |this, cx| {
             let run = async {
+                if !initial_scans.is_empty() {
+                    futures::future::join_all(initial_scans).await;
+                    worktrees = this
+                        .read_with(cx, |store, cx| store.symbol_worktrees(cx))
+                        .map_err(Arc::new)?;
+                }
                 let mut generation = generation;
                 let mut previous = previous;
-                let mut progress = IndexProgress::new(progress_tx);
-                if superseded {
-                    progress.log("Previous Tree-sitter index build superseded");
-                }
-                progress.log("Tree-sitter indexing started");
                 loop {
-                    for (name, scan) in scans {
-                        if scan.peek().is_none() {
-                            progress
-                                .phase(format!("Waiting for directory scan: {name}"))
-                                .await;
-                        }
-                        let tree = scan.await?;
-                        let snapshot = tree.read_with(cx, |tree, _| tree.snapshot());
-                        if let Some((original, _)) = worktrees
-                            .iter_mut()
-                            .find(|(tree, _)| tree.id() == snapshot.id())
-                        {
-                            *original = snapshot;
-                        }
-                    }
                     let consumed = changes.len();
                     let build = {
                         let fs = fs.clone();
@@ -1990,33 +1789,27 @@ impl LspStore {
                         let refresh = manual_refresh.clone();
                         async move {
                             let _guard = lock.lock().await;
-                            let mut changed = HashSet::default();
-                            for (worktree_id, batch) in changes {
-                                changed.extend(batch.iter().filter_map(|(path, _, change)| {
-                                    (*change != worktree::PathChange::Loaded).then(|| ProjectPath {
-                                        worktree_id,
-                                        path: path.clone(),
-                                    })
-                                }));
+                            let mut changed = HashMap::default();
+                            for (path, rescan) in changes {
+                                *changed.entry(path).or_insert(false) |= rescan;
                             }
                             let disk = build_disk_index(
-                                &*fs,
+                                &fs,
                                 &languages,
                                 &settings,
                                 &worktrees,
                                 previous.as_deref(),
                                 generation,
                                 trace.as_ref(),
-                                &mut progress,
                                 &obsolete,
                                 &changed,
                                 &refresh,
                             )
                             .await;
-                            (disk.map(Arc::new), progress)
+                            disk.map(Arc::new)
                         }
                     };
-                    let (disk, next_progress) = cx
+                    let disk = cx
                         .background_executor()
                         .spawn_with_priority(Priority::Low, async move {
                             if use_blocking_worker {
@@ -2026,7 +1819,6 @@ impl LspStore {
                             }
                         })
                         .await;
-                    progress = next_progress;
                     let disk = disk
                         .ok_or_else(|| Arc::new(anyhow::anyhow!("Syntax index build cancelled")))?;
                     let next = this
@@ -2048,7 +1840,19 @@ impl LspStore {
                             let processed: Vec<_> = jobs.changes.drain(..consumed).collect();
                             cx.background_spawn(async move { drop(processed) }).detach();
                             if jobs.generation == generation.worktree {
+                                let status = disk.warning.clone();
                                 let replaced = jobs.disk.replace(disk.clone());
+                                drop(jobs);
+                                store.publish_syntax_index_progress(
+                                    proto::UpdateSyntaxIndexProgress {
+                                        diagnostics_only: true,
+                                        log_lines: status.iter().cloned().collect(),
+                                        status,
+                                        ..Default::default()
+                                    },
+                                    false,
+                                    cx,
+                                );
                                 obsolete_for_worker.store(true, Ordering::Relaxed);
                                 cx.background_spawn(async move { drop(replaced) }).detach();
                                 return Ok(None);
@@ -2057,25 +1861,15 @@ impl LspStore {
                             let changes = jobs.changes.clone();
                             drop(jobs);
                             let trees = store.symbol_worktrees(cx);
-                            let scans = store.symbol_scan_tasks(&trees, &fs, &changes, cx);
-                            Ok(Some((trees, scans, changes)))
+                            Ok(Some((trees, changes)))
                         })
                         .map_err(Arc::new)??;
-                    let Some((trees, next_scans, next_changes)) = next else {
-                        progress
-                            .complete(
-                                disk.retry_after.is_some() || !disk.failed_grammars.is_empty(),
-                            )
-                            .await;
+                    let Some((trees, next_changes)) = next else {
                         return Ok(disk);
                     };
                     changes = next_changes;
                     worktrees = trees;
-                    scans = next_scans;
                     previous = Some(disk);
-                    progress
-                        .phase("Checking changes received during indexing")
-                        .await;
                 }
             };
             let result = Abortable::new(run, cancellation)
@@ -2207,7 +2001,7 @@ impl LspStore {
                             prepared.source_snapshot.offset_to_offset_utf16(offset).0,
                         )
                         .ok()?;
-                        query.targets(&prepared, caret, declarations, &cancel)
+                        query.targets(caret, declarations, &cancel)
                     }
                 })
                 .await;
@@ -2222,11 +2016,10 @@ impl LspStore {
                 return Ok(None);
             }
             let mut links = Vec::new();
-            for (document, range, indexed_text) in targets {
-                let file = &prepared.files[document];
-                let target = if document == prepared.source {
+            for (path, revision, start, length) in targets {
+                let target = if Some(&path) == prepared.source_path.as_ref() {
                     buffer.clone()
-                } else if let Some(path) = &file.path {
+                } else {
                     let task = project.update(cx, |project, cx| {
                         project
                             .buffer_store()
@@ -2239,21 +2032,21 @@ impl LspStore {
                             continue;
                         }
                     }
-                } else {
-                    continue;
                 };
                 let range = target.read_with(cx, |target, _| {
-                    if target.text() != indexed_text.as_ref() {
+                    let snapshot = target.snapshot();
+                    if !matches_revision(&snapshot, &revision) {
                         trace.record(
                             "target_filtered",
-                            format_args!("file={:?} reason=target_content_changed", file.path),
+                            format_args!("file={:?} reason=target_content_changed", path),
                         );
                         return None;
                     }
+                    let range = bellevue::range(snapshot.as_rope(), start, length)?;
                     Some(target.anchor_before(range.start)..target.anchor_after(range.end))
                 });
                 if let Some(range) = range {
-                    trace.record("target", format_args!("file={:?} matched=true", file.path));
+                    trace.record("target", format_args!("file={:?} matched=true", path));
                     links.push(LocationLink {
                         origin: None,
                         target: Location {
@@ -2340,7 +2133,7 @@ impl LspStore {
                             prepared.source_snapshot.offset_to_offset_utf16(offset).0,
                         )
                         .ok()?;
-                        query.references(&prepared, caret)
+                        query.references(caret)
                     }
                 })
                 .await;
@@ -2353,11 +2146,10 @@ impl LspStore {
                 return Ok(None);
             }
             let mut locations = Vec::new();
-            for (document, ranges, indexed_text) in references {
-                let file = &prepared.files[document];
-                let target = if document == prepared.source {
+            for (path, revision, ranges) in references {
+                let target = if Some(&path) == prepared.source_path.as_ref() {
                     buffer.clone()
-                } else if let Some(path) = &file.path {
+                } else {
                     let task = project.update(cx, |project, cx| {
                         project
                             .buffer_store()
@@ -2370,15 +2162,17 @@ impl LspStore {
                             continue;
                         }
                     }
-                } else {
-                    continue;
                 };
                 let ranges = target.read_with(cx, |buffer, _| {
-                    if buffer.text() != indexed_text.as_ref() {
+                    let snapshot = buffer.snapshot();
+                    if !matches_revision(&snapshot, &revision) {
                         return Vec::new();
                     }
                     ranges
                         .into_iter()
+                        .filter_map(|(start, length)| {
+                            bellevue::range(snapshot.as_rope(), start, length)
+                        })
                         .map(|range| {
                             buffer.anchor_before(range.start)..buffer.anchor_after(range.end)
                         })
@@ -2606,16 +2400,15 @@ fn buffer_index(snapshot: &BufferSnapshot, language: &Language) -> Result<DiskDo
 }
 
 async fn build_disk_index(
-    fs: &dyn fs::Fs,
+    fs: &Arc<dyn fs::Fs>,
     languages: &Arc<LanguageRegistry>,
     settings: &DiskLanguageSettings,
-    worktrees: &[(worktree::Snapshot, PathBuf)],
+    worktrees: &[SymbolRoot],
     previous: Option<&DiskIndex>,
     generation: DiskGeneration,
     trace: Option<&SymbolQueryTrace>,
-    progress: &mut IndexProgress,
     obsolete: &AtomicBool,
-    changed: &HashSet<ProjectPath>,
+    changed: &HashMap<ProjectPath, bool>,
     refresh: &HashMap<worktree::WorktreeId, bool>,
 ) -> Option<DiskIndex> {
     let mut supported = HashMap::default();
@@ -2633,392 +2426,256 @@ async fn build_disk_index(
             Err(error) => {
                 failed_grammars.insert(kind);
                 log::warn!("Loading {name} grammar for syntax index: {error:#}");
-                progress.log(format!("Could not load {name} grammar: {error:#}"));
             }
         }
     }
 
-    let mut matchers: Vec<_> = supported
-        .values()
-        .map(|language| format!("{:?}:{:?}", language.name(), language.config().matcher))
-        .collect();
-    matchers.sort();
-    let matchers = matchers.join(";");
     let previous_bellevue = previous.and_then(|disk| disk.bellevue.as_ref());
-    let previous = previous.filter(|previous| {
-        previous.generation.settings == generation.settings
-            && previous.generation.languages == generation.languages
+    let reusable = previous.filter(|disk| {
+        disk.generation.settings == generation.settings
+            && disk.generation.languages == generation.languages
+            && disk.retry_after.is_none()
+            && disk.failed_grammars == failed_grammars
+            && previous_bellevue.is_some()
     });
-    let reusable = previous.filter(|previous| previous.failed_grammars == failed_grammars);
-    let mut entries = HashMap::default();
-    let mut archives = HashMap::default();
-    let mut retry_needed = false;
+    let mut entries = reusable
+        .map(|disk| disk.entries.clone())
+        .unwrap_or_default();
+    let mut watches = reusable
+        .map(|disk| disk.watches.clone())
+        .unwrap_or_default();
+    let mut incomplete = false;
     let mut failed_files = HashMap::default();
-    let total = worktrees
+    let mut warning = failed_grammars
         .iter()
-        .map(|(tree, _)| tree.visible_file_count() as u64)
-        .sum();
-    let mut scanned = 0u64;
+        .next()
+        .map(|grammar| format!("BVSS could not load the {} grammar", grammar.name()));
+    let mut retry_needed = false;
     let mut reads = 0;
-    progress.start_files(total).await;
-    for (worktree, full_root) in worktrees {
-        let root = worktree.root_name_str();
-        // A manual refresh only rescans its requested roots. Preserve the other
-        // roots' published documents unless filesystem events also affected them.
-        if !refresh.is_empty()
-            && !refresh.contains_key(&worktree.id())
-            && !changed.iter().any(|path| path.worktree_id == worktree.id())
-            && let Some(index) = reusable.filter(|index| index.retry_after.is_none())
-            && index
-                .archives
-                .get(&worktree.id())
-                .is_none_or(|(archive, _)| !archive.needs_repair())
-        {
-            entries.extend(
-                index
-                    .entries
-                    .iter()
-                    .filter(|(path, _)| path.worktree_id == worktree.id())
-                    .map(|(path, entry)| (path.clone(), entry.clone())),
-            );
-            if let Some(archive) = index.archives.get(&worktree.id()) {
-                archives.insert(worktree.id(), archive.clone());
-            }
-            scanned += worktree.visible_file_count() as u64;
-            continue;
-        }
-        let absolute_root: &std::path::Path = worktree.abs_path().as_ref();
-        let relative_error = |error: &anyhow::Error| {
-            format!("{error:#}").replace(absolute_root.to_string_lossy().as_ref(), root)
-        };
-        let mut counts = IndexCounts::default();
-        progress.start_worktree(root).await;
-        if obsolete.load(Ordering::Relaxed) {
-            return None;
-        }
-
-        let archive = if !fs.is_fake() && worktree.root_entry().is_some_and(|entry| entry.is_dir())
-        {
-            match ArchiveDirectory::open(absolute_root) {
-                Ok(archive) => Some(Arc::new(archive)),
-                Err(error) => {
-                    log::warn!("Opening Tree-sitter symbol archive: {error:#}");
-                    progress.log(format!(
-                        "Could not open index cache for {root}: {}",
-                        relative_error(&error)
-                    ));
-                    None
-                }
-            }
+    // Retain a bounded amount of decoded input to avoid reopening small change batches.
+    let mut sources = HashMap::default();
+    let mut source_bytes = 0;
+    let mut touched = HashSet::default();
+    for (tree, full_root, exclusions) in worktrees {
+        let rollback = (refresh.get(&tree.id()) == Some(&true) && reusable.is_some())
+            .then(|| (entries.clone(), watches.clone()));
+        let mut root_failed = false;
+        let mut missing_subtree = false;
+        let mut paths: Vec<_> = if reusable.is_none() || refresh.contains_key(&tree.id()) {
+            vec![RelPath::empty_arc()]
         } else {
-            None
+            changed
+                .keys()
+                .filter(|p| p.worktree_id == tree.id())
+                .map(|p| p.path.clone())
+                .collect()
         };
-        let archive = if let Some(archive) = archive {
-            match archive.lock() {
-                Ok(guard) => {
-                    if obsolete.load(Ordering::Relaxed) {
-                        return None;
-                    }
-                    if let Some((old, _)) =
-                        previous.and_then(|index| index.archives.get(&worktree.id()))
-                    {
-                        archive.copy_repairs(old);
-                    }
-                    let manifest = match archive.manifest() {
-                        Ok(manifest) => Some(manifest),
-                        Err(error) => {
-                            log::debug!("Reading Tree-sitter symbol archive: {error:#}");
-                            progress.log(format!(
-                                "Could not reuse index cache for {root}: {}",
-                                relative_error(&error)
-                            ));
-                            None
-                        }
-                    };
-                    match archive.reuse_or_collect(manifest.as_ref()) {
-                        Ok(()) => Some((archive, guard, manifest)),
-                        Err(error) => {
-                            log::warn!("Preparing Tree-sitter symbol archive: {error:#}");
-                            progress.log(format!(
-                                "Could not prepare index cache for {root}: {}",
-                                relative_error(&error)
-                            ));
-                            None
-                        }
-                    }
-                }
-                Err(error) => {
-                    log::warn!("Locking Tree-sitter symbol archive: {error:#}");
-                    progress.log(format!(
-                        "Could not lock index cache for {root}: {}",
-                        relative_error(&error)
-                    ));
-                    None
-                }
+        paths.sort();
+        let mut last: Option<Arc<RelPath>> = None;
+        for prefix in paths {
+            if last.as_ref().is_some_and(|last| prefix.starts_with(last)) {
+                continue;
             }
-        } else {
-            None
-        };
-        let archive_key = format!("{}:{matchers}", settings.archive_key(worktree.id()));
-        let manual = refresh.get(&worktree.id()).copied();
-        let reusable = reusable.filter(|_| manual != Some(true));
-        let old_manifest = archive
-            .as_ref()
-            .and_then(|(_, _, manifest)| manifest.as_ref())
-            .filter(|_| manual != Some(true))
-            .filter(|manifest| manifest.settings == archive_key && failed_grammars.is_empty());
-        let storage = archive.as_ref().map(|(archive, _, _)| archive);
-        let mut manifest = Manifest::new(archive_key);
-        for entry in worktree.files(false, 0) {
+            last = Some(prefix.clone());
             if obsolete.load(Ordering::Relaxed) {
                 return None;
             }
-            scanned += 1;
-            if scanned.is_multiple_of(64) {
-                progress.periodic(scanned - 1, root, None).await;
-                smol::future::yield_now().await;
-            }
-            if entry.is_external || entry.is_private || entry.is_fifo {
-                counts.skipped += 1;
-                continue;
-            }
-
-            let path = ProjectPath {
-                worktree_id: worktree.id(),
-                path: entry.path.clone(),
+            let first = ProjectPath {
+                worktree_id: tree.id(),
+                path: prefix.clone(),
             };
-            let relative = path.path.as_unix_str();
-            let stamp = FileStamp::new(entry);
-            let archived = old_manifest
-                .as_ref()
-                .and_then(|manifest| manifest.files.get(relative))
-                .filter(|record| Some(&record.stamp) == stamp.as_ref())
-                .filter(|record| {
-                    record.document.as_ref().is_none_or(|record| {
-                        storage.is_some_and(|archive| archive.contains_document(record))
-                    })
-                });
-            let cached = reusable
-                .and_then(|index| index.entries.get(&path))
-                .filter(|cached| cached.matches(entry) && storage.is_none());
-            // A rescan can report a write that preserved the inode, size and mtime.
-            let may_reuse = if (manual == Some(false) || changed.contains(&path))
-                && (archived.is_some() || cached.is_some())
+            let mut directory_watches = Vec::new();
+            let files = if reusable.is_some()
+                && !refresh.contains_key(&tree.id())
+                && changed.get(&first) == Some(&false)
+                && let Some(entry) = tree.entry_for_path(&prefix).filter(|entry| entry.is_file())
             {
-                let document = archived.and_then(|r| r.document.as_ref());
-                let memory = cached.and_then(|e| e.document.as_ref());
-                if document.is_none() && memory.is_none() {
-                    false
-                } else if let Ok(bytes) = fs.load_bytes(&worktree.absolutize(&path.path)).await
-                    && let Ok(mut decoded) = file_content::decode_text(bytes)
+                if entry.is_fifo
+                    || entry.is_external
+                    || entry.is_private
+                    || (entry.is_ignored && !entry.is_always_included)
                 {
-                    language::LineEnding::normalize(&mut decoded.text);
-                    let digest: [u8; 32] = Sha256::digest(decoded.text.as_bytes()).into();
-                    document.is_some_and(|r| r.text_digest == digest)
-                        || memory.is_some_and(|doc| doc.digest() == digest)
+                    Vec::new()
                 } else {
-                    false
+                    vec![prefix.clone()]
                 }
             } else {
-                true
-            };
-            let archived = archived.filter(|_| may_reuse);
-            let cached = cached.filter(|_| may_reuse);
-            let document = if let (Some(archive), Some(record)) = (storage, archived) {
-                manifest.files.insert(relative.to_owned(), record.clone());
-                if record.document.is_some() {
-                    counts.disk += 1;
-                } else {
-                    counts.skipped += 1;
-                }
-                record
-                    .document
-                    .as_ref()
-                    .map(|record| DiskDocument::archived(archive, record))
-            } else if let Some(cached) = cached {
-                if cached.document.is_some() {
-                    counts.memory += 1;
-                } else {
-                    counts.skipped += 1;
-                }
-                cached.document.clone()
-            } else {
-                progress.periodic(scanned - 1, root, Some(relative)).await;
-                reads += 1;
-                match read_disk_document(
-                    fs, languages, &supported, settings, &path, worktree, full_root,
-                )
-                .await
+                let from_snapshot = previous.is_none()
+                    && refresh.is_empty()
+                    && !changed.values().any(|probe| *probe);
+                match tree
+                    .index_files(
+                        prefix.clone(),
+                        exclusions,
+                        fs.as_ref(),
+                        from_snapshot,
+                        &mut directory_watches,
+                    )
+                    .await
                 {
-                    Ok(document) => {
-                        let indexed = document.is_some();
-                        let document = if let (Some(archive), Some(stamp)) = (storage, stamp) {
-                            let absolute_path = worktree.absolutize(&path.path);
-                            let current_stamp = fs
-                                .metadata(&absolute_path)
-                                .await
-                                .log_err()
-                                .flatten()
-                                .and_then(|metadata| {
-                                    FileStamp::from_metadata(
-                                        metadata.mtime,
-                                        metadata.len,
-                                        metadata.inode,
-                                    )
-                                });
-                            if current_stamp.as_ref() != Some(&stamp) {
-                                retry_needed = true;
-                                counts.failed += 1;
-                                progress.log(format!(
-                                    "Failed {}: file changed during indexing",
-                                    display_file(root, relative)
-                                ));
-                                if let Some(document) = document {
-                                    failed_files.insert(path, document.kind);
-                                }
-                                continue;
-                            }
-
-                            let record = match document.as_ref() {
-                                Some(source) => source
-                                    .text()
-                                    .and_then(|text| archive.store_source(source.kind, &text))
-                                    .map(Some),
-                                None => Ok(None),
-                            };
-                            match record {
-                                Ok(record) => {
-                                    manifest.files.insert(
-                                        relative.to_owned(),
-                                        FileRecord {
-                                            stamp,
-                                            document: record.clone(),
-                                        },
-                                    );
-                                    record.map(|record| DiskDocument::archived(archive, &record))
-                                }
-                                Err(error) => {
-                                    log::warn!("Writing symbol index for {path:?}: {error:#}");
-                                    progress.log(format!(
-                                        "Could not save index for {}; using memory: {}",
-                                        display_file(root, relative),
-                                        relative_error(&error)
-                                    ));
-                                    retry_needed = true;
-                                    document
-                                }
-                            }
-                        } else {
-                            document
-                        };
-                        if indexed {
-                            counts.indexed += 1;
-                            progress.log(format!("Indexed {}", display_file(root, relative)));
-                        } else {
-                            counts.skipped += 1;
-                        }
-                        document
-                    }
+                    Ok(files) => files,
                     Err(error) => {
-                        log::warn!("Indexing {path:?}: {error:#}");
-                        counts.failed += 1;
-                        progress.log(format!(
-                            "Failed {root}/{relative}: {}",
-                            relative_error(&error)
-                        ));
-                        retry_needed = true;
-                        let (full_path, absolute_path) = disk_paths(&path, worktree, full_root);
-                        let language = previous
-                            .and_then(|index| index.entries.get(&path))
-                            .and_then(|entry| entry.document.as_ref())
-                            .map(|doc| doc.kind)
-                            .or_else(|| previous?.failed_files.get(&path).copied())
-                            .or_else(|| {
-                                let id = settings.path_language(
-                                    languages,
-                                    &path,
-                                    &full_path,
-                                    &absolute_path,
-                                    worktree.path_style(),
-                                    None,
-                                )?;
-                                SymbolLanguage::for_name(supported.get(&id)?.name().as_ref())
-                            });
-                        if let Some(language) = language {
-                            failed_files.insert(path, language);
-                        }
+                        warning.get_or_insert_with(|| {
+                            format!(
+                                "BVSS could not read {}: {error:#}",
+                                tree.absolutize(&prefix).display()
+                            )
+                        });
+                        log::warn!("Discovering BVSS input {prefix:?}: {error:#}");
+                        missing_subtree = true;
+                        root_failed = true;
                         continue;
                     }
                 }
             };
-            entries.insert(
-                path,
-                DiskIndexEntry {
-                    modified: entry.mtime,
-                    size: entry.size,
-                    inode: entry.inode,
-                    document,
-                },
-            );
-        }
-        if manual == Some(true) && counts.failed != 0 {
-            progress
-                .phase(format!(
-                    "Full refresh failed for {root}; keeping its previous index"
-                ))
-                .await;
-            return None;
-        }
-        if let Some((archive, _guard, _)) = &archive {
-            if obsolete.load(Ordering::Relaxed) {
-                return None;
+            let obsolete_watches: Vec<_> = watches
+                .iter_from(&first)
+                .take_while(|(path, _)| {
+                    path.worktree_id == tree.id() && path.path.starts_with(&prefix)
+                })
+                .map(|(path, _)| path.clone())
+                .collect();
+            for watch in obsolete_watches {
+                watches.remove(&watch);
             }
-            match archive.store_manifest(manifest) {
-                Ok(mut manifest) => {
-                    manifest.files.clear();
-                    archives.insert(worktree.id(), (archive.clone(), manifest));
+            for (path, watch) in directory_watches {
+                watches.insert(
+                    ProjectPath {
+                        worktree_id: tree.id(),
+                        path,
+                    },
+                    Arc::new(watch),
+                );
+            }
+            let removed: Vec<_> = entries
+                .iter_from(&first)
+                .take_while(|(path, _)| {
+                    path.worktree_id == tree.id() && path.path.starts_with(&prefix)
+                })
+                .map(|(path, _)| path.clone())
+                .collect();
+            for path in removed {
+                entries.remove(&path);
+                touched.insert(path);
+            }
+            for file in files {
+                if obsolete.load(Ordering::Relaxed) {
+                    return None;
                 }
-                Err(error) => {
-                    log::warn!("Saving Tree-sitter symbol archive: {error:#}");
-                    progress.log(format!(
-                        "Could not save index for {root}: {}",
-                        relative_error(&error)
-                    ));
-                    retry_needed = true;
+                let path = ProjectPath {
+                    worktree_id: tree.id(),
+                    path: file,
+                };
+                reads += 1;
+                match read_disk_document(
+                    fs.as_ref(),
+                    languages,
+                    &supported,
+                    settings,
+                    &path,
+                    tree,
+                    full_root,
+                )
+                .await
+                {
+                    Ok(Some(document)) => {
+                        let digest = document.digest();
+                        touched.insert(path.clone());
+                        entries.insert(
+                            path.clone(),
+                            DiskIndexEntry {
+                                kind: document.kind,
+                                digest,
+                            },
+                        );
+                        if let DeferredSource::Text(text) = document.source.as_ref()
+                            && source_bytes + text.len() <= 8 * 1024 * 1024
+                        {
+                            source_bytes += text.len();
+                            sources.insert((tree.absolutize(&path.path), digest), text.clone());
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(error) => {
+                        warning.get_or_insert_with(|| {
+                            format!(
+                                "BVSS could not index {}: {error:#}",
+                                tree.absolutize(&path.path).display()
+                            )
+                        });
+                        log::warn!("Reading BVSS input {path:?}: {error:#}");
+                        root_failed = true;
+                        let (full, absolute) = disk_paths(&path, tree, full_root);
+                        let prior_kind = previous.and_then(|disk| {
+                            disk.entries
+                                .get(&path)
+                                .map(|entry| entry.kind)
+                                .or_else(|| disk.failed_files.get(&path).copied())
+                        });
+                        if let Some(kind) = settings
+                            .path_language(
+                                languages,
+                                &path,
+                                &full,
+                                &absolute,
+                                tree.path_style(),
+                                None,
+                            )
+                            .and_then(|id| supported.get(&id))
+                            .and_then(|language| SymbolLanguage::for_name(language.name().as_ref()))
+                        {
+                            failed_files.insert(path, kind);
+                        } else if let Some(kind) = prior_kind {
+                            failed_files.insert(path, kind);
+                        } else {
+                            missing_subtree = true;
+                        }
+                    }
                 }
             }
         }
-        progress.finish_worktree(scanned, root, counts).await;
+        if root_failed {
+            retry_needed = true;
+            if let Some((before, previous_watches)) = rollback {
+                entries = before;
+                watches = previous_watches;
+                touched.retain(|path| path.worktree_id != tree.id());
+                failed_files.retain(|path, _| path.worktree_id != tree.id());
+            } else {
+                incomplete |= missing_subtree;
+            }
+        }
     }
-    log::debug!(
-        "Tree-sitter index ready: scanned={scanned} reads={reads} retained={}",
-        entries.len()
-    );
     if let Some(trace) = trace {
-        trace.record(
-            "disk_index_ready",
-            format_args!("scanned={scanned} reads={reads} retained={}", entries.len()),
-        );
+        trace.record("disk_index_ready", format_args!("reads={reads}"));
     }
     let bellevue = match bellevue::Generation::reconcile(
         worktrees,
         &entries,
         previous_bellevue,
-        fs.is_fake(),
+        reusable.map(|_| &touched),
+        &sources,
+        fs.as_ref(),
+        refresh,
         obsolete,
-    ) {
+    )
+    .await
+    {
         Ok(generation) => generation,
         Err(error) => {
+            warning = Some(format!("BVSS synchronization failed: {error:#}"));
             log::warn!("Preparing BVSS symbol index: {error:#}");
             retry_needed = true;
             None
         }
     };
     Some(DiskIndex {
+        incomplete,
+        warning,
+        watches,
         bellevue,
         generation,
         entries,
-        archives,
         retry_after: retry_needed.then(|| Instant::now() + DISK_RETRY_DELAY),
         failed_files,
         failed_grammars,

@@ -61,6 +61,10 @@ use std::ffi::OsStr;
 
 pub trait Watcher: Send + Sync {
     fn add(&self, path: &Path) -> Result<()>;
+    /// Keep a deferred directory observable on this watcher's existing event stream.
+    fn watch_deferred(&self, _: &Path) -> Result<Option<fs_watcher::DirectoryWatch>> {
+        Ok(None)
+    }
     fn remove(&self, path: &Path) -> Result<()>;
 }
 

@@ -99,11 +99,7 @@ async fn syntax_symbols_remote_navigation_references_and_completions(
         |cx| {
             cx.subscribe(&project, move |project, event, cx| {
                 if matches!(event, project::Event::SyntaxIndexProgressChanged) {
-                    let value = project
-                        .read(cx)
-                        .lsp_store()
-                        .read(cx)
-                        .syntax_index_progress();
+                    let value = project.read(cx).lsp_store().read(cx).syntax_index_status();
                     progress.lock().unwrap().push(value);
                 }
             })
@@ -118,28 +114,11 @@ async fn syntax_symbols_remote_navigation_references_and_completions(
     cx.run_until_parked();
     {
         let progress = progress.lock().unwrap();
-        assert!(
-            progress
-                .iter()
-                .any(|progress| matches!(progress, Some((_, Some(total))) if *total > 0))
-        );
-        assert_eq!(progress.last(), Some(&None));
+        assert!(progress.iter().all(Option::is_none));
     }
     project.read_with(cx, |project, cx| {
         let store = project.lsp_store().read(cx);
-        let (_, truncated, lines) = store.syntax_index_log_since(0);
-        assert!(!truncated);
-        assert!(
-            lines
-                .iter()
-                .any(|line| line == "Indexed remote-symbols/src/main.cpp")
-        );
-        assert!(
-            store
-                .syntax_index_status()
-                .unwrap()
-                .starts_with("Tree-sitter index complete")
-        );
+        assert!(store.syntax_index_log_since(0).2.is_empty());
     });
     assert_eq!(definitions.len(), 1);
     definitions[0].target.buffer.read_with(cx, |buffer, _| {
@@ -482,11 +461,7 @@ async fn syntax_symbols_remote_prebuild_keeps_heartbeat_and_file_requests_respon
         .advance_clock(std::time::Duration::from_millis(250));
     cx.run_until_parked();
     assert!(project.read_with(cx, |project, cx| {
-        project
-            .lsp_store()
-            .read(cx)
-            .syntax_index_progress()
-            .is_some()
+        project.lsp_store().read(cx).syntax_index_status().is_none()
     }));
 
     let client = project.read_with(cx, |project, cx| {
@@ -506,21 +481,13 @@ async fn syntax_symbols_remote_prebuild_keeps_heartbeat_and_file_requests_respon
         "void example() {}"
     );
     assert!(project.read_with(cx, |project, cx| {
-        project
-            .lsp_store()
-            .read(cx)
-            .syntax_index_progress()
-            .is_some()
+        project.lsp_store().read(cx).syntax_index_status().is_none()
     }));
 
     drop(guard);
     cx.run_until_parked();
     assert!(project.read_with(cx, |project, cx| {
-        project
-            .lsp_store()
-            .read(cx)
-            .syntax_index_progress()
-            .is_none()
+        project.lsp_store().read(cx).syntax_index_status().is_none()
     }));
 }
 
@@ -562,7 +529,7 @@ async fn syntax_symbols_remote_root_toggle_controls_server_prebuild(
         .advance_clock(std::time::Duration::from_millis(250));
     cx.run_until_parked();
     assert!(store.read_with(server_cx, |store, _| {
-        store.syntax_index_progress().is_some()
+        store.syntax_index_status().is_none()
     }));
 
     set_tree_sitter(false, cx);
@@ -570,13 +537,10 @@ async fn syntax_symbols_remote_root_toggle_controls_server_prebuild(
     drop(guard);
     cx.run_until_parked();
     assert!(store.read_with(server_cx, |store, _| {
-        store.syntax_index_progress().is_none()
+        store.syntax_index_status().is_none()
     }));
     let log = store.read_with(server_cx, |store, _| store.syntax_index_log_since(0).2);
-    assert!(
-        log.iter().any(|line| line.contains("indexing disabled")),
-        "{log:?}"
-    );
+    assert!(log.is_empty());
 
     let (reconnected, wait_for_reconnect) = futures::channel::oneshot::channel();
     let _subscription = cx.update(|cx| {
@@ -726,13 +690,7 @@ async fn syntax_symbols_remote_roots_toggle_independently(
     let lines = headless.read_with(server_cx, |project, cx| {
         project.lsp_store.read(cx).syntax_index_log_since(0).2
     });
-    assert!(
-        lines
-            .iter()
-            .rev()
-            .find(|line| line.contains("disk reused"))
-            .is_some_and(|line| line.contains("0 disk reused, 0 memory reused"))
-    );
+    assert!(lines.is_empty());
     fs.write(&root.join(".zed/settings.json"), b"{}")
         .await
         .unwrap();
@@ -756,7 +714,7 @@ async fn syntax_symbols_remote_roots_toggle_independently(
 }
 
 #[gpui::test]
-async fn syntax_symbols_remote_disconnect_finishes_progress_and_keeps_logs(
+async fn syntax_symbols_remote_disconnect_during_sync_keeps_diagnostics_clear(
     cx: &mut TestAppContext,
     server_cx: &mut TestAppContext,
 ) {
@@ -778,8 +736,8 @@ async fn syntax_symbols_remote_disconnect_finishes_progress_and_keeps_logs(
     });
     assert!(
         store
-            .read_with(cx, |store, _| store.syntax_index_progress())
-            .is_some()
+            .read_with(cx, |store, _| store.syntax_index_status())
+            .is_none()
     );
     client.update(cx, |_, cx| {
         cx.emit(remote::RemoteClientEvent::Disconnected {
@@ -788,13 +746,9 @@ async fn syntax_symbols_remote_disconnect_finishes_progress_and_keeps_logs(
     });
     cx.run_until_parked();
     let cursor = store.read_with(cx, |store, _| {
-        assert_eq!(store.syntax_index_progress(), None);
+        assert_eq!(store.syntax_index_status(), None);
         let (range, _, lines) = store.syntax_index_log_since(0);
-        assert!(lines.iter().any(|line| line.contains("indexing started")));
-        assert_eq!(
-            lines.last().map(String::as_str),
-            Some("Tree-sitter indexing interrupted by remote disconnect")
-        );
+        assert!(lines.is_empty());
         range.end
     });
 

@@ -91,17 +91,9 @@ impl IndexOutput {
             self.line_lengths.push_back(line.len() + 1);
         }
 
-        let status = match (store.syntax_index_status(), store.syntax_index_progress()) {
-            (Some(status), Some((processed, Some(total)))) => {
-                format!("{status} ({processed}/{total})")
-            }
-            (Some(status), _) => status,
-            (None, Some((processed, Some(total)))) => {
-                format!("Tree-sitter indexing… {processed}/{total}")
-            }
-            (None, Some(_)) => "Tree-sitter indexing…".to_owned(),
-            (None, None) => "No Tree-sitter index activity recorded yet".to_owned(),
-        };
+        let status = store
+            .syntax_index_status()
+            .unwrap_or_else(|| "No BVSS indexing errors".to_owned());
 
         self.log_range = range;
         self.truncated = truncated;
@@ -183,16 +175,14 @@ impl Render for IndexOutput {
 mod tests {
     use super::*;
     use crate::ActivityIndicator;
-    use gpui::{Modifiers, TestAppContext};
+    use gpui::TestAppContext;
     use project::{FakeFs, Project};
     use settings::SettingsStore;
     use std::time::Duration;
     use workspace::MultiWorkspace;
 
     #[gpui::test]
-    async fn syntax_index_log_opens_from_status_and_keeps_results_after_completion(
-        cx: &mut TestAppContext,
-    ) {
+    async fn syntax_index_does_not_report_progress_for_successful_work(cx: &mut TestAppContext) {
         cx.update(|cx| {
             let settings = SettingsStore::test(cx);
             cx.set_global(settings);
@@ -228,60 +218,23 @@ mod tests {
         cx.update(|window, cx| window.draw(cx).clear(cx));
         assert!(
             lsp_store
-                .read_with(cx, |store, _| store.syntax_index_progress())
-                .is_some()
+                .read_with(cx, |store, _| store.syntax_index_status())
+                .is_none()
         );
-        let trigger = cx.debug_bounds("activity-indicator").expect("index status");
-        cx.simulate_click(trigger.center(), Modifiers::none());
+        assert!(
+            workspace
+                .read_with(cx, |workspace, cx| workspace.panel::<IndexOutput>(cx))
+                .is_none()
+        );
+        drop(guard);
+        cx.run_until_parked();
+        cx.update(|window, cx| window.dispatch_action(Box::new(ShowIndexLog), cx));
         cx.run_until_parked();
         let panel = workspace
             .read_with(cx, |workspace, cx| workspace.panel::<IndexOutput>(cx))
-            .expect("clicking the progress opens the index log");
+            .unwrap();
         let view = panel.read_with(cx, |panel, _| panel.view.clone());
         let buffer = view.read_with(cx, |view, _| view.buffer().clone());
-        assert!(
-            buffer
-                .read_with(cx, |buffer, _| buffer.text())
-                .contains("indexing started")
-        );
-        workspace.update_in(cx, |workspace, window, cx| {
-            workspace.close_panel::<IndexOutput>(window, cx);
-            workspace
-                .active_pane()
-                .read(cx)
-                .focus_handle(cx)
-                .focus(window, cx);
-        });
-
-        drop(guard);
-        cx.run_until_parked();
-        assert_eq!(
-            lsp_store.read_with(cx, |store, _| store.syntax_index_progress()),
-            None
-        );
-        cx.update(|window, cx| {
-            window.draw(cx).clear(cx);
-            window.dispatch_action(Box::new(ShowIndexLog), cx);
-        });
-        cx.run_until_parked();
-        assert_eq!(
-            workspace.read_with(cx, |workspace, cx| workspace.panel::<IndexOutput>(cx)),
-            Some(panel)
-        );
-        assert!(
-            buffer
-                .read_with(cx, |buffer, _| buffer.text())
-                .contains("0 indexed, 1 skipped")
-        );
-        cx.update(|window, cx| window.draw(cx).clear(cx));
-        let clear = cx.debug_bounds("ICON-Trash").expect("clear output");
-        cx.simulate_click(clear.center(), Modifiers::none());
-        cx.run_until_parked();
         assert!(buffer.read_with(cx, |buffer, _| buffer.text()).is_empty());
-        assert!(
-            lsp_store
-                .read_with(cx, |store, _| store.syntax_index_status())
-                .is_some()
-        );
     }
 }

@@ -79,7 +79,8 @@ async fn incremental_refresh_finds_header_after_missed_file_events(cx: &mut Test
     let disk = refresh(cx).await.unwrap();
     assert!(
         disk.entries
-            .keys()
+            .iter()
+            .map(|(p, _)| p)
             .any(|file| file.path.as_unix_str() == "texture.hpp")
     );
     assert!(
@@ -103,7 +104,8 @@ async fn incremental_refresh_finds_header_after_missed_file_events(cx: &mut Test
             .await
             .unwrap()
             .entries
-            .keys()
+            .iter()
+            .map(|(p, _)| p)
             .any(|file| file.path.as_unix_str() == "texture.hpp")
     );
 }
@@ -222,7 +224,7 @@ async fn syntax_index_finishes_disk_scan_after_queries_are_cancelled(cx: &mut Te
     let first = first.unwrap();
     let second = second.unwrap();
     assert!(Arc::ptr_eq(&first, &second));
-    assert_eq!(first.files.len(), 2);
+    assert_eq!(first.disk.entries.iter().count(), 2);
     drop((first, second));
 
     let (build_lock, previous) = project.read_with(cx, |project, cx| {
@@ -247,7 +249,10 @@ async fn syntax_index_finishes_disk_scan_after_queries_are_cancelled(cx: &mut Te
         let current = jobs.disk.as_ref().unwrap();
         assert!(!Arc::ptr_eq(current, &previous));
         assert_eq!(current.generation.worktree, jobs.generation);
-        assert_eq!(current.entries.len(), previous.entries.len());
+        assert_eq!(
+            current.entries.iter().count(),
+            previous.entries.iter().count()
+        );
         assert!(
             jobs.pending
                 .values()
@@ -292,19 +297,32 @@ async fn syntax_index_reconciles_updates_without_replacing_active_build(cx: &mut
             project.lsp_store.update(cx, |store, cx| {
                 let query =
                     store.prepare_symbol_index(&buffer, project_path(&buffer, cx), None, cx);
-                (query, *store.symbol_index.progress_build.lock())
+                (
+                    query,
+                    store
+                        .symbol_index
+                        .disk_build
+                        .lock()
+                        .as_ref()
+                        .map(|build| build.obsolete.clone()),
+                )
             })
         }));
         cx.run_until_parked();
     }
-    assert!(queries.windows(2).all(|pair| pair[0].1 == pair[1].1));
+    assert!(
+        queries
+            .windows(2)
+            .all(|pair| Arc::ptr_eq(pair[0].1.as_ref().unwrap(), pair[1].1.as_ref().unwrap()))
+    );
     drop(guard);
     for (query, _) in queries {
         let index = query.await.unwrap();
         let paths: Vec<_> = index
             .disk
             .entries
-            .keys()
+            .iter()
+            .map(|(p, _)| p)
             .map(|path| path.path.as_unix_str())
             .collect();
         assert!(paths.contains(&"new.cpp"));
@@ -317,8 +335,8 @@ async fn syntax_index_reconciles_updates_without_replacing_active_build(cx: &mut
             .find(|(path, _)| path.path.as_unix_str() == "new.cpp")
             .unwrap();
         assert_eq!(
-            entry.document.as_ref().unwrap().text().unwrap().as_ref(),
-            "void latest() {}"
+            entry.digest.as_slice(),
+            Sha256::digest(b"void latest() {}").as_slice()
         );
         project.read_with(cx, |project, cx| {
             let jobs = project.lsp_store.read(cx).symbol_index.jobs.lock();
@@ -349,14 +367,11 @@ async fn syntax_index_checks_content_after_rescan_with_unchanged_stamp(cx: &mut 
         .unwrap();
     fs.simulate_watcher_overflow("/symbols");
     let warm = scheduled_prebuild(&project, cx).await.unwrap();
-    let current = &warm.entries[path];
+    let current = warm.entries.get(path).unwrap();
+    assert_ne!(current.digest, entry.digest);
     assert_eq!(
-        (current.modified, current.inode, current.size),
-        (entry.modified, entry.inode, entry.size)
-    );
-    assert_eq!(
-        current.document.as_ref().unwrap().text().unwrap().as_ref(),
-        updated
+        current.digest.as_slice(),
+        Sha256::digest(updated.as_bytes()).as_slice()
     );
 }
 
@@ -573,18 +588,8 @@ async fn syntax_index_reuses_disk_documents_and_refreshes_changed_files(cx: &mut
     let lsp_store = project.read_with(cx, |project, _| project.lsp_store());
     let cursor = lsp_store.read_with(cx, |store, _| {
         let (range, _, lines) = store.syntax_index_log_since(0);
-        assert!(lines.iter().any(|line| line == "Indexed symbols/main.cpp"));
-        assert!(
-            lines
-                .iter()
-                .any(|line| line == "Indexed symbols/widget.hpp")
-        );
-        assert!(
-            lines
-                .iter()
-                .any(|line| line.contains("0 disk reused, 0 memory reused, 2 indexed"))
-        );
-        assert_eq!(store.syntax_index_progress(), None);
+        assert!(lines.is_empty());
+        assert_eq!(store.syntax_index_status(), None);
         range.end
     });
     cx.update(|cx| {
@@ -607,17 +612,8 @@ async fn syntax_index_reuses_disk_documents_and_refreshes_changed_files(cx: &mut
     cx.run_until_parked();
     lsp_store.read_with(cx, |store, _| {
         let (_, _, lines) = store.syntax_index_log_since(cursor);
-        assert!(!lines.iter().any(|line| line == "Indexed symbols/main.cpp"));
-        assert!(
-            lines
-                .iter()
-                .any(|line| line == "Indexed symbols/widget.hpp")
-        );
-        assert!(
-            lines
-                .iter()
-                .any(|line| line.contains("0 disk reused, 1 memory reused, 1 indexed"))
-        );
+        assert!(lines.is_empty());
+        assert_eq!(next.source_reads, 1);
     });
     assert!(!Arc::ptr_eq(&first, &next));
     let before = first
@@ -626,10 +622,7 @@ async fn syntax_index_reuses_disk_documents_and_refreshes_changed_files(cx: &mut
         .find(|(path, _)| path.path.as_unix_str() == "main.cpp")
         .unwrap();
     let after = next.entries.get(before.0).unwrap();
-    assert!(Arc::ptr_eq(
-        &before.1.document.as_ref().unwrap().source,
-        &after.document.as_ref().unwrap().source
-    ));
+    assert_eq!(before.1.digest, after.digest);
     cx.update(|cx| {
         SettingsStore::update_global(cx, |store, cx| {
             store
@@ -751,112 +744,96 @@ async fn syntax_index_dropping_remote_query_sends_cancel(
 }
 
 #[gpui::test]
-async fn syntax_index_retries_files_after_a_failed_read(cx: &mut TestAppContext) {
+async fn syntax_index_reconciles_deleted_and_recreated_modeline_files(cx: &mut TestAppContext) {
     let (fs, project, _) = setup(cx).await;
     let header = std::path::Path::new("/symbols/marked.data");
     let source = b"// -*- mode: C++; -*-\nstruct Marked {};";
     fs.insert_file(header, source.to_vec()).await;
     cx.run_until_parked();
-    let (languages, worktrees) = project.read_with(cx, |project, cx| {
-        let worktrees: Vec<_> = project
-            .worktree_store()
-            .read(cx)
-            .worktrees()
-            .map(|worktree| {
-                let worktree = worktree.read(cx);
-                (worktree.snapshot(), worktree.full_path(RelPath::empty()))
-            })
-            .collect();
-        (project.languages().clone(), worktrees)
-    });
-    let generation = DiskGeneration {
-        worktree: 0,
-        settings: 0,
-        languages: languages.language_configuration_version(),
-    };
-    let worktree_ids: Vec<_> = worktrees
-        .iter()
-        .map(|(worktree, _)| worktree.id())
-        .collect();
-    let settings = cx.update(|cx| DiskLanguageSettings::new(cx, &worktree_ids));
-    let mut disk = build_disk_index(
-        fs.as_ref(),
-        &languages,
-        &settings,
-        &worktrees,
-        None,
-        generation,
-        None,
-        &mut IndexProgress::new(async_channel::unbounded().0),
-        &AtomicBool::new(false),
-        &HashSet::default(),
-        &HashMap::default(),
-    )
-    .await
-    .unwrap();
-    let path = ProjectPath {
-        worktree_id: worktree_ids[0],
-        path: rel_path("marked.data").into(),
-    };
-    let entry = disk.entries.get_mut(&path).unwrap();
-    assert_eq!(entry.document.as_ref().unwrap().kind, SymbolLanguage::Cpp);
-    entry.modified = None;
-    fs::Fs::remove_file(fs.as_ref(), header, fs::RemoveOptions::default())
+    let disk = scheduled_prebuild(&project, cx).await.unwrap();
+    assert!(
+        disk.entries
+            .iter()
+            .map(|(p, _)| p)
+            .any(|p| p.path.as_unix_str() == "marked.data")
+    );
+    fs::Fs::remove_file(fs.as_ref(), header, Default::default())
         .await
         .unwrap();
-
-    let (progress_tx, progress_rx) = async_channel::unbounded();
-    for _ in 0..2 {
-        disk = build_disk_index(
-            fs.as_ref(),
-            &languages,
-            &settings,
-            &worktrees,
-            Some(&disk),
-            generation,
-            None,
-            &mut IndexProgress::new(progress_tx.clone()),
-            &AtomicBool::new(false),
-            &HashSet::default(),
-            &HashMap::default(),
-        )
-        .await
-        .unwrap();
-        assert!(disk.retry_after.is_some());
-        assert_eq!(disk.failed_files.get(&path), Some(&SymbolLanguage::Cpp));
-        assert!(!disk.entries.contains_key(&path));
-    }
-
+    let deleted = scheduled_prebuild(&project, cx).await.unwrap();
+    assert!(
+        !deleted
+            .entries
+            .iter()
+            .map(|(p, _)| p)
+            .any(|p| p.path.as_unix_str() == "marked.data")
+    );
     fs.insert_file(header, source.to_vec()).await;
-    let recovered = build_disk_index(
-        fs.as_ref(),
-        &languages,
-        &settings,
-        &worktrees,
-        Some(&disk),
-        generation,
-        None,
-        &mut IndexProgress::new(progress_tx.clone()),
-        &AtomicBool::new(false),
-        &HashSet::default(),
-        &HashMap::default(),
-    )
-    .await
-    .unwrap();
-    assert!(recovered.retry_after.is_none());
-    assert!(recovered.failed_files.is_empty());
-    assert!(recovered.entries.get(&path).unwrap().document.is_some());
-    let logs: Vec<_> = std::iter::from_fn(|| progress_rx.try_recv().ok())
-        .flat_map(|update| update.log_lines)
-        .collect();
+    let recovered = scheduled_prebuild(&project, cx).await.unwrap();
     assert!(
-        logs.iter()
-            .any(|line| line.starts_with("Failed symbols/marked.data:"))
+        recovered
+            .entries
+            .iter()
+            .map(|(p, _)| p)
+            .any(|p| p.path.as_unix_str() == "marked.data")
     );
-    assert!(
-        logs.iter()
-            .any(|line| line == "Indexed symbols/marked.data")
-    );
+}
+
+#[gpui::test]
+async fn failed_full_refresh_reports_the_error_and_recovers(cx: &mut TestAppContext) {
+    let (fs, project, buffer) = setup(cx).await;
+    let dir = std::path::Path::new("/symbols/transient");
+    fs.insert_tree(dir, json!({"target.hpp": "struct Previous {};"}))
+        .await;
+    let previous = scheduled_prebuild(&project, cx).await.unwrap();
+    let id = project.read_with(cx, |_, cx| project_path(&buffer, cx).unwrap().worktree_id);
+    let target = ProjectPath {
+        worktree_id: id,
+        path: rel_path("transient/target.hpp").into(),
+    };
+    let revision = previous.entries.get(&target).unwrap().digest;
+    let refresh = |cx: &mut TestAppContext| {
+        project.update(cx, |project, cx| {
+            project
+                .lsp_store
+                .update(cx, |store, cx| store.refresh_symbol_worktree(id, true, cx))
+        });
+        scheduled_prebuild(&project, cx)
+    };
+
+    fs.pause_events();
+    fs.before_read_dir(dir, {
+        let fs = fs.clone();
+        async move {
+            fs::Fs::remove_dir(
+                fs.as_ref(),
+                dir,
+                fs::RemoveOptions {
+                    recursive: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        }
+        .boxed()
+    });
+    let failed = refresh(cx).await.unwrap();
+    assert!(failed.warning.is_some());
+    assert_eq!(failed.entries.get(&target).unwrap().digest, revision);
+    project.read_with(cx, |project, cx| {
+        assert!(project.lsp_store.read(cx).syntax_index_status().is_some())
+    });
+    fs.insert_tree(dir, json!({"target.hpp":"struct Recovered {};"}))
+        .await;
+    fs.clear_buffered_events();
+    fs.unpause_events_and_flush();
+    let recovered = refresh(cx).await.unwrap();
+    assert!(recovered.warning.is_none());
+    assert_ne!(recovered.entries.get(&target).unwrap().digest, revision);
+    project.read_with(cx, |project, cx| {
+        assert!(project.lsp_store.read(cx).syntax_index_status().is_none())
+    });
 }
 
 #[gpui::test]
@@ -877,35 +854,19 @@ async fn syntax_index_keeps_clean_overlays_and_avoids_navigation_from_an_incompl
         })
         .await
         .unwrap();
-    let header_document = prepared
-        .files
-        .iter()
-        .find(|file| {
-            file.path
-                .as_ref()
-                .is_some_and(|path| path.path.as_unix_str() == "widget.hpp")
-        })
-        .unwrap();
+    let header_path = project.read_with(cx, |_, cx| project_path(&header, cx).unwrap());
     store.read_with(cx, |store, _| {
         let mut jobs = store.symbol_index.jobs.lock();
         let disk = jobs.disk.as_ref().unwrap();
-        let cached = disk
-            .entries
-            .get(header_document.path.as_ref().unwrap())
-            .unwrap();
-        assert!(Arc::ptr_eq(
-            &cached.document.as_ref().unwrap().source,
-            &header_document.document.source
-        ));
         jobs.disk = Some(Arc::new(DiskIndex {
+            incomplete: false,
+            warning: None,
+            watches: Default::default(),
             bellevue: None,
             generation: disk.generation,
             entries: disk.entries.clone(),
-            archives: HashMap::default(),
             retry_after: None,
-            failed_files: [(header_document.path.clone().unwrap(), SymbolLanguage::Cpp)]
-                .into_iter()
-                .collect(),
+            failed_files: [(header_path, SymbolLanguage::Cpp)].into_iter().collect(),
             failed_grammars: HashSet::default(),
             source_reads: 0,
             build_thread: disk.build_thread,
@@ -1073,7 +1034,6 @@ async fn syntax_index_finds_symbols_past_two_mib_in_deferred_directories(cx: &mu
         );
     });
 
-    let watch_calls = fs.watch_calls();
     assert_eq!(
         fs.watched_paths()
             .iter()
@@ -1084,10 +1044,10 @@ async fn syntax_index_finds_symbols_past_two_mib_in_deferred_directories(cx: &mu
     let cold = scheduled_prebuild(&project, cx).await.unwrap();
     assert!(
         cold.entries
-            .keys()
+            .iter()
+            .map(|(p, _)| p)
             .any(|path| { path.path.as_ref() == rel_path("deep/generated/widget.hpp") })
     );
-    assert_eq!(fs.watch_calls(), watch_calls);
     assert_eq!(
         fs.watched_paths()
             .iter()
@@ -1096,6 +1056,38 @@ async fn syntax_index_finds_symbols_past_two_mib_in_deferred_directories(cx: &mu
         1
     );
 
+    let added = "/symbols/deep/generated/added.hpp";
+    fs.insert_file(added, b"struct Added {};".to_vec()).await;
+    let updated = scheduled_prebuild(&project, cx).await.unwrap();
+    assert!(
+        updated
+            .entries
+            .iter()
+            .any(|(p, _)| p.path.as_unix_str() == "deep/generated/added.hpp")
+    );
+    assert_eq!(updated.source_reads, 1);
+    fs.insert_file("/symbols/deep/generated/.gitignore", b"added.hpp".to_vec())
+        .await;
+    let filtered = scheduled_prebuild(&project, cx).await.unwrap();
+    assert!(
+        !filtered
+            .entries
+            .iter()
+            .any(|(p, _)| p.path.as_unix_str() == "deep/generated/added.hpp")
+    );
+    project.read_with(cx, |project, cx| {
+        let trees = project.worktree_store().read(cx);
+        assert!(
+            trees
+                .worktrees()
+                .next()
+                .unwrap()
+                .read(cx)
+                .entry_for_path(rel_path("deep/generated/added.hpp"))
+                .is_none()
+        );
+    });
+
     let rescanned_deep_directory = Arc::new(AtomicBool::new(false));
     fs.before_read_dir("/symbols/deep/generated", {
         let rescanned_deep_directory = rescanned_deep_directory.clone();
@@ -1103,11 +1095,12 @@ async fn syntax_index_finds_symbols_past_two_mib_in_deferred_directories(cx: &mu
     });
     fs.simulate_watcher_overflow("/symbols");
     let refreshed = scheduled_prebuild(&project, cx).await.unwrap();
-    assert!(!rescanned_deep_directory.load(Ordering::Relaxed));
+    assert!(rescanned_deep_directory.load(Ordering::Relaxed));
     assert!(
         refreshed
             .entries
-            .keys()
+            .iter()
+            .map(|(p, _)| p)
             .any(|path| { path.path.as_ref() == rel_path("deep/generated/widget.hpp") })
     );
 
@@ -1141,59 +1134,6 @@ void run() {{ unsaved_symbol(); }}"
         .unwrap();
     assert_eq!(links.len(), 1);
     assert_eq!(links[0].target.buffer, buffer);
-}
-
-#[test]
-fn syntax_index_archives_more_than_sixty_four_mib_and_repairs_corruption() {
-    let project = tempfile::tempdir().unwrap();
-    let archive = ArchiveDirectory::open(project.path()).unwrap();
-    let guard = archive.lock().unwrap();
-    archive.reuse_or_collect(None).unwrap();
-    let mut manifest = Manifest::new("test".to_owned());
-    let padding = " ".repeat(2 * 1024 * 1024 + 1);
-    let mut path = String::new();
-    for index in 0..33 {
-        path = format!("deep/nested/source_{index}.cpp");
-        let source = format!("{padding}void archived_{index}() {{}}");
-        let record = archive.store_source(SymbolLanguage::Cpp, &source).unwrap();
-        manifest.files.insert(
-            path.clone(),
-            FileRecord {
-                stamp: FileStamp::from_metadata(
-                    fs::MTime::from_seconds_and_nanos(1, 0),
-                    source.len() as u64,
-                    index,
-                )
-                .unwrap(),
-                document: Some(record),
-            },
-        );
-    }
-    archive.store_manifest(manifest).unwrap();
-    drop((guard, archive));
-
-    let archive = ArchiveDirectory::open(project.path()).unwrap();
-    let _guard = archive.lock().unwrap();
-    let manifest = archive.manifest().unwrap();
-    archive.reuse_or_collect(Some(&manifest)).unwrap();
-    assert_eq!(manifest.files.len(), 33);
-    let record = manifest.files[&path].document.as_ref().unwrap();
-    let loaded = archive.source_text(&record.text_digest).unwrap();
-    assert!(loaded.ends_with("void archived_32() {}"));
-    assert!(project.path().join(".tree-sitter/.gitignore").is_file());
-
-    archive.corrupt_for_test(record).unwrap();
-    assert!(archive.source_text(&record.text_digest).is_err());
-    assert!(archive.needs_repair());
-    assert!(!archive.contains_document(record));
-    archive.store_source(SymbolLanguage::Cpp, &loaded).unwrap();
-    let manifest = archive.store_manifest(manifest.clone()).unwrap();
-    assert!(
-        archive
-            .source_text(&manifest.files[&path].document.as_ref().unwrap().text_digest)
-            .is_ok()
-    );
-    assert!(!archive.needs_repair());
 }
 
 fn scheduled_prebuild(project: &Entity<Project>, cx: &mut TestAppContext) -> Shared<DiskTask> {
@@ -1230,11 +1170,10 @@ async fn syntax_index_root_toggle_cancels_prebuild_and_resumes(cx: &mut TestAppC
     let build_lock = store.read_with(cx, |store, _| store.syntax_index_build_lock_for_test());
     let guard = build_lock.lock().await;
     let pending = scheduled_prebuild(&project, cx);
-    assert!(store.read_with(cx, |store, _| store.syntax_index_progress().is_some()));
+    assert!(store.read_with(cx, |store, _| store.syntax_index_status().is_none()));
 
     set_tree_sitter(&project, false, cx);
-    assert!(store.read_with(cx, |store, _| store.syntax_index_progress().is_none()));
-    assert!(store.read_with(cx, |store, _| store.symbol_index.scans.lock().is_empty()));
+    assert!(store.read_with(cx, |store, _| store.syntax_index_status().is_none()));
     assert!(!project.read_with(cx, |project, cx| {
         project.supports_syntax_symbols(&buffer, cx)
     }));
@@ -1360,16 +1299,12 @@ async fn syntax_index_uses_only_explicitly_enabled_roots(cx: &mut TestAppContext
     let parent_id = project.read_with(cx, |_, cx| {
         project_path(&parent_buffer, cx).unwrap().worktree_id
     });
-    assert!(prepared.files.iter().all(|file| {
-        file.path
-            .as_ref()
-            .is_none_or(|path| path.worktree_id == parent_id)
-    }));
     assert!(
         prepared
             .disk
             .entries
-            .keys()
+            .iter()
+            .map(|(p, _)| p)
             .all(|path| path.worktree_id == parent_id)
     );
     drop(prepared);
@@ -1381,7 +1316,7 @@ async fn syntax_index_uses_only_explicitly_enabled_roots(cx: &mut TestAppContext
 }
 
 #[gpui::test]
-async fn syntax_index_bvss_queries_reuse_and_repair_archived_sources(cx: &mut TestAppContext) {
+async fn syntax_index_bvss_queries_without_source_archive(cx: &mut TestAppContext) {
     cx.executor().allow_parking();
     cx.update(|cx| {
         let settings = SettingsStore::test(cx);
@@ -1408,14 +1343,7 @@ async fn syntax_index_bvss_queries_reuse_and_repair_archived_sources(cx: &mut Te
     assert!(!root.join(".tree-sitter").exists());
     set_tree_sitter(&project, true, cx);
     project.read_with(cx, |project, _| project.languages().add(cpp_language()));
-    let archive = ArchiveDirectory::open(&root).unwrap();
-    let writer = archive.lock().unwrap();
-    let mut prebuild = scheduled_prebuild(&project, cx);
-    assert!(futures::poll!(&mut prebuild).is_pending());
-    assert!(cx.spawn(|_| async { true }).await);
-    drop(writer);
-    drop(archive);
-    let cold = prebuild.await.unwrap();
+    let cold = scheduled_prebuild(&project, cx).await.unwrap();
     assert!(cold.source_reads >= 35);
     assert_ne!(cold.build_thread, std::thread::current().id());
     let buffer = project
@@ -1439,164 +1367,13 @@ async fn syntax_index_bvss_queries_reuse_and_repair_archived_sources(cx: &mut Te
         .unwrap()
         .unwrap();
     assert_eq!(references.len(), 2);
-    assert!(
-        root.join(".tree-sitter/zed-symbols/manifest.rkyv")
-            .is_file()
-    );
     let miss = source.find("i();").unwrap();
     let result = project
         .update(cx, |project, cx| project.definitions(&buffer, miss, cx))
         .await
         .unwrap();
     assert!(result.is_none_or(|targets| targets.is_empty()));
-    let cold_reads_for_refresh = cold.source_reads;
-    drop((definitions, references, buffer, project, cold));
-    cx.run_until_parked();
-
-    let reopened = Project::test(fs::RealFs::new(cx.executor()), [root.as_path()], cx).await;
-    reopened.read_with(cx, |project, _| project.languages().add(cpp_language()));
-    cx.executor().advance_clock(Duration::from_millis(250));
-    cx.run_until_parked();
-    reopened.read_with(cx, |project, cx| {
-        let store = project.lsp_store.read(cx);
-        assert!(store.symbol_index.disk_build.lock().is_none());
-        assert!(store.symbol_index.scans.lock().is_empty());
-    });
-
-    set_tree_sitter(&reopened, true, cx);
-    let warm = scheduled_prebuild(&reopened, cx).await.unwrap();
-    assert_eq!(warm.source_reads, 0);
-    assert!(!warm.archives.is_empty());
-    cx.run_until_parked();
-    reopened.read_with(cx, |project, cx| {
-        let store = project.lsp_store.read(cx);
-        let (_, truncated, lines) = store.syntax_index_log_since(0);
-        assert!(!truncated);
-        assert!(!lines.iter().any(|line| line.starts_with("Indexed ")));
-        assert!(
-            lines
-                .iter()
-                .any(|line| line.contains("35 disk reused, 0 memory reused, 0 indexed"))
-        );
-        assert_eq!(store.syntax_index_progress(), None);
-    });
-
-    let refresh = |full, cx: &mut TestAppContext| {
-        reopened.update(cx, |project, cx| {
-            let id = project.visible_worktrees(cx).next().unwrap().read(cx).id();
-            project
-                .lsp_store()
-                .update(cx, |store, cx| store.refresh_symbol_worktree(id, full, cx));
-        });
-        scheduled_prebuild(&reopened, cx)
-    };
-    std::fs::write(root.join("new.hpp"), "struct NewlyAdded {};").unwrap();
-    let incremental = refresh(false, cx).await.unwrap();
-    assert!(
-        incremental
-            .entries
-            .keys()
-            .any(|path| path.path.as_unix_str() == "new.hpp")
-    );
-    assert!(incremental.source_reads < cold_reads_for_refresh);
-    let rebuilt = refresh(true, cx).await.unwrap();
-    assert!(rebuilt.source_reads >= cold_reads_for_refresh);
-    assert_eq!(rebuilt.entries.len(), incremental.entries.len());
-
-    drop((warm, incremental, rebuilt, reopened));
-    cx.run_until_parked();
-    let archive = ArchiveDirectory::open(&root).unwrap();
-    let guard = archive.lock().unwrap();
-    let mut manifest = archive.manifest().unwrap();
-    let record = manifest
-        .files
-        .get_mut("zz_target.cpp")
-        .unwrap()
-        .document
-        .as_mut()
-        .unwrap();
-    record.text_digest[0] ^= 1;
-    assert!(!archive.contains_document(record));
-    archive.store_manifest(manifest).unwrap();
-    drop((guard, archive));
-
-    let repaired = Project::test(fs::RealFs::new(cx.executor()), [root.as_path()], cx).await;
-    repaired.read_with(cx, |project, _| project.languages().add(cpp_language()));
-    set_tree_sitter(&repaired, true, cx);
-    let recovered = scheduled_prebuild(&repaired, cx).await.unwrap();
-    assert_eq!(recovered.source_reads, 1);
-    let archive = ArchiveDirectory::open(&root).unwrap();
-    let manifest = archive.manifest().unwrap();
-    assert!(archive.contains_document(manifest.files["zz_target.cpp"].document.as_ref().unwrap()));
-    // A damaged spelling can still be structurally valid UTF-8 in a valid rkyv record.
-    let manifest_path = root.join(".tree-sitter/zed-symbols/manifest.rkyv");
-    let mut bytes = std::fs::read(&manifest_path).unwrap();
-    let word = b"zz_target.cpp";
-    let at = bytes.windows(word.len()).position(|s| s == word).unwrap();
-    bytes[at] ^= 1;
-    std::fs::write(manifest_path, bytes).unwrap();
-    assert!(archive.manifest().is_err());
-}
-
-#[test]
-fn syntax_index_keeps_previous_generations_readable_while_in_use() {
-    let project = tempfile::tempdir().unwrap();
-    let original = ArchiveDirectory::open(project.path()).unwrap();
-    let writer = original.lock().unwrap();
-    original.reuse_or_collect(None).unwrap();
-    let mut manifest = Manifest::new("test".to_owned());
-    let record = original
-        .store_source(SymbolLanguage::Cpp, "void original_symbol() {}")
-        .unwrap();
-    let stamp = FileStamp::from_metadata(fs::MTime::from_seconds_and_nanos(1, 0), 1, 1).unwrap();
-    manifest.files.insert(
-        "first.cpp".to_owned(),
-        FileRecord {
-            stamp,
-            document: Some(record.clone()),
-        },
-    );
-    let first = original.store_manifest(manifest).unwrap();
-    drop(writer);
-
-    let updated = ArchiveDirectory::open(project.path()).unwrap();
-    let writer = updated.lock().unwrap();
-    updated.reuse_or_collect(Some(&first)).unwrap();
-    let second = updated
-        .store_manifest(Manifest::new("test".to_owned()))
-        .unwrap();
-    drop(writer);
-    assert!(second.files.is_empty());
-    assert!(first.files.contains_key("first.cpp"));
-    assert!(original.source_text(&record.text_digest).is_ok());
-    drop((updated, original));
-
-    let reloaded = ArchiveDirectory::open(project.path()).unwrap();
-    let _writer = reloaded.lock().unwrap();
-    let manifest = reloaded.manifest().unwrap();
-    reloaded.reuse_or_collect(Some(&manifest)).unwrap();
-    assert!(!reloaded.contains_document(&record));
-}
-
-#[test]
-fn syntax_index_falls_back_when_project_storage_is_unavailable() {
-    let project = tempfile::tempdir().unwrap();
-    std::fs::write(project.path().join(".tree-sitter"), "existing file").unwrap();
-    let archive = ArchiveDirectory::open(project.path()).unwrap();
-    let path = archive.path_for_test().to_owned();
-    assert!(path.starts_with(paths::temp_dir()));
-    let writer = archive.lock().unwrap();
-    archive.reuse_or_collect(None).unwrap();
-    archive
-        .store_manifest(Manifest::new("test".to_owned()))
-        .unwrap();
-    assert!(path.join("manifest.rkyv").is_file());
-    drop((writer, archive));
-    std::fs::remove_dir_all(path).unwrap();
-    assert_eq!(
-        std::fs::read_to_string(project.path().join(".tree-sitter")).unwrap(),
-        "existing file"
-    );
+    assert!(!root.join(".tree-sitter").exists());
 }
 
 #[gpui::test]
@@ -1624,13 +1401,15 @@ async fn syntax_index_bvss_keeps_unsaved_header_in_query_view(cx: &mut TestAppCo
     let query = prepared.bellevue.as_ref().expect("BVSS query available");
     let caret = u32::try_from(prepared.source_snapshot.offset_to_offset_utf16(offset).0).unwrap();
     let targets = query
-        .targets(&prepared, caret, true, &bvss::CancelHandle::new())
+        .targets(caret, true, &bvss::CancelHandle::new())
         .unwrap();
     assert_eq!(targets.len(), 1);
-    assert_eq!(&targets[0].2[targets[0].1.clone()], "edit_only");
-    let refs = query.references(&prepared, caret).unwrap();
-    assert!(refs.iter().any(|(doc, ranges, _)| *doc == prepared.source
-        && ranges.contains(&(offset..offset + "edit_only".len()))));
+    assert_eq!(targets[0].3, "edit_only".len() as u32);
+    let refs = query.references(caret).unwrap();
+    assert!(refs.iter().any(
+        |(doc, _, ranges)| Some(doc) == prepared.source_path.as_ref()
+            && ranges.contains(&(caret, "edit_only".len() as u32))
+    ));
     let candidates = query.completions(&prepared.source_snapshot, caret + 4);
     assert!(candidates.iter().any(|item| {
         item.new_text == "edit_only"

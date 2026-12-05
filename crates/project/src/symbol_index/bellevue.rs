@@ -1,4 +1,4 @@
-use super::{DiskIndexEntry, IndexedFile, ProjectIndex, ProjectPath};
+use super::{DiskIndexEntry, IndexedFile, ProjectPath};
 use anyhow::{Context as _, Result};
 use collections::{HashMap, HashSet};
 use parking_lot::Mutex;
@@ -10,12 +10,10 @@ use std::{
         atomic::{AtomicBool, Ordering},
     },
 };
+use sum_tree::TreeMap;
 use text::{OffsetUtf16, Rope};
-use util::ResultExt as _;
 
-#[derive(
-    Clone, Copy, Debug, PartialEq, Eq, Hash, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize,
-)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(super) enum SymbolLanguage {
     Cpp,
     JavaScript,
@@ -53,6 +51,10 @@ impl SymbolLanguage {
     }
 }
 
+pub(super) fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
 type Roots = HashMap<worktree::WorktreeId, PathBuf>;
 
 fn absolute(roots: &Roots, path: &ProjectPath) -> Option<String> {
@@ -71,11 +73,14 @@ struct Writer {
     generation: Option<Arc<()>>,
 }
 
-pub(super) struct Generation {
+pub(super) struct Generation([FamilyIndex; 2]);
+
+struct FamilyIndex {
     writer: Arc<Mutex<Writer>>,
     generation: Arc<()>,
     roots: Roots,
-    shadowed: HashSet<ProjectPath>,
+    owners: TreeMap<String, (ProjectPath, String)>,
+    shadowed: Vec<IndexedFile>,
 }
 
 fn open_database(path: &Path) -> Result<bvss::DiskIndex> {
@@ -83,12 +88,33 @@ fn open_database(path: &Path) -> Result<bvss::DiskIndex> {
     bvss::DiskIndex::open(path).map_err(|error| anyhow::anyhow!("Opening {path}: {error:?}"))
 }
 
+async fn disk_text(
+    fs: &dyn fs::Fs,
+    sources: &HashMap<(PathBuf, [u8; 32]), Arc<str>>,
+    key: &str,
+    entry: &DiskIndexEntry,
+) -> Result<Arc<str>> {
+    if let Some(text) = sources.get(&(PathBuf::from(key), entry.digest)) {
+        return Ok(text.clone());
+    }
+    let mut text = file_content::decode_text(fs.load_bytes(Path::new(key)).await?)?.text;
+    language::LineEnding::normalize(&mut text);
+    anyhow::ensure!(
+        Sha256::digest(text.as_bytes()).as_slice() == entry.digest,
+        "File changed while indexing {key}"
+    );
+    Ok(text.into())
+}
+
 impl Generation {
-    pub fn reconcile(
-        worktrees: &[(worktree::Snapshot, PathBuf)],
-        entries: &HashMap<ProjectPath, DiskIndexEntry>,
+    pub async fn reconcile(
+        worktrees: &[super::SymbolRoot],
+        entries: &TreeMap<ProjectPath, DiskIndexEntry>,
         previous: Option<&Self>,
-        in_memory: bool,
+        touched: Option<&HashSet<ProjectPath>>,
+        sources: &HashMap<(PathBuf, [u8; 32]), Arc<str>>,
+        fs: &dyn fs::Fs,
+        refresh: &HashMap<worktree::WorktreeId, bool>,
         obsolete: &AtomicBool,
     ) -> Result<Option<Self>> {
         if worktrees.is_empty() {
@@ -96,49 +122,181 @@ impl Generation {
         }
         let roots: Roots = worktrees
             .iter()
-            .map(|(tree, _)| (tree.id(), tree.abs_path().as_ref().to_owned()))
+            .map(|(tree, _, _)| (tree.id(), tree.abs_path().as_ref().to_owned()))
             .collect();
-        // Select a stable persisted row for each absolute path. Remember only
-        // aliases whose semantic input actually differs from that row.
-        let mut ordered: Vec<_> = entries.iter().collect();
-        ordered.sort_unstable_by(|(left, _), (right, _)| left.cmp(right));
-        let mut rows = HashMap::default();
-        let mut shadowed = HashSet::default();
-        for (path, entry) in ordered {
-            if obsolete.load(Ordering::Relaxed) {
-                anyhow::bail!("BVSS index build superseded");
-            }
-            let Some(file) = &entry.document else {
-                continue;
-            };
-            let grammar = file.kind.grammar();
-            let Some(key) = absolute(&roots, path) else {
-                continue;
-            };
-            let revision = format!("{grammar}:{}", super::archive::hex(&file.digest()));
-            if let Some((_, _, persisted)) = rows.get(&key) {
-                if &revision != persisted {
-                    shadowed.insert(path.clone());
+        let build = async |cpp: bool, previous: Option<&FamilyIndex>| -> Result<FamilyIndex> {
+            let touched = touched.filter(|_| {
+                previous.is_some_and(|p| {
+                    p.writer
+                        .lock()
+                        .generation
+                        .as_ref()
+                        .is_some_and(|g| Arc::ptr_eq(g, &p.generation))
+                })
+            });
+            let mut affected_keys = HashSet::default();
+            let mut prior_rows = HashMap::default();
+            let mut owners = previous
+                .filter(|_| touched.is_some())
+                .map(|p| p.owners.clone())
+                .unwrap_or_default();
+            let mut shadowed = Vec::new();
+            let mut ordered = Vec::new();
+            if let Some(touched) = touched {
+                for path in touched {
+                    let Some(key) = absolute(&roots, path) else {
+                        continue;
+                    };
+                    if !affected_keys.insert(key.clone()) {
+                        continue;
+                    }
+                    if let Some((_, revision)) = owners.remove(&key) {
+                        prior_rows.insert(key.clone(), revision);
+                    }
+                    for (id, root) in &roots {
+                        if let Ok(rel) = Path::new(&key).strip_prefix(root)
+                            && let Ok(rel) =
+                                util::rel_path::RelPath::new(rel, util::paths::PathStyle::local())
+                        {
+                            let alias = ProjectPath {
+                                worktree_id: *id,
+                                path: rel.into_arc(),
+                            };
+                            if let Some(entry) = entries.get(&alias) {
+                                ordered.push((alias, entry));
+                            }
+                        }
+                    }
+                }
+                if let Some(previous) = previous {
+                    shadowed.extend(
+                        previous
+                            .shadowed
+                            .iter()
+                            .filter(|file| {
+                                file.path
+                                    .as_ref()
+                                    .and_then(|p| absolute(&roots, p))
+                                    .is_some_and(|k| !affected_keys.contains(&k))
+                            })
+                            .cloned(),
+                    );
                 }
             } else {
-                rows.insert(key, (file, grammar, revision));
+                ordered.extend(entries.iter().map(|(path, entry)| (path.clone(), entry)));
             }
-        }
-        let update = |database: &mut bvss::DiskIndex| -> Result<()> {
-            let mut remaining: HashMap<_, _> = database
-                .entries()
-                .into_iter()
-                .map(|entry| (entry.path, entry.revision))
-                .collect();
+            ordered.sort_unstable_by(|(left, _), (right, _)| left.cmp(right));
+            let mut rows = HashMap::default();
+            for (path, entry) in ordered {
+                let file = entry;
+                if (file.kind == SymbolLanguage::Cpp) != cpp {
+                    continue;
+                }
+                let Some(key) = absolute(&roots, &path) else {
+                    continue;
+                };
+                let grammar = file.kind.grammar();
+                let revision = format!("{grammar}:{}", hex(&file.digest));
+                if let Some((_, _, persisted)) = rows.get(&key) {
+                    if &revision != persisted {
+                        shadowed.push(IndexedFile {
+                            path: Some(path.clone()),
+                            document: super::DiskDocument::source(
+                                file.kind,
+                                super::DeferredSource::Text(
+                                    disk_text(fs, sources, &key, file).await?,
+                                ),
+                            ),
+                            overlay: true,
+                        });
+                    }
+                } else {
+                    owners.insert(key.clone(), (path.clone(), revision.clone()));
+                    rows.insert(key, (file, grammar, revision));
+                }
+            }
+            let generation = Arc::new(());
+            let writer = if let Some(previous) = previous {
+                previous.writer.clone()
+            } else {
+                let mut lease = None;
+                let database = if fs.is_fake() {
+                    open_database(Path::new(":memory:"))?
+                } else {
+                    let root = worktrees
+                        .first()
+                        .context("Missing BVSS project root")?
+                        .0
+                        .abs_path();
+                    let key = Sha256::digest(root.as_os_str().as_encoded_bytes());
+                    let directory = paths::database_dir().join("bvss");
+                    let path = directory
+                        .join(format!("{key:x}-{}.sqlite", if cpp { "cpp" } else { "js" }));
+                    let cache = (|| -> Result<bvss::DiskIndex> {
+                        std::fs::create_dir_all(&directory)?;
+                        let lock = std::fs::File::options()
+                            .create(true)
+                            .truncate(false)
+                            .write(true)
+                            .open(path.with_extension("lock"))?;
+                        lock.try_lock()?;
+                        lease = Some(lock);
+                        let filename = path.to_str().context("Non-UTF-8 BVSS cache path")?;
+                        match bvss::DiskIndex::open(filename) {
+                            Ok(index) => Ok(index),
+                            Err(bvss::DiskIndexError::RebuildRequired) => {
+                                let replacement = tempfile::NamedTempFile::new_in(&directory)?;
+                                drop(open_database(replacement.path())?);
+                                replacement.persist(&path)?;
+                                open_database(&path)
+                            }
+                            Err(error) => anyhow::bail!("Opening BVSS database: {error:?}"),
+                        }
+                    })();
+                    match cache {
+                        Ok(database) => database,
+                        Err(error) => {
+                            log::warn!(
+                                "BVSS disk cache unavailable ({error:#}), indexing in memory"
+                            );
+                            open_database(Path::new(":memory:"))?
+                        }
+                    }
+                };
+                Arc::new(Mutex::new(Writer {
+                    database,
+                    generation: None,
+                    _lease: lease,
+                }))
+            };
+            writer.lock().generation = None;
+            let mut remaining: HashMap<_, _> = if touched.is_some() {
+                prior_rows
+            } else {
+                writer
+                    .lock()
+                    .database
+                    .entries()
+                    .into_iter()
+                    .map(|entry| (entry.path, entry.revision))
+                    .collect()
+            };
             for (key, &(file, grammar, ref revision)) in &rows {
                 if obsolete.load(Ordering::Relaxed) {
                     anyhow::bail!("BVSS index build superseded");
                 }
-                if remaining.remove(key).as_ref() == Some(revision) {
+                let unchanged = remaining.remove(key).as_ref() == Some(revision);
+                if unchanged
+                    && !owners
+                        .get(key)
+                        .is_some_and(|(p, _)| refresh.get(&p.worktree_id) == Some(&true))
+                {
                     continue;
                 }
-                let text = file.text()?;
-                database
+                let text = disk_text(fs, sources, key, file).await?;
+                writer
+                    .lock()
+                    .database
                     .update_disk(
                         key,
                         bvss::SourceFile {
@@ -150,89 +308,53 @@ impl Generation {
                     .map_err(|error| anyhow::anyhow!("Updating {key}: {error:?}"))?;
             }
             for key in remaining.keys() {
-                database
+                writer
+                    .lock()
+                    .database
                     .remove_disk(key)
                     .map_err(|error| anyhow::anyhow!("Removing {key}: {error:?}"))?;
             }
-            Ok(())
+            writer.lock().generation = Some(generation.clone());
+            Ok(FamilyIndex {
+                writer,
+                generation,
+                roots: roots.clone(),
+                owners,
+                shadowed,
+            })
         };
-        let generation = Arc::new(());
-        let writer = if let Some(previous) = previous {
-            let mut state = previous.writer.lock();
-            state.generation = None;
-            update(&mut state.database)?;
-            state.generation = Some(generation.clone());
-            previous.writer.clone()
-        } else {
-            let mut lease = None;
-            let mut database = if in_memory {
-                open_database(Path::new(":memory:"))?
-            } else {
-                let root = worktrees
-                    .first()
-                    .context("Missing BVSS project root")?
-                    .0
-                    .abs_path();
-                let key = Sha256::digest(root.as_os_str().as_encoded_bytes());
-                let directory = paths::database_dir().join("bvss");
-                let path = directory.join(format!("{key:x}.sqlite"));
-                let cache = (|| -> Result<bvss::DiskIndex> {
-                    std::fs::create_dir_all(&directory)?;
-                    let lock = std::fs::File::options()
-                        .create(true)
-                        .truncate(false)
-                        .write(true)
-                        .open(path.with_extension("lock"))?;
-                    lock.try_lock()?;
-                    lease = Some(lock);
-                    let filename = path.to_str().context("Non-UTF-8 BVSS cache path")?;
-                    match bvss::DiskIndex::open(filename) {
-                        Ok(index) => Ok(index),
-                        Err(bvss::DiskIndexError::RebuildRequired) => {
-                            let replacement = tempfile::NamedTempFile::new_in(&directory)?;
-                            let mut index = open_database(replacement.path())?;
-                            update(&mut index)?;
-                            drop(index);
-                            replacement.persist(&path)?;
-                            open_database(&path)
-                        }
-                        Err(error) => anyhow::bail!("Opening BVSS database: {error:?}"),
-                    }
-                })();
-                match cache {
-                    Ok(database) => database,
-                    Err(error) => {
-                        log::warn!("BVSS disk cache unavailable ({error:#}), indexing in memory");
-                        open_database(Path::new(":memory:"))?
-                    }
-                }
-            };
-            update(&mut database)?;
-            Arc::new(Mutex::new(Writer {
-                database,
-                generation: Some(generation.clone()),
-                _lease: lease,
-            }))
-        };
-        Ok(Some(Self {
-            writer,
-            generation,
-            roots,
-            shadowed,
-        }))
+        Ok(Some(Self([
+            build(true, previous.map(|p| &p.0[0])).await?,
+            build(false, previous.map(|p| &p.0[1])).await?,
+        ])))
     }
 
     pub fn overlay(&self, files: &[IndexedFile], kind: SymbolLanguage) -> Option<Query> {
+        self.0[usize::from(kind != SymbolLanguage::Cpp)].overlay(files, kind)
+    }
+}
+
+impl FamilyIndex {
+    fn overlay(&self, files: &[IndexedFile], kind: SymbolLanguage) -> Option<Query> {
         let state = self.writer.lock();
         if !Arc::ptr_eq(state.generation.as_ref()?, &self.generation) {
             return None;
         }
         let mut view = state.database.view();
         drop(state);
-        let mut paths: HashMap<String, usize> = HashMap::default();
+        let mut paths: HashMap<String, ProjectPath> = HashMap::default();
         let mut source = None;
         // Nested roots can assign different grammars to one filesystem path.
         // Select one owner before mutating the view and replay ambiguous rows.
+        let source_root = files.first()?.path.as_ref()?.worktree_id;
+        let files: Vec<_> = files
+            .iter()
+            .chain(self.shadowed.iter().filter(|row| {
+                row.path
+                    .as_ref()
+                    .is_some_and(|path| path.worktree_id == source_root)
+            }))
+            .collect();
         let mut owners: HashMap<String, usize> = HashMap::default();
         for (id, file) in files.iter().enumerate() {
             let key = absolute(&self.roots, file.path.as_ref()?)?;
@@ -263,25 +385,21 @@ impl Generation {
             if id == 0 {
                 source = Some(key.clone());
             }
-            if file.overlay
-                || file
-                    .path
-                    .as_ref()
-                    .is_some_and(|path| self.shadowed.contains(path))
-            {
-                let text = file.document.text().ok()?;
+            if file.overlay || self.shadowed.iter().any(|row| row.path == file.path) {
+                let text = file.document.text();
                 let revision = format!("overlay:{:x}", Sha256::digest(text.as_bytes()));
                 if !view.update(&key, &revision, &text, grammar) {
                     return None;
                 }
             }
-            paths.insert(key, id);
+            paths.insert(key, file.path.clone()?);
         }
         Some(Query {
             snapshot: view.snapshot(),
             view: Mutex::new(view),
             source: source?,
             paths,
+            disk_paths: self.owners.clone(),
         })
     }
 }
@@ -290,26 +408,26 @@ pub(super) struct Query {
     view: Mutex<bvss::Project>,
     snapshot: bvss::Snapshot,
     source: String,
-    paths: HashMap<String, usize>,
+    paths: HashMap<String, ProjectPath>,
+    disk_paths: TreeMap<String, (ProjectPath, String)>,
 }
 
 impl Query {
     pub fn targets(
         &self,
-        files: &ProjectIndex,
         offset: u32,
         declarations: bool,
         cancel: &bvss::CancelHandle,
-    ) -> Option<Vec<(usize, std::ops::Range<usize>, Arc<str>)>> {
+    ) -> Option<Vec<(ProjectPath, String, u32, u32)>> {
         // Declarations in included headers take precedence over unrelated same-named headers.
         // Implementations and references can live outside that dependency closure.
         let hits = if declarations {
             let indexed_dependency = |including: &str, spelling: &str| {
                 let path =
                     util::paths::normalize_path(&Path::new(including).parent()?.join(spelling));
-                self.paths
-                    .get_key_value(path.to_str()?)
-                    .map(|(key, _)| key.clone())
+                let key = path.to_str()?;
+                (self.paths.contains_key(key) || self.disk_paths.contains_key(&key.to_string()))
+                    .then(|| key.to_owned())
             };
             let scoped = self
                 .view
@@ -325,45 +443,35 @@ impl Query {
         } else {
             self.snapshot.definitions(&self.source, offset)
         };
-        let mut targets = Vec::new();
-        let mut texts = std::collections::BTreeMap::new();
-        for hit in hits {
-            let id = *self.paths.get(&hit.path)?;
-            let (text, rope) = match texts.entry(id) {
-                std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
-                std::collections::btree_map::Entry::Vacant(entry) => {
-                    let text = files.text(id).log_err()?;
-                    let rope = Rope::from(text.as_ref());
-                    entry.insert((text, rope))
-                }
-            };
-            targets.push((id, range(rope, hit.position, hit.length)?, text.clone()));
-        }
+        let targets: Vec<_> = hits
+            .into_iter()
+            .filter_map(|hit| {
+                let path = self
+                    .paths
+                    .get(&hit.path)
+                    .or_else(|| self.disk_paths.get(&hit.path).map(|(path, _)| path))?;
+                Some((path.clone(), hit.revision, hit.position, hit.length))
+            })
+            .collect();
         (!targets.is_empty()).then_some(targets)
     }
 
-    pub fn references(
-        &self,
-        files: &ProjectIndex,
-        offset: u32,
-    ) -> Option<Vec<(usize, Vec<std::ops::Range<usize>>, Arc<str>)>> {
+    pub fn references(&self, offset: u32) -> Option<Vec<(ProjectPath, String, Vec<(u32, u32)>)>> {
         let mut result = std::collections::BTreeMap::new();
         for hit in self.snapshot.references(&self.source, offset, true) {
-            let id = *self.paths.get(&hit.path)?;
-            let ranges = match result.entry(id) {
-                std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
-                std::collections::btree_map::Entry::Vacant(entry) => {
-                    let text = files.text(id).log_err()?;
-                    let rope = Rope::from(text.as_ref());
-                    entry.insert((Vec::new(), text, rope))
-                }
-            };
-            ranges.0.push(range(&ranges.2, hit.position, hit.length)?);
+            let path = self
+                .paths
+                .get(&hit.path)
+                .or_else(|| self.disk_paths.get(&hit.path).map(|(path, _)| path))?;
+            result
+                .entry((path.clone(), hit.revision))
+                .or_insert_with(Vec::new)
+                .push((hit.position, hit.length));
         }
         (!result.is_empty()).then(|| {
             result
                 .into_iter()
-                .map(|(id, (ranges, text, _))| (id, ranges, text))
+                .map(|((path, rev), ranges)| (path, rev, ranges))
                 .collect()
         })
     }
@@ -377,13 +485,13 @@ impl Query {
             .completions(&self.source, offset)
             .into_iter()
             .filter_map(|item| {
-                let begin = text::OffsetUtf16(item.replace_start as usize);
-                let end = text::OffsetUtf16(item.replace_end as usize);
-                if begin > end || end > snapshot.offset_to_offset_utf16(snapshot.len()) {
-                    return None;
-                }
-                let start = snapshot.anchor_before(snapshot.offset_utf16_to_offset(begin));
-                let end = snapshot.anchor_after(snapshot.offset_utf16_to_offset(end));
+                let bytes = range(
+                    snapshot.as_rope(),
+                    item.replace_start,
+                    item.replace_end.checked_sub(item.replace_start)?,
+                )?;
+                let start = snapshot.anchor_before(bytes.start);
+                let end = snapshot.anchor_after(bytes.end);
                 let kind = match item.kind.as_str() {
                     "method" => lsp::CompletionItemKind::METHOD,
                     "function" => lsp::CompletionItemKind::FUNCTION,
@@ -409,10 +517,12 @@ impl Query {
     }
 }
 
-fn range(text: &Rope, start: u32, length: u32) -> Option<std::ops::Range<usize>> {
+pub(super) fn range(text: &Rope, start: u32, length: u32) -> Option<std::ops::Range<usize>> {
     let end = OffsetUtf16(start.checked_add(length)? as usize);
     let start = OffsetUtf16(start as usize);
-    if end > text.summary().len_utf16 {
+    if text.clip_offset_utf16(start, text::Bias::Left) != start
+        || text.clip_offset_utf16(end, text::Bias::Left) != end
+    {
         return None;
     }
     Some(text.offset_utf16_to_offset(start)..text.offset_utf16_to_offset(end))
@@ -424,6 +534,15 @@ mod tests {
     use crate::symbol_index::{DeferredSource, DiskDocument};
     use util::rel_path::rel_path;
     use worktree::WorktreeId;
+
+    #[test]
+    fn target_ranges_require_utf16_character_boundaries() {
+        let text = Rope::from("a😀b");
+        assert_eq!(range(&text, 1, 2), Some(1..5));
+        assert_eq!(range(&text, 2, 1), None);
+        assert_eq!(range(&text, 3, 2), None);
+        assert_eq!(range(&text, u32::MAX, 1), None);
+    }
 
     #[test]
     fn syntax_index_overlapping_roots_replay_the_selected_source() {
@@ -449,8 +568,9 @@ mod tests {
             )
             .unwrap();
         let generation = Arc::new(());
-        let view = Generation {
-            shadowed: [(child, rel_path("source")).into()].into_iter().collect(),
+        let view = FamilyIndex {
+            owners: TreeMap::default(),
+            shadowed: Vec::new(),
             roots,
             generation: generation.clone(),
             writer: Arc::new(Mutex::new(Writer {
@@ -462,7 +582,7 @@ mod tests {
         let files = [
             IndexedFile {
                 path: Some((child, rel_path("source")).into()),
-                overlay: false,
+                overlay: true,
                 document: DiskDocument::source(
                     SymbolLanguage::Cpp,
                     DeferredSource::Text(text.into()),
@@ -480,7 +600,7 @@ mod tests {
         let query = view.overlay(&files, SymbolLanguage::Cpp).unwrap();
         assert_eq!(query.snapshot.named("chosen_function").len(), 1);
         assert!(query.snapshot.named("otherRoot").is_empty());
-        assert_eq!(query.paths[key], 0);
+        assert_eq!(query.paths[key], (child, rel_path("source")).into());
         let mut same = files;
         same.swap(0, 1);
         same[1].document = same[0].document.clone();

@@ -136,7 +136,6 @@ impl fmt::Debug for LoadedBinaryFile {
 pub struct LocalWorktree {
     snapshot: LocalSnapshot,
     scan_requests_tx: async_channel::Sender<ScanRequest>,
-    symbol_index_changes_tx: Option<async_channel::Sender<ScanRequest>>,
     path_prefixes_to_scan_tx: async_channel::Sender<PathPrefixScanRequest>,
     is_scanning: (watch::Sender<bool>, watch::Receiver<bool>),
     snapshot_subscriptions: VecDeque<(usize, oneshot::Sender<()>)>,
@@ -150,7 +149,6 @@ pub struct LocalWorktree {
     share_private_files: bool,
     scanning_enabled: bool,
     force_defer_watch: bool,
-    symbol_index_scan: bool,
 }
 
 pub struct PathPrefixScanRequest {
@@ -203,6 +201,7 @@ pub struct Snapshot {
 
 #[derive(Clone)]
 pub struct LocalSnapshot {
+    watcher: Option<std::sync::Weak<dyn Watcher>>,
     snapshot: Snapshot,
     protected_metadata_paths: HashMap<Arc<Path>, Vec<Arc<Path>>>,
     global_gitignore: Option<Arc<Gitignore>>,
@@ -348,6 +347,7 @@ impl DerefMut for LocalSnapshot {
 }
 
 enum ScanState {
+    InvalidatedPaths(Vec<Arc<RelPath>>),
     Started,
     Updated {
         snapshot: LocalSnapshot,
@@ -375,6 +375,9 @@ pub enum Event {
     Deleted,
 }
 
+pub struct InvalidatedPaths(pub Vec<Arc<RelPath>>);
+impl EventEmitter<InvalidatedPaths> for Worktree {}
+
 impl EventEmitter<Event> for Worktree {}
 
 impl Worktree {
@@ -387,48 +390,7 @@ impl Worktree {
         worktree_id: WorktreeId,
         cx: &mut AsyncApp,
     ) -> Result<Entity<Self>> {
-        Self::local_with_scan_depth(
-            path.into(),
-            visible,
-            fs,
-            next_entry_id,
-            scanning_enabled,
-            worktree_id,
-            false,
-            cx,
-        )
-        .await
-    }
-
-    pub async fn local_for_symbol_index(
-        abs_path: Arc<Path>,
-        fs: Arc<dyn Fs>,
-        worktree_id: WorktreeId,
-        cx: &mut AsyncApp,
-    ) -> Result<Entity<Self>> {
-        Self::local_with_scan_depth(
-            abs_path,
-            false,
-            fs,
-            Arc::new(AtomicUsize::new(0)),
-            true,
-            worktree_id,
-            true,
-            cx,
-        )
-        .await
-    }
-
-    async fn local_with_scan_depth(
-        abs_path: Arc<Path>,
-        visible: bool,
-        fs: Arc<dyn Fs>,
-        next_entry_id: Arc<AtomicUsize>,
-        scanning_enabled: bool,
-        worktree_id: WorktreeId,
-        scan_all_depths: bool,
-        cx: &mut AsyncApp,
-    ) -> Result<Entity<Self>> {
+        let abs_path = path.into();
         let metadata = fs
             .metadata(&abs_path)
             .await
@@ -452,6 +414,7 @@ impl Worktree {
 
         Ok(cx.new(move |cx: &mut Context<Worktree>| {
             let mut snapshot = LocalSnapshot {
+                watcher: None,
                 protected_metadata_paths: Default::default(),
                 ignores_by_parent_abs_path: Default::default(),
                 global_gitignore: Default::default(),
@@ -477,16 +440,10 @@ impl Worktree {
                 path: RelPath::empty(),
             });
 
-            let mut settings = WorktreeSettings::get(settings_location, cx).clone();
-            if scan_all_depths {
-                settings.file_scan_depth = None;
-            }
+            let settings = WorktreeSettings::get(settings_location, cx).clone();
             cx.observe_global::<SettingsStore>(move |this, cx| {
                 if let Self::Local(this) = this {
-                    let mut settings = WorktreeSettings::get(settings_location, cx).clone();
-                    if scan_all_depths {
-                        settings.file_scan_depth = None;
-                    }
+                    let settings = WorktreeSettings::get(settings_location, cx).clone();
                     if this.settings != settings {
                         this.settings = settings;
                         this.restart_background_scanners(cx);
@@ -531,7 +488,6 @@ impl Worktree {
                 snapshot_subscriptions: Default::default(),
                 update_observer: None,
                 scan_requests_tx,
-                symbol_index_changes_tx: None,
                 path_prefixes_to_scan_tx,
                 _background_scanner_tasks: Vec::new(),
                 fs,
@@ -540,7 +496,6 @@ impl Worktree {
                 settings,
                 scanning_enabled,
                 force_defer_watch: false,
-                symbol_index_scan: scan_all_depths,
             };
             worktree.start_background_scanner(scan_requests_rx, path_prefixes_to_scan_rx, cx);
             Worktree::Local(worktree)
@@ -1262,30 +1217,22 @@ impl LocalWorktree {
         let fs = self.fs.clone();
         let scanning_enabled = self.scanning_enabled;
         let force_defer_watch = self.force_defer_watch;
-        let symbol_index_scan = self.symbol_index_scan;
-        let mut symbol_index_changes: Pin<Box<dyn Send + Stream<Item = ScanRequest>>> =
-            if symbol_index_scan {
-                let (sender, receiver) = async_channel::unbounded();
-                self.symbol_index_changes_tx = Some(sender);
-                Box::pin(receiver)
-            } else {
-                Box::pin(stream::pending())
-            };
         let settings = self.settings.clone();
         let (scan_states_tx, mut scan_states_rx) = mpsc::unbounded();
         let background_scanner = cx.background_spawn({
             let abs_path = snapshot.abs_path.as_path().to_path_buf();
             let background = cx.background_executor().clone();
             async move {
-                let defer_watch = !symbol_index_scan
-                    && (force_defer_watch
-                        || (scanning_enabled && fs.requires_poll_watcher(&abs_path)));
+                let defer_watch =
+                    force_defer_watch || (scanning_enabled && fs.requires_poll_watcher(&abs_path));
 
-                let (events, watcher) = if scanning_enabled && !defer_watch && !symbol_index_scan {
+                let (events, watcher) = if scanning_enabled && !defer_watch {
                     fs.watch(&abs_path, FS_WATCH_LATENCY).await
                 } else {
                     (Box::pin(stream::pending()) as _, Arc::new(NullWatcher) as _)
                 };
+                let mut snapshot = snapshot;
+                snapshot.watcher = Some(Arc::downgrade(&watcher));
                 let fs_case_sensitive = fs.is_case_sensitive().await;
 
                 let is_single_file = snapshot.snapshot.root_dir().is_none();
@@ -1315,10 +1262,9 @@ impl LocalWorktree {
                     watcher,
                     is_single_file,
                     defer_watch,
-                    symbol_index_scan,
                 };
 
-                scanner.run(events, &mut symbol_index_changes).await;
+                scanner.run(events).await;
             }
         });
         let scan_state_updater = cx.spawn(async move |this, cx| {
@@ -1326,6 +1272,7 @@ impl LocalWorktree {
                 this.update(cx, |this, cx| {
                     let this = this.as_local_mut().unwrap();
                     match state {
+                        ScanState::InvalidatedPaths(paths) => cx.emit(InvalidatedPaths(paths)),
                         ScanState::Started => {
                             *this.is_scanning.0.borrow_mut() = true;
                         }
@@ -1363,7 +1310,16 @@ impl LocalWorktree {
         entry_changes: UpdatedEntriesSet,
         cx: &mut Context<Worktree>,
     ) {
+        let watcher_replaced = self
+            .snapshot
+            .watcher
+            .as_ref()
+            .zip(new_snapshot.watcher.as_ref())
+            .is_some_and(|(before, after)| !before.ptr_eq(after));
         self.snapshot = new_snapshot;
+        if watcher_replaced {
+            cx.emit(InvalidatedPaths(vec![RelPath::empty_arc()]));
+        }
 
         if let Some(share) = self.update_observer.as_mut() {
             share
@@ -1902,24 +1858,6 @@ impl LocalWorktree {
             })
             .ok();
         rx
-    }
-
-    pub fn refresh_symbol_index_paths(
-        &self,
-        paths: Vec<Arc<RelPath>>,
-    ) -> impl Future<Output = ()> + use<> {
-        let (sender, mut receiver) = barrier::channel();
-        if let Some(changes) = &self.symbol_index_changes_tx {
-            changes
-                .try_send(ScanRequest {
-                    relative_paths: paths,
-                    done: smallvec![sender],
-                })
-                .ok();
-        }
-        async move {
-            receiver.recv().await;
-        }
     }
 
     #[cfg(feature = "test-support")]
@@ -2829,6 +2767,103 @@ impl LocalSnapshot {
         (directory, common_directory)
     }
 
+    /// Enumerate an invalidated subtree without loading it into the project panel.
+    pub async fn index_files(
+        &self,
+        path: Arc<RelPath>,
+        settings: &WorktreeSettings,
+        fs: &dyn Fs,
+        use_snapshot: bool,
+        watches: &mut Vec<(Arc<RelPath>, fs::fs_watcher::DirectoryWatch)>,
+    ) -> Result<Vec<Arc<RelPath>>> {
+        if self
+            .root_entry()
+            .is_some_and(|entry| entry.is_private || entry.is_external || entry.is_fifo)
+        {
+            return Ok(Vec::new());
+        }
+        if use_snapshot && self.completed_scan_id != 0 {
+            let mut files = Vec::new();
+            let mut deferred = Vec::new();
+            for entry in self.entries(false, 0) {
+                if entry.is_private || entry.is_external || entry.is_fifo {
+                    continue;
+                }
+                if entry.is_file() {
+                    files.push(entry.path.clone());
+                } else if entry.kind == EntryKind::UnloadedDir {
+                    deferred.push(entry.path.clone());
+                }
+            }
+            for path in deferred {
+                files.extend(Box::pin(self.index_files(path, settings, fs, false, watches)).await?);
+            }
+            return Ok(files);
+        }
+        let root = self.abs_path();
+        let canonical_root = fs.canonicalize(root).await?;
+        let mut ignore = self.ignore_stack_for_abs_path(root, true, fs).await;
+        let mut ancestors = path.ancestors().skip(1).collect::<Vec<_>>();
+        ancestors.reverse();
+        for ancestor in ancestors {
+            let abs = self.absolutize(ancestor);
+            if settings.is_path_excluded(ancestor)
+                || settings.is_path_private(ancestor)
+                || (ignore.is_abs_path_ignored(&abs, true)
+                    && !settings.is_path_always_included(ancestor, true))
+            {
+                return Ok(Vec::new());
+            }
+            ignore = index_directory_ignores(ignore, &abs, fs).await;
+        }
+        let ancestor_inodes = self.ancestor_inodes_for_path(&path);
+        let mut pending = vec![(path, ignore, ancestor_inodes)];
+        let mut files = Vec::new();
+        while let Some((path, mut ignore, mut inodes)) = pending.pop() {
+            if settings.is_path_excluded(&path) || settings.is_path_private(&path) {
+                continue;
+            }
+            let abs = self.absolutize(&path);
+            let Some(metadata) = fs.metadata(&abs).await? else {
+                continue;
+            };
+            if metadata.is_fifo
+                || (ignore.is_abs_path_ignored(&abs, metadata.is_dir)
+                    && !settings.is_path_always_included(&path, metadata.is_dir))
+                || !fs.canonicalize(&abs).await?.starts_with(&canonical_root)
+            {
+                continue;
+            }
+            if !metadata.is_dir {
+                files.push(path);
+                continue;
+            }
+            if inodes.contains(&metadata.inode) {
+                continue;
+            }
+            inodes.insert(metadata.inode);
+            if self
+                .entry_for_path(&path)
+                .is_none_or(|entry| entry.kind != EntryKind::Dir)
+                && let Some(watcher) = self.watcher.as_ref().and_then(|w| w.upgrade())
+                && let Some(watch) = watcher.watch_deferred(&abs)?
+            {
+                watches.push((path.clone(), watch));
+            }
+            ignore = index_directory_ignores(ignore, &abs, fs).await;
+            let mut children = fs.read_dir(&abs).await?;
+            while let Some(child) = children.next().await {
+                let child = child?;
+                if let Some(name) = child.file_name().and_then(|name| name.to_str())
+                    && let Ok(name) = RelPath::from_unix_str(name)
+                {
+                    pending.push((path.join(name).into(), ignore.clone(), inodes.clone()));
+                }
+            }
+        }
+        Ok(files)
+    }
+
     async fn ignore_stack_for_abs_path(
         &self,
         abs_path: &Path,
@@ -3257,6 +3292,22 @@ impl BackgroundScannerState {
         removed_dir_abs_paths
     }
 }
+async fn index_directory_ignores(mut ignore: IgnoreStack, dir: &Path, fs: &dyn Fs) -> IgnoreStack {
+    let git = dir.join(DOT_GIT);
+    if fs.metadata(&git).await.is_ok_and(|info| info.is_some()) {
+        let (_, common) = discover_git_paths(&git.into(), fs).await;
+        ignore.repo_root = Some(dir.into());
+        ignore.global_ignore_root = Some(dir.into());
+        if let Ok(rules) = build_gitignore_with_root(&common.join(REPO_EXCLUDE), dir, fs).await {
+            ignore = ignore.append(IgnoreKind::RepoExclude, Arc::new(rules));
+        }
+    }
+    if let Ok(rules) = build_gitignore(&dir.join(GITIGNORE), fs).await {
+        ignore = ignore.append(IgnoreKind::Gitignore(dir.into()), Arc::new(rules));
+    }
+    ignore
+}
+
 async fn build_gitignore(abs_path: &Path, fs: &dyn Fs) -> Result<Gitignore> {
     let parent = abs_path.parent().unwrap_or_else(|| Path::new("/"));
     build_gitignore_with_root(abs_path, parent, fs).await
@@ -3856,7 +3907,6 @@ struct BackgroundScanner {
     /// Used to determine if we should give up after repeated canonicalization failures.
     is_single_file: bool,
     defer_watch: bool,
-    symbol_index_scan: bool,
 }
 
 #[derive(Copy, Clone, PartialEq)]
@@ -3867,11 +3917,7 @@ enum BackgroundScannerPhase {
 }
 
 impl BackgroundScanner {
-    async fn run(
-        &mut self,
-        mut fs_events_rx: Pin<Box<dyn Send + Stream<Item = Vec<PathEvent>>>>,
-        symbol_index_changes: &mut Pin<Box<dyn Send + Stream<Item = ScanRequest>>>,
-    ) {
+    async fn run(&mut self, mut fs_events_rx: Pin<Box<dyn Send + Stream<Item = Vec<PathEvent>>>>) {
         let root_abs_path;
         let scanning_enabled;
         {
@@ -3918,7 +3964,7 @@ impl BackgroundScanner {
             } else {
                 None
             };
-            if is_file && !self.symbol_index_scan {
+            if is_file {
                 self.fs
                     .watch(global_gitignore_path, FS_WATCH_LATENCY)
                     .await
@@ -3987,6 +4033,7 @@ impl BackgroundScanner {
                 .fs
                 .watch(root_abs_path.as_path(), FS_WATCH_LATENCY)
                 .await;
+            self.state.lock().await.snapshot.watcher = Some(Arc::downgrade(&watcher));
             self.watcher = watcher;
             fs_events_rx = Box::pin(events.map(|events| events.into_iter().collect()));
 
@@ -4083,22 +4130,6 @@ impl BackgroundScanner {
                     self.process_events(
                         paths.into_iter().filter(|event| event.kind.is_some()).collect(),
                         SmallVec::new(),
-                    ).await;
-                }
-
-                changes = symbol_index_changes.next().fuse() => {
-                    let Some(mut changes) = changes else { break };
-                    while let Poll::Ready(Some(more)) = futures::poll!(symbol_index_changes.next()) {
-                        changes.relative_paths.extend(more.relative_paths);
-                        changes.done.extend(more.done);
-                    }
-                    let root = self.state.lock().await.snapshot.abs_path.clone();
-                    self.process_events(
-                        changes.relative_paths.into_iter().map(|path| PathEvent {
-                            path: root.join(path.as_std_path()),
-                            kind: Some(fs::PathEventKind::Changed),
-                        }).collect(),
-                        changes.done,
                     ).await;
                 }
 
@@ -4368,7 +4399,7 @@ impl BackgroundScanner {
                     } else {
                         directory.to_path_buf()
                     },
-                    kind: Some(fs::PathEventKind::Changed),
+                    kind: Some(fs::PathEventKind::Rescan),
                 });
             }
         }
@@ -4390,6 +4421,7 @@ impl BackgroundScanner {
             }
         });
 
+        let mut invalidated = Vec::new();
         let mut relative_paths = Vec::with_capacity(events.len());
 
         {
@@ -4426,6 +4458,15 @@ impl BackgroundScanner {
                         .entry_for_path(parent)
                         .is_some_and(|entry| entry.kind == EntryKind::Dir)
                 });
+                if !self.settings.is_path_excluded(&relative_path) {
+                    if relative_path.file_name() == Some(GITIGNORE) {
+                        invalidated.push(relative_path.parent().unwrap_or(RelPath::empty()).into());
+                    } else if matches!(event.kind, Some(fs::PathEventKind::Rescan))
+                        || !parent_dir_is_loaded
+                    {
+                        invalidated.push(relative_path.clone().into_arc());
+                    }
+                }
                 if !parent_dir_is_loaded {
                     log::debug!("filtering event {relative_path:?} within unloaded directory");
                     skip_ix(&mut ranges_to_drop, ix);
@@ -4446,6 +4487,12 @@ impl BackgroundScanner {
             for range_to_drop in ranges_to_drop.into_iter().rev() {
                 events.drain(range_to_drop);
             }
+        }
+
+        if !invalidated.is_empty() {
+            self.status_updates_tx
+                .unbounded_send(ScanState::InvalidatedPaths(invalidated))
+                .ok();
         }
 
         if relative_paths.is_empty() {
@@ -4524,6 +4571,9 @@ impl BackgroundScanner {
         .await;
         self.scan_dirs(false, scan_job_rx).await;
         self.send_status_update(false, SmallVec::new(), &[]).await;
+        self.status_updates_tx
+            .unbounded_send(ScanState::InvalidatedPaths(vec![RelPath::empty_arc()]))
+            .ok();
     }
 
     async fn forcibly_load_paths(&self, paths: &[Arc<RelPath>]) -> bool {
@@ -4568,12 +4618,7 @@ impl BackgroundScanner {
     }
 
     fn scan_workers(&self) -> usize {
-        let workers = self.executor.num_cpus();
-        if self.symbol_index_scan {
-            workers.min(2)
-        } else {
-            workers
-        }
+        self.executor.num_cpus()
     }
 
     async fn scan_dirs(
@@ -5212,13 +5257,8 @@ impl BackgroundScanner {
         }
         drop(ignore_queue_tx);
 
-        let priority = if self.symbol_index_scan {
-            Priority::Low
-        } else {
-            Priority::default()
-        };
         self.executor
-            .scoped_priority(priority, |scope| {
+            .scoped_priority(Priority::default(), |scope| {
                 for _ in 0..self.scan_workers() {
                     scope.spawn(async {
                         loop {
@@ -5776,7 +5816,7 @@ impl WorktreeModelHandle for Entity<Worktree> {
         async move {
             // Subscribe to events BEFORE creating the file to avoid race condition
             // where events fire before subscription is set up
-            let mut events = cx.events(&tree);
+            let mut events = cx.events::<Event, _>(&tree);
 
             fs.create_file(&root_path.join(file_name), Default::default())
                 .await
@@ -6793,7 +6833,6 @@ mod tests {
                     share_private_files: tree.share_private_files,
                     is_single_file: false,
                     defer_watch: false,
-                    symbol_index_scan: false,
                 }
             });
             fs.insert_file(

@@ -12,6 +12,7 @@ message UpdateSyntaxIndexProgress {
   optional uint64 total = 4;
   optional string status = 5;
   repeated string log_lines = 6;
+  bool diagnostics_only = 7;
 }
 
 message CancelSyntaxSymbols {

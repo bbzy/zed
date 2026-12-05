@@ -216,7 +216,36 @@ impl Drop for FsWatcher {
     }
 }
 
+pub struct DirectoryWatch(FsWatcherRegistration);
+
+impl Drop for DirectoryWatch {
+    fn drop(&mut self) {
+        self.0.os_watcher.remove(self.0.id);
+    }
+}
+
 impl Watcher for FsWatcher {
+    fn watch_deferred(&self, path: &Path) -> anyhow::Result<Option<DirectoryWatch>> {
+        if path_covered_by_recursive_registration(
+            &self.registrations.lock(),
+            SanitizedPath::new(path),
+        ) {
+            return Ok(None);
+        }
+        let registration = register_existing_path(
+            &self.native_watcher,
+            &self.poll_watcher,
+            self.fs.as_ref(),
+            path.into(),
+            !self.fs.is_path_case_sensitive(path),
+            self.tx.clone(),
+            self.pending_path_events.clone(),
+        )?;
+        Ok(Some(DirectoryWatch(registration.ok_or_else(|| {
+            anyhow::anyhow!("Directory watch unavailable for {}", path.display())
+        })?)))
+    }
+
     fn add(&self, path: &std::path::Path) -> anyhow::Result<()> {
         log::trace!("watcher add: {path:?}");
 

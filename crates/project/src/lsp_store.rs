@@ -5172,35 +5172,52 @@ impl LspStore {
         event: &WorktreeStoreEvent,
         cx: &mut Context<Self>,
     ) {
-        if let WorktreeStoreEvent::WorktreeUpdatedEntries(id, entries) = event {
-            self.record_symbol_index_changes(*id, entries);
+        if let WorktreeStoreEvent::WorktreeUpdatedEntries(id, entries) = event
+            && self.symbol_worktree_enabled(*id, cx)
+            && let Some(tree) = self.worktree_store().read(cx).worktree_for_id(*id, cx)
+        {
+            let tree = tree.read(cx);
+            let paths: Vec<_> = entries
+                .iter()
+                .filter_map(|(path, _, change)| {
+                    if *change == worktree::PathChange::Loaded
+                        || (*change == worktree::PathChange::Updated
+                            && tree
+                                .entry_for_path(path)
+                                .is_some_and(|entry| entry.is_dir()))
+                    {
+                        return None;
+                    }
+                    Some(path.clone())
+                })
+                .collect();
+            self.invalidate_symbol_paths(*id, paths.into_iter(), false, cx);
         }
         if matches!(
             event,
             WorktreeStoreEvent::WorktreeAdded(..)
                 | WorktreeStoreEvent::WorktreeRemoved(..)
                 | WorktreeStoreEvent::WorktreeReleased(..)
-                | WorktreeStoreEvent::WorktreeUpdatedEntries(..)
-                | WorktreeStoreEvent::WorktreeDeletedEntry(..)
         ) {
-            let mut jobs = self.symbol_index.jobs.lock();
-            jobs.generation = jobs.generation.wrapping_add(1);
-            drop(jobs);
-            if matches!(
-                event,
-                WorktreeStoreEvent::WorktreeAdded(..)
-                    | WorktreeStoreEvent::WorktreeRemoved(..)
-                    | WorktreeStoreEvent::WorktreeReleased(..)
-            ) {
-                self.update_symbol_index_settings(cx);
-            }
-            self.refresh_symbol_index(cx);
+            self.update_symbol_index_settings(cx);
         }
         match event {
             WorktreeStoreEvent::WorktreeAdded(worktree) => {
                 if !worktree.read(cx).is_local() {
                     return;
                 }
+                cx.subscribe(
+                    worktree,
+                    |this, tree, event: &worktree::InvalidatedPaths, cx| {
+                        this.invalidate_symbol_paths(
+                            tree.read(cx).id(),
+                            event.0.iter().cloned(),
+                            true,
+                            cx,
+                        );
+                    },
+                )
+                .detach();
                 cx.subscribe(worktree, |this, worktree, event, cx| match event {
                     worktree::Event::UpdatedEntries(changes) => {
                         this.update_local_worktree_language_servers(&worktree, changes, cx);
