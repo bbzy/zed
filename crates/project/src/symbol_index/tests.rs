@@ -905,6 +905,7 @@ async fn syntax_index_keeps_clean_overlays_and_avoids_navigation_from_an_incompl
             }
         ));
         jobs.disk = Some(Arc::new(DiskIndex {
+            bellevue: None,
             generation: disk.generation,
             entries: disk.entries.clone(),
             archives: HashMap::default(),
@@ -1604,4 +1605,64 @@ fn syntax_index_falls_back_when_project_storage_is_unavailable() {
         std::fs::read_to_string(project.path().join(".tree-sitter")).unwrap(),
         "existing file"
     );
+}
+
+#[gpui::test]
+async fn syntax_index_bvss_keeps_unsaved_header_in_query_view(cx: &mut TestAppContext) {
+    let (_fs, project, buffer) = setup(cx).await;
+    let header = project
+        .update(cx, |project, cx| {
+            project.open_local_buffer("/symbols/widget.hpp", cx)
+        })
+        .await
+        .unwrap();
+    header.update(cx, |header, cx| {
+        header.set_text("struct Widget { int edit_only(); };", cx)
+    });
+    let source = "/*😀*/ int use(Widget* widget) { return widget->edit_only(); }";
+    buffer.update(cx, |buffer, cx| buffer.set_text(source, cx));
+    let offset = source.find("edit_only").unwrap();
+    let store = project.read_with(cx, |project, _| project.lsp_store.clone());
+    let prepared = store
+        .update(cx, |store, cx| {
+            store.prepare_symbol_index(&buffer, project_path(&buffer, cx), None, None, cx)
+        })
+        .await
+        .unwrap();
+    let query = prepared.bellevue.as_ref().expect("BVSS query available");
+    let caret = u32::try_from(prepared.source_snapshot.offset_to_offset_utf16(offset).0).unwrap();
+    let entries = QueryFiles::new(&prepared);
+    let targets = query
+        .targets(&entries, caret, true, &bvss::CancelHandle::new())
+        .unwrap();
+    assert_eq!(targets.len(), 1);
+    assert_eq!(&targets[0].2[targets[0].1.clone()], "edit_only");
+    let refs = query.references(&entries, caret).unwrap();
+    assert!(refs.iter().any(|(doc, ranges, _)| *doc == prepared.source
+        && ranges.contains(&(offset..offset + "edit_only".len()))));
+    let candidates = query.completions(&prepared.source_snapshot, caret + 4);
+    assert!(candidates.iter().any(|item| {
+        item.new_text == "edit_only"
+            && item
+                .replace_range
+                .start
+                .to_offset(&prepared.source_snapshot)
+                == offset
+    }));
+    let links = store
+        .update(cx, |store, cx| {
+            store.local_syntax_definitions(
+                &buffer,
+                offset,
+                true,
+                SymbolQuerySource::Buffer,
+                SymbolQueryTrace::new("declaration"),
+                cx,
+            )
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(links.len(), 1);
+    assert_eq!(links[0].target.buffer, header);
 }

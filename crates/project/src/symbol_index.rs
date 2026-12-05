@@ -1,4 +1,5 @@
 mod archive;
+mod bellevue;
 mod cpp_semantics;
 mod progress;
 
@@ -369,6 +370,7 @@ enum FileDocument {
 }
 
 struct ProjectIndex {
+    bellevue: Option<bellevue::Query>,
     files: Vec<IndexedFile>,
     source: usize,
     source_snapshot: BufferSnapshot,
@@ -551,6 +553,7 @@ struct DiskGeneration {
 }
 
 struct DiskIndex {
+    bellevue: Option<bellevue::Generation>,
     generation: DiskGeneration,
     entries: HashMap<ProjectPath, DiskIndexEntry>,
     archives: HashMap<worktree::WorktreeId, (Arc<ArchiveDirectory>, Manifest)>,
@@ -1789,7 +1792,12 @@ impl LspStore {
                             format_args!("indexed={} overlay_failed={overlay_failed}", files.len()),
                         );
                     }
+                    let bellevue = disk
+                        .bellevue
+                        .as_ref()
+                        .and_then(|generation| generation.overlay(&files, source_kind));
                     anyhow::Ok(ProjectIndex {
+                        bellevue,
                         files,
                         source: 0,
                         source_snapshot,
@@ -2521,9 +2529,25 @@ impl LspStore {
             };
             let snapshot = prepared.source_snapshot.clone();
             let resolution_trace = trace.clone();
+            let cancel = bvss::CancelHandle::new();
+            let _cancel_query = util::defer({
+                let cancel = cancel.clone();
+                move || cancel.cancel()
+            });
             let (prepared, targets, archive_failed, refine) = cx
                 .background_spawn(async move {
                     let documents = QueryFiles::new(&prepared);
+                    if prepared.complete
+                        && let Some(query) = &prepared.bellevue
+                        && let Ok(caret) =
+                            u32::try_from(prepared.source_snapshot.offset_to_offset_utf16(offset).0)
+                        && let Some(targets) =
+                            query.targets(&documents, caret, declarations, &cancel)
+                    {
+                        if !is_diff || targets.iter().all(|(id, _, _)| *id == prepared.source) {
+                            return (prepared.clone(), targets, documents.failed.get(), false);
+                        }
+                    }
                     let index = documents.index();
                     let Some(source) = documents.document(prepared.source) else {
                         return (prepared.clone(), Vec::new(), documents.failed.get(), false);
@@ -2817,6 +2841,14 @@ impl LspStore {
             let (prepared, references, archive_failed) = cx
                 .background_spawn(async move {
                     let documents = QueryFiles::new(&prepared);
+                    if prepared.complete
+                        && let Some(query) = &prepared.bellevue
+                        && let Ok(caret) =
+                            u32::try_from(prepared.source_snapshot.offset_to_offset_utf16(offset).0)
+                        && let Some(references) = query.references(&documents, caret)
+                    {
+                        return (prepared.clone(), references, documents.failed.get());
+                    }
                     let index = documents.index();
                     let mut references =
                         std::collections::BTreeMap::<usize, Vec<std::ops::Range<usize>>>::new();
@@ -3063,6 +3095,16 @@ impl LspStore {
             let (completions, archive_failed) = cx
                 .background_spawn(async move {
                     let documents = QueryFiles::new(&prepared);
+                    if prepared.complete
+                        && let Some(query) = &prepared.bellevue
+                        && let Ok(caret) =
+                            u32::try_from(prepared.source_snapshot.offset_to_offset_utf16(offset).0)
+                    {
+                        let items = query.completions(&prepared.source_snapshot, caret);
+                        if !items.is_empty() {
+                            return (items, false);
+                        }
+                    }
                     let index = documents.index();
                     let Some((range, occurrence)) = documents
                         .document(prepared.source)
@@ -3099,22 +3141,12 @@ impl LspStore {
                             } else {
                                 format!("{label}  {}", symbol.type_name)
                             };
-                            Some(Completion {
-                                replace_range: replace_range.clone(),
-                                new_text: name.clone(),
-                                label: CodeLabel::plain(label, Some(&name)),
-                                documentation: None,
-                                source: CompletionSource::SyntaxSymbol {
-                                    kind: symbol.kind.completion_kind(),
-                                },
-                                icon_path: None,
-                                icon_color: None,
-                                match_start: Some(replace_range.start),
-                                snippet_deduplication_key: None,
-                                insert_text_mode: None,
-                                confirm: None,
-                                group: None,
-                            })
+                            Some(syntax_completion(
+                                replace_range.clone(),
+                                name,
+                                label,
+                                symbol.kind.completion_kind(),
+                            ))
                         })
                         .collect::<Vec<_>>();
                     (completions, documents.failed.get())
@@ -3141,6 +3173,28 @@ impl LspStore {
             }])
         });
         self.guard_symbol_query(task, cx)
+    }
+}
+
+fn syntax_completion(
+    replace_range: Range<text::Anchor>,
+    name: String,
+    label: String,
+    kind: lsp::CompletionItemKind,
+) -> Completion {
+    Completion {
+        match_start: Some(replace_range.start),
+        replace_range,
+        label: CodeLabel::plain(label, Some(&name)),
+        new_text: name,
+        source: CompletionSource::SyntaxSymbol { kind },
+        documentation: None,
+        icon_path: None,
+        icon_color: None,
+        snippet_deduplication_key: None,
+        insert_text_mode: None,
+        confirm: None,
+        group: None,
     }
 }
 
@@ -3274,6 +3328,7 @@ async fn build_disk_index(
         .collect::<Vec<_>>();
     grammar_versions.sort();
     let grammar_versions = grammar_versions.join(";");
+    let previous_bellevue = previous.and_then(|disk| disk.bellevue.as_ref());
     let previous = previous.filter(|previous| {
         previous.generation.settings == generation.settings
             && previous.generation.languages == generation.languages
@@ -3633,7 +3688,22 @@ async fn build_disk_index(
             format_args!("scanned={scanned} reads={reads} retained={}", entries.len()),
         );
     }
+    let bellevue = match bellevue::Generation::reconcile(
+        worktrees,
+        &entries,
+        previous_bellevue,
+        fs.is_fake(),
+        obsolete,
+    ) {
+        Ok(generation) => generation,
+        Err(error) => {
+            log::warn!("Preparing BVSS symbol index: {error:#}");
+            retry_needed = true;
+            None
+        }
+    };
     Some(DiskIndex {
+        bellevue,
         generation,
         entries,
         archives,

@@ -485,7 +485,7 @@ fn shard_key(name: &str) -> u16 {
     u16::from_be_bytes(key)
 }
 
-fn hex(bytes: &[u8]) -> String {
+pub(super) fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
