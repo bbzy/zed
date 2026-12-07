@@ -1171,7 +1171,7 @@ async fn syntax_index_root_toggle_cancels_prebuild_and_resumes(cx: &mut TestAppC
     let build_lock = store.read_with(cx, |store, _| store.syntax_index_build_lock_for_test());
     let guard = build_lock.lock().await;
     let pending = scheduled_prebuild(&project, cx);
-    assert!(store.read_with(cx, |store, _| store.syntax_index_status().is_none()));
+    assert!(store.read_with(cx, |store, _| store.syntax_index_activity().is_some()));
 
     set_tree_sitter(&project, false, cx);
     assert!(store.read_with(cx, |store, _| store.syntax_index_status().is_none()));
@@ -1187,6 +1187,7 @@ async fn syntax_index_root_toggle_cancels_prebuild_and_resumes(cx: &mut TestAppC
             .is_none_or(|locations| locations.is_empty())
     );
     assert!(pending.await.is_err());
+    assert!(store.read_with(cx, |store, _| store.syntax_index_activity().is_none()));
     drop(guard);
 
     set_tree_sitter(&project, true, cx);
@@ -1590,4 +1591,111 @@ async fn syntax_index_close_cancels_waiting_build_and_query(cx: &mut TestAppCont
     cx.run_until_parked();
     drop(guard);
     assert!(pending.await.is_err());
+}
+
+#[gpui::test]
+async fn syntax_index_progress_counts_actual_writes_across_language_families(
+    cx: &mut TestAppContext,
+) {
+    let (fs, project, _) = setup(cx).await;
+    let trees = project.read_with(cx, |project, cx| {
+        project.lsp_store().read(cx).symbol_worktrees(cx)
+    });
+    let writers = bellevue::Writers::open(&trees[0].0.abs_path(), true, None).unwrap();
+    let mut entries = sum_tree::TreeMap::default();
+    let mut sources = HashMap::default();
+    let mut previous = None;
+    let large_cpp: String = (0..20_000)
+        .map(|i| format!("int indexed_{i}() {{ return {i}; }}\n"))
+        .collect();
+    for (name, kind, text) in [
+        ("a.cpp", SymbolLanguage::Cpp, large_cpp.as_str()),
+        ("b.js", SymbolLanguage::JavaScript, "function b() {}"),
+    ] {
+        let digest = Sha256::digest(text.as_bytes()).into();
+        let path = ProjectPath {
+            worktree_id: trees[0].0.id(),
+            path: rel_path(name).into(),
+        };
+        sources.insert((trees[0].0.abs_path().join(name), digest), Arc::from(text));
+        entries.insert(
+            path,
+            DiskIndexEntry {
+                stamp: None,
+                kind,
+                digest,
+            },
+        );
+    }
+    for round in ["cold", "cached", "deleted", "failed"] {
+        if round == "deleted" {
+            entries.remove(&ProjectPath {
+                worktree_id: trees[0].0.id(),
+                path: rel_path("a.cpp").into(),
+            });
+        }
+        if round == "failed" {
+            sources.clear();
+            entries.insert(
+                ProjectPath {
+                    worktree_id: trees[0].0.id(),
+                    path: rel_path("missing.cpp").into(),
+                },
+                DiskIndexEntry {
+                    stamp: None,
+                    kind: SymbolLanguage::Cpp,
+                    digest: [0; 32],
+                },
+            );
+        }
+        let mut updates = Vec::new();
+        let result = bellevue::Generation::reconcile(
+            &writers,
+            &trees,
+            &entries,
+            previous.as_ref(),
+            None,
+            &sources,
+            fs.as_ref(),
+            &HashMap::default(),
+            &AtomicBool::new(false),
+            |event| updates.push((event.processed, event.total.unwrap(), event.status.unwrap())),
+        )
+        .await;
+        let counts: Vec<_> = updates
+            .iter()
+            .map(|(done, total, _)| (*done, *total))
+            .collect();
+        match round {
+            "cold" => {
+                let mut expected = Vec::new();
+                for (done, path) in [(0, "a.cpp"), (1, "b.js")] {
+                    for action in [
+                        "Reading",
+                        "Preparing source for",
+                        "Parsing",
+                        "Extracting symbols from",
+                        "Encoding index for",
+                        "Writing index for",
+                    ] {
+                        expected.push((done, 2, format!("{action} {path}")));
+                    }
+                }
+                expected.push((2, 2, "Finishing BVSS index".into()));
+                assert_eq!(updates, expected);
+            }
+            "cached" => assert!(updates.is_empty()),
+            "deleted" => {
+                assert_eq!(counts, [(0, 1), (1, 1)]);
+                assert!(updates[0].2.starts_with("Removing "));
+            }
+            "failed" => {
+                assert_eq!(counts, [(0, 1)]);
+                assert!(result.is_err());
+                break;
+            }
+            _ => unreachable!(),
+        }
+        previous = result.unwrap();
+    }
 }

@@ -203,6 +203,7 @@ impl Generation {
         fs: &dyn fs::Fs,
         refresh: &HashMap<worktree::WorktreeId, bool>,
         obsolete: &AtomicBool,
+        mut report: impl FnMut(rpc::proto::UpdateSyntaxIndexProgress),
     ) -> Result<Option<Self>> {
         if worktrees.is_empty() {
             return Ok(None);
@@ -211,7 +212,7 @@ impl Generation {
             .iter()
             .map(|(tree, _, _)| (tree.id(), tree.abs_path().as_ref().to_owned()))
             .collect();
-        let build = async |cpp: bool, previous: Option<&FamilyIndex>| -> Result<FamilyIndex> {
+        let plan = async |cpp: bool, previous: Option<&FamilyIndex>| -> Result<_> {
             let touched = touched.filter(|_| {
                 previous.is_some_and(|p| {
                     p.writer
@@ -304,7 +305,6 @@ impl Generation {
             }
             let generation = Arc::new(());
             let writer = writers.0[usize::from(!cpp)].clone();
-            writer.lock().generation = None;
             let mut remaining: HashMap<_, _> = if touched.is_some() {
                 prior_rows
             } else {
@@ -316,54 +316,113 @@ impl Generation {
                     .map(|entry| (entry.path, entry.revision))
                     .collect()
             };
-            for (key, &(file, grammar, ref revision)) in &rows {
+            rows.retain(|key, (_, _, revision)| {
+                remaining.remove(key).as_ref() != Some(revision)
+                    || owners
+                        .get(key)
+                        .is_some_and(|(path, _)| refresh.get(&path.worktree_id) == Some(&true))
+            });
+            Ok((
+                FamilyIndex {
+                    writer,
+                    generation,
+                    roots: roots.clone(),
+                    owners,
+                    shadowed,
+                },
+                rows,
+                remaining,
+            ))
+        };
+        let plans = [
+            plan(true, previous.map(|p| &p.families[0])).await?,
+            plan(false, previous.map(|p| &p.families[1])).await?,
+        ];
+        let total = plans
+            .iter()
+            .map(|(_, updates, removals)| (updates.len() + removals.len()) as u64)
+            .sum();
+        let mut processed = 0;
+        let display_path = |key: &str| {
+            Path::new(key)
+                .strip_prefix(worktrees[0].0.abs_path())
+                .unwrap_or_else(|_| Path::new(key))
+                .display()
+                .to_string()
+        };
+        for (family, rows, remaining) in &plans {
+            let writer = &family.writer;
+            writer.lock().generation = None;
+            for (key, (file, grammar, revision)) in rows {
                 if obsolete.load(Ordering::Relaxed) {
                     anyhow::bail!("BVSS index build superseded");
                 }
-                let unchanged = remaining.remove(key).as_ref() == Some(revision);
-                if unchanged
-                    && !owners
-                        .get(key)
-                        .is_some_and(|(p, _)| refresh.get(&p.worktree_id) == Some(&true))
-                {
-                    continue;
-                }
-                let text = disk_text(fs, sources, key, file).await?;
+                let path = display_path(key);
+                report(super::progress::file_update(
+                    "Reading", &path, processed, total,
+                ));
+                let text = disk_text(fs, sources, key, file)
+                    .await
+                    .with_context(|| format!("Reading {key}"))?;
                 writer
                     .lock()
                     .database
-                    .update_disk(
+                    .update_disk_with_observer(
                         key,
                         bvss::SourceFile {
                             revision: revision.clone(),
                             text: text.to_string(),
-                            grammar: grammar.into(),
+                            grammar: (*grammar).into(),
                         },
+                        Some(&mut |stage| {
+                            use bvss::DiskIndexStage::*;
+                            let action = match stage {
+                                PreparingSource => "Preparing source for",
+                                Parsing => "Parsing",
+                                ExtractingSymbols => "Extracting symbols from",
+                                EncodingDocument => "Encoding index for",
+                                WritingDatabase => "Writing index for",
+                                _ => "Indexing",
+                            };
+                            report(super::progress::file_update(
+                                action, &path, processed, total,
+                            ));
+                        }),
                     )
                     .map_err(|error| anyhow::anyhow!("Updating {key}: {error:?}"))?;
+                processed += 1;
             }
             for key in remaining.keys() {
+                if obsolete.load(Ordering::Relaxed) {
+                    anyhow::bail!("BVSS index build superseded");
+                }
+                report(super::progress::file_update(
+                    "Removing",
+                    &display_path(key),
+                    processed,
+                    total,
+                ));
                 writer
                     .lock()
                     .database
                     .remove_disk(key)
                     .map_err(|error| anyhow::anyhow!("Removing {key}: {error:?}"))?;
+                processed += 1;
             }
-            writer.lock().generation = Some(generation.clone());
-            Ok(FamilyIndex {
-                writer,
-                generation,
-                roots: roots.clone(),
-                owners,
-                shadowed,
-            })
-        };
+            writer.lock().generation = Some(family.generation.clone());
+        }
+        if processed > 0 {
+            report(rpc::proto::UpdateSyntaxIndexProgress {
+                active: true,
+                processed,
+                total: Some(total),
+                status: Some("Finishing BVSS index".into()),
+                ..Default::default()
+            });
+        }
         Ok(Some(Self {
             root: worktrees[0].0.abs_path().clone(),
-            families: [
-                build(true, previous.map(|p| &p.families[0])).await?,
-                build(false, previous.map(|p| &p.families[1])).await?,
-            ],
+            families: plans.map(|(family, _, _)| family),
         }))
     }
 

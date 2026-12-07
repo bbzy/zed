@@ -2352,8 +2352,8 @@ dependencies = [
 
 [[package]]
 name = "bvss"
-version = "0.1.0+98241172"
-source = "git+file:///data/workspace/cargo-git/bvss/0.1.0+98241172.git?rev=738e6c9402febd2733213a5095db59c874f79c7c#738e6c9402febd2733213a5095db59c874f79c7c"
+version = "0.1.0+8e2a1d61"
+source = "git+file:///data/workspace/cargo-git/bvss/0.1.0+8e2a1d61.git?rev=43e186d2de40209b27747f550cbeac947ee0858e#43e186d2de40209b27747f550cbeac947ee0858e"
 dependencies = [
  "cmake",
  "cxx",

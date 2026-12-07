@@ -93,6 +93,7 @@ impl IndexOutput {
 
         let status = store
             .syntax_index_status()
+            .or_else(|| store.syntax_index_activity())
             .unwrap_or_else(|| "No BVSS indexing errors".to_owned());
 
         self.log_range = range;
@@ -182,7 +183,9 @@ mod tests {
     use workspace::MultiWorkspace;
 
     #[gpui::test]
-    async fn syntax_index_does_not_report_progress_for_successful_work(cx: &mut TestAppContext) {
+    async fn syntax_index_success_does_not_append_diagnostics_or_open_panel(
+        cx: &mut TestAppContext,
+    ) {
         cx.update(|cx| {
             let settings = SettingsStore::test(cx);
             cx.set_global(settings);

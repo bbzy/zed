@@ -464,6 +464,16 @@ async fn syntax_symbols_remote_prebuild_keeps_heartbeat_and_file_requests_respon
         project.lsp_store().read(cx).syntax_index_status().is_none()
     }));
 
+    assert_eq!(
+        project
+            .read_with(cx, |project, cx| project
+                .lsp_store()
+                .read(cx)
+                .syntax_index_activity())
+            .as_deref(),
+        Some("Scanning files for BVSS")
+    );
+
     let client = project.read_with(cx, |project, cx| {
         project.remote_client().unwrap().read(cx).proto_client()
     });
@@ -488,6 +498,13 @@ async fn syntax_symbols_remote_prebuild_keeps_heartbeat_and_file_requests_respon
     cx.run_until_parked();
     assert!(project.read_with(cx, |project, cx| {
         project.lsp_store().read(cx).syntax_index_status().is_none()
+    }));
+    assert!(project.read_with(cx, |project, cx| {
+        project
+            .lsp_store()
+            .read(cx)
+            .syntax_index_activity()
+            .is_none()
     }));
 }
 
@@ -747,6 +764,7 @@ async fn syntax_symbols_remote_disconnect_during_sync_keeps_diagnostics_clear(
     cx.run_until_parked();
     let cursor = store.read_with(cx, |store, _| {
         assert_eq!(store.syntax_index_status(), None);
+        assert_eq!(store.syntax_index_activity(), None);
         let (range, _, lines) = store.syntax_index_log_since(0);
         assert!(lines.is_empty());
         range.end

@@ -422,6 +422,20 @@ impl ActivityIndicator {
                 tooltip_message: Some("Show Tree-sitter Index Log".to_owned()),
             });
         }
+        if let Some(message) = self
+            .project
+            .read(cx)
+            .lsp_store()
+            .read(cx)
+            .syntax_index_activity()
+        {
+            return Some(Content {
+                icon: ActivityIcon::LoadingSpinner,
+                message,
+                on_click: Some(Arc::new(|_, _, cx| cx.emit(Event::ShowIndexLog))),
+                tooltip_message: Some("Show Tree-sitter Index Log".to_owned()),
+            });
+        }
         // Show any language server has pending activity.
         {
             let mut pending_work = self.pending_language_server_work(cx);

@@ -1547,6 +1547,7 @@ impl LspStore {
         for query in index.remote_queries.lock().active.values() {
             query.abort();
         }
+        self.publish_syntax_index_progress(Default::default(), self.as_local().is_none(), cx);
         self.publish_syntax_index_progress(
             proto::UpdateSyntaxIndexProgress {
                 diagnostics_only: true,
@@ -1648,6 +1649,10 @@ impl LspStore {
         self.symbol_index.build_lock.clone()
     }
 
+    pub fn syntax_index_activity(&self) -> Option<String> {
+        self.symbol_index.progress.lock().activity.clone()
+    }
+
     pub fn syntax_index_status(&self) -> Option<String> {
         self.symbol_index.progress.lock().status.clone()
     }
@@ -1662,6 +1667,7 @@ impl LspStore {
     }
 
     pub(super) fn syntax_index_disconnected(&self, cx: &mut Context<Self>) {
+        self.publish_syntax_index_progress(Default::default(), true, cx);
         self.publish_syntax_index_progress(
             proto::UpdateSyntaxIndexProgress {
                 diagnostics_only: true,
@@ -1771,7 +1777,42 @@ impl LspStore {
         let (abort, cancellation) = AbortHandle::new_pair();
         let (sender, receiver) = futures::channel::oneshot::channel();
         cx.spawn(async move |this, cx| {
+            let scanning = || proto::UpdateSyntaxIndexProgress {
+                active: true,
+                status: Some("Scanning files for BVSS".into()),
+                ..Default::default()
+            };
+            let (mut progress, mut updates) = watch::channel(scanning());
+            let owner = obsolete_for_worker.clone();
+            let _progress_task = cx.spawn({
+                let this = this.clone();
+                async move |cx| {
+                    while updates.changed().await.is_ok() {
+                        if owner.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        let update = updates.borrow().clone();
+                        if this
+                            .update(cx, |store, cx| {
+                                store.publish_syntax_index_progress(update, false, cx)
+                            })
+                            .is_err()
+                        {
+                            break;
+                        }
+                        cx.background_executor()
+                            .timer(Duration::from_millis(100))
+                            .await;
+                    }
+                }
+            });
             let run = async {
+                if !obsolete_for_worker.load(Ordering::Relaxed) {
+                    this.update(cx, |store, cx| {
+                        store.publish_syntax_index_progress(scanning(), false, cx)
+                    })
+                    .map_err(Arc::new)?;
+                }
                 if !initial_scans.is_empty() {
                     futures::future::join_all(initial_scans).await;
                     worktrees = this
@@ -1790,6 +1831,7 @@ impl LspStore {
                         let obsolete = obsolete_for_worker.clone();
                         let lock = build_lock.clone();
                         let refresh = manual_refresh.clone();
+                        let mut reporter = progress;
                         async move {
                             let _guard = lock.lock().await;
                             let mut changed = HashMap::default();
@@ -1807,12 +1849,13 @@ impl LspStore {
                                 &obsolete,
                                 &changed,
                                 &refresh,
+                                &mut reporter,
                             )
                             .await;
-                            disk.map(Arc::new)
+                            (disk.map(Arc::new), reporter)
                         }
                     };
-                    let disk = cx
+                    let (disk, reporter) = cx
                         .background_executor()
                         .spawn_with_priority(Priority::Low, async move {
                             if use_blocking_worker {
@@ -1822,6 +1865,7 @@ impl LspStore {
                             }
                         })
                         .await;
+                    progress = reporter;
                     let disk = disk
                         .ok_or_else(|| Arc::new(anyhow::anyhow!("Syntax index build cancelled")))?;
                     let next = this
@@ -1873,12 +1917,24 @@ impl LspStore {
                     changes = next_changes;
                     worktrees = trees;
                     previous = Some(disk);
+                    let _ = progress.send(scanning());
                 }
             };
             let result = Abortable::new(run, cancellation)
                 .await
                 .unwrap_or_else(|_| Err(Arc::new(anyhow::anyhow!("Syntax index build cancelled"))));
             obsolete_for_worker.store(true, Ordering::Relaxed);
+            let _ = this.update(cx, |store, cx| {
+                if store
+                    .symbol_index
+                    .disk_build
+                    .lock()
+                    .as_ref()
+                    .is_none_or(|build| Arc::ptr_eq(&build.obsolete, &obsolete_for_worker))
+                {
+                    store.publish_syntax_index_progress(Default::default(), false, cx);
+                }
+            });
             let _ = sender.send(result);
         })
         .detach();
@@ -2413,6 +2469,7 @@ async fn build_disk_index(
     obsolete: &AtomicBool,
     changed: &HashMap<ProjectPath, bool>,
     refresh: &HashMap<worktree::WorktreeId, bool>,
+    progress: &mut watch::Sender<proto::UpdateSyntaxIndexProgress>,
 ) -> Option<DiskIndex> {
     let mut supported = HashMap::default();
     let mut failed_grammars = HashSet::default();
@@ -2715,6 +2772,9 @@ async fn build_disk_index(
                 fs.as_ref(),
                 refresh,
                 obsolete,
+                |update| {
+                    let _ = progress.send(update);
+                },
             )
             .await
         }
