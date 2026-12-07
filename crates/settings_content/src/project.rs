@@ -134,6 +134,7 @@ pub struct WorktreeSettingsContent {
     /// {
     ///   "file_scan_exclusions": [
     ///     "**/.git",
+    ///     "**/.kk",
     ///     "**/.svn",
     ///     "**/.hg",
     ///     "**/.jj",

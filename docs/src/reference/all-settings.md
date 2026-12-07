@@ -2884,6 +2884,7 @@ The result is still `)))` and not `))))))`, which is what it would be by default
 {
   "file_scan_exclusions": [
     "**/.git",
+    "**/.kk",
     "**/.svn",
     "**/.hg",
     "**/.jj",

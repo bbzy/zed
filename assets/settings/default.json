@@ -1681,6 +1681,7 @@
   // scans, file searches, and not be displayed in the project file tree. Takes precedence over `file_scan_inclusions`.
   "file_scan_exclusions": [
     "**/.git",
+    "**/.kk",
     "**/.svn",
     "**/.hg",
     "**/.jj",

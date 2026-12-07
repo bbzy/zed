@@ -74,6 +74,23 @@ fn assert_file_pattern_settings(setting: &str) {
 }
 
 #[test]
+fn test_default_repository_scan_exclusions() {
+    let content = SettingsContent::parse_json_with_comments(&settings::default_settings())
+        .expect("default settings");
+    let settings = WorktreeSettings::from_settings(&content);
+    for path in [
+        ".git/config",
+        "nested/.git/config",
+        ".kk/working_copy/owner-command.lock",
+        "nested/.kk/working_copy/owner-command.lock",
+    ] {
+        assert!(settings.is_path_excluded(rel_path(path)), "{path}");
+    }
+
+    assert!(!settings.is_path_excluded(rel_path("nested/src/main.rs")));
+}
+
+#[test]
 fn test_invalid_file_scan_exclusions() {
     assert_file_pattern_settings("file_scan_exclusions");
 }
