@@ -2352,13 +2352,14 @@ dependencies = [
 
 [[package]]
 name = "bvss"
-version = "0.1.0+9bfa1b7d"
-source = "git+file:///data/workspace/cargo-git/bvss/0.1.0+9bfa1b7d.git?rev=6070ce509a4edab4998e8a7cdee778a9ca6cea29#6070ce509a4edab4998e8a7cdee778a9ca6cea29"
+version = "0.1.0+98241172"
+source = "git+file:///data/workspace/cargo-git/bvss/0.1.0+98241172.git?rev=738e6c9402febd2733213a5095db59c874f79c7c#738e6c9402febd2733213a5095db59c874f79c7c"
 dependencies = [
  "cmake",
  "cxx",
  "cxx-build",
  "libsqlite3-sys",
+ "tree-sitter",
 ]
 
 [[package]]

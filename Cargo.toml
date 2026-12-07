@@ -385,7 +385,7 @@ install_cli = { path = "crates/install_cli" }
 journal = { path = "crates/journal" }
 json_schema_store = { path = "crates/json_schema_store" }
 keymap_editor = { path = "crates/keymap_editor" }
-bvss = { git = "file:///data/workspace/cargo-git/bvss/0.1.0+9bfa1b7d.git", rev = "6070ce509a4edab4998e8a7cdee778a9ca6cea29", features = ["bundled"] }
+bvss = { git = "file:///data/workspace/cargo-git/bvss/0.1.0+98241172.git", rev = "738e6c9402febd2733213a5095db59c874f79c7c", features = ["bundled"] }
 kk_embedded = { package = "kk-core", git = "file:///data/workspace/cargo-git/kk/4c1daff8c6feeb4ce7dd218945abfe11037af8e3.git", rev = "515c12902bf17b8c3d4aaed9adc0680e34b5a1ec", default-features = false, features = ["git", "watchman"] }
 kk_workbench = { path = "crates/kk_workbench" }
 kk_ui = { path = "crates/kk_ui" }
