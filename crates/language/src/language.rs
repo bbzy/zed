@@ -63,8 +63,9 @@ pub use language_core::{
     serialize_regex,
 };
 pub use language_registry::{
-    ExtensionLanguagesUpdateOutcome, LanguageLoader, LanguageName, LanguageRegistration,
-    LanguageRegistrationStatus, LanguageServerStatusUpdate, LoadedLanguage, ServerHealth,
+    ExtensionLanguagesUpdateOutcome, FileLanguageMatch, LanguageLoader, LanguageName,
+    LanguageRegistration, LanguageRegistrationStatus, LanguageServerStatusUpdate, LoadedLanguage,
+    ServerHealth,
 };
 use lsp::{
     CodeActionKind, InitializeParams, LanguageServerBinary, LanguageServerBinaryOptions, Uri,

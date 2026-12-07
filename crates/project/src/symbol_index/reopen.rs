@@ -88,7 +88,7 @@ impl Manifest {
             .map(|(i, (tree, full, _))| (tree.id(), (i, tree.abs_path().clone(), full.clone())))
             .collect();
         let mut hash = Sha256::new();
-        hash.update(b"zed-symbol-detection-v1");
+        hash.update(b"zed-symbol-detection-v2");
         hash.update(languages.file_detection_rules()?);
         let roots = worktrees
             .iter()

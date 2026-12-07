@@ -492,15 +492,32 @@ impl DiskLanguageSettings {
                 (*worktree == path.worktree_id && path.path.starts_with(prefix)).then_some(settings)
             })
             .unwrap_or(&self.global);
-        languages.language_for_file_with_settings(
-            path.path
-                .file_name()
-                .or_else(|| absolute_path.file_name().and_then(|name| name.to_str())),
+        let filename = path
+            .path
+            .file_name()
+            .or_else(|| absolute_path.file_name()?.to_str());
+        let matched = languages.file_language_match(
+            filename,
             &[full_path, absolute_path],
             content,
             path_style,
             settings,
-        )
+        )?;
+        if !matched.user_configured
+            && filename.is_some_and(|name| name.ends_with(".h"))
+            && languages
+                .language_name_for_id(matched.id)
+                .is_some_and(|name| name.as_ref() == "Objective-C")
+            && let Some(cpp) = languages.available_language_for_name("C++")
+            && cpp
+                .matcher()
+                .path_suffixes
+                .iter()
+                .any(|suffix| suffix.as_ref() == "h")
+        {
+            return Some(cpp.id());
+        }
+        Some(matched.id)
     }
 }
 
@@ -1268,8 +1285,8 @@ impl LspStore {
             &state,
             fs,
             languages.clone(),
-            settings,
-            worktrees,
+            settings.clone(),
+            worktrees.clone(),
             trace.clone(),
             cx,
         );
@@ -1297,6 +1314,7 @@ impl LspStore {
                     if let Some(path) = &source_path {
                         seen.insert(path.clone());
                     }
+                    let mut excluded_headers = Vec::new();
                     let mut overlays: Vec<_> = overlays.into_iter().collect();
                     overlays.sort_by(|left, right| left.0.cmp(&right.0));
                     for (path, snapshot) in overlays {
@@ -1306,11 +1324,44 @@ impl LspStore {
 
                         let disk_document = disk.entries.get(&path);
                         // A buffer in plain-text mode can still overlay a supported disk file.
-                        let kind = snapshot
-                            .language()
-                            .and_then(|language| SymbolLanguage::for_name(language.name().as_ref()))
-                            .or_else(|| disk_document.map(|document| document.kind));
-                        let Some(kind) = kind else { continue };
+                        let kind = if path
+                            .path
+                            .file_name()
+                            .is_some_and(|name| name.ends_with(".h"))
+                            && snapshot
+                                .language()
+                                .is_some_and(|language| language.name().as_ref() == "Objective-C")
+                        {
+                            worktrees
+                                .iter()
+                                .find(|(tree, _, _)| tree.id() == path.worktree_id)
+                                .and_then(|(tree, root, _)| {
+                                    let (full, absolute) = disk_paths(&path, tree, root);
+                                    settings.language(
+                                        &languages,
+                                        &path,
+                                        &full,
+                                        &absolute,
+                                        tree.path_style(),
+                                        snapshot.as_rope(),
+                                    )
+                                })
+                                .and_then(|id| languages.language_name_for_id(id))
+                                .and_then(|name| SymbolLanguage::for_name(name.as_ref()))
+                        } else {
+                            snapshot
+                                .language()
+                                .and_then(|language| {
+                                    SymbolLanguage::for_name(language.name().as_ref())
+                                })
+                                .or_else(|| disk_document.map(|document| document.kind))
+                        };
+                        let Some(kind) = kind else {
+                            if disk_document.is_some() {
+                                excluded_headers.push(path);
+                            }
+                            continue;
+                        };
                         if disk_document
                             .is_some_and(|document| document.matches_snapshot(&snapshot, kind))
                         {
@@ -1330,10 +1381,9 @@ impl LspStore {
                     if let Some(trace) = &trace {
                         trace.record("index_ready", format_args!("indexed={}", files.len()));
                     }
-                    let bellevue = disk
-                        .bellevue
-                        .as_ref()
-                        .and_then(|generation| generation.overlay(&files, source_kind));
+                    let bellevue = disk.bellevue.as_ref().and_then(|generation| {
+                        generation.overlay(&files, source_kind, &excluded_headers)
+                    });
                     anyhow::Ok(ProjectIndex {
                         bellevue,
                         source_path,

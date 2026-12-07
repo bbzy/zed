@@ -49,7 +49,7 @@ impl AvailableLanguage {
 pub(super) struct AvailableLanguages(Vec<AvailableLanguage>);
 
 #[derive(Copy, Clone, Default)]
-enum LanguageMatchPrecedence {
+pub(super) enum LanguageMatchPrecedence {
     #[default]
     Undetermined,
     PathOrContent(usize),
@@ -120,14 +120,6 @@ impl AvailableLanguages {
             .iter()
             .filter_map(|language| (!language.loaded).then_some(language.name.clone()))
             .collect()
-    }
-
-    #[cfg(any(test, feature = "test-support"))]
-    pub(super) fn name_for_id(&self, id: LanguageId) -> Option<LanguageName> {
-        self.0
-            .iter()
-            .find(|language| language.id == id)
-            .map(|language| language.name.clone())
     }
 
     pub(super) fn get_language(&self, id: LanguageId) -> Option<&AvailableLanguage> {
@@ -221,6 +213,7 @@ impl AvailableLanguages {
                 | LanguageMatchPrecedence::PathOrContent(_) => None,
             },
         )
+        .map(|(id, _)| id)
     }
 
     pub(super) fn find_by_name_or_extension(&self, string: &str) -> Option<LanguageId> {
@@ -244,6 +237,7 @@ impl AvailableLanguages {
                 LanguageMatchPrecedence::UserConfigured(_) => None,
             }
         })
+        .map(|(id, _)| id)
     }
 
     pub(super) fn find_for_file(
@@ -252,7 +246,7 @@ impl AvailableLanguages {
         paths: &[&Path],
         content: Option<&Rope>,
         user_file_types: Option<&FxHashMap<Arc<str>, (GlobSet, Vec<String>)>>,
-    ) -> Option<LanguageId> {
+    ) -> Option<(LanguageId, LanguageMatchPrecedence)> {
         // `Path.extension()` returns None for files with a leading '.'
         // and no other extension which is not the desired behavior here,
         // as we want `.zshrc` to result in extension being `Some("zshrc")`
@@ -345,7 +339,7 @@ impl AvailableLanguages {
             &LanguageMatcher,
             LanguageMatchPrecedence,
         ) -> Option<LanguageMatchPrecedence>,
-    ) -> Option<LanguageId> {
+    ) -> Option<(LanguageId, LanguageMatchPrecedence)> {
         self.0
             .iter()
             .rev()
@@ -403,6 +397,6 @@ impl AvailableLanguages {
                     }
                 }
             })
-            .map(|(available_language, _)| available_language.id())
+            .map(|(language, score)| (language.id(), score))
     }
 }

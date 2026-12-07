@@ -10,7 +10,7 @@ pub(super) fn cpp_language() -> Arc<Language> {
         LanguageConfig {
             name: "C++".into(),
             matcher: LanguageMatcher {
-                path_suffixes: vec!["cpp".into(), "hpp".into()],
+                path_suffixes: vec!["cpp".into(), "hpp".into(), "h".into()],
                 ..Default::default()
             }
             .into(),
@@ -1378,19 +1378,76 @@ async fn syntax_index_bvss_queries_without_source_archive(cx: &mut TestAppContex
     assert!(!root.join(".tree-sitter").exists());
 }
 
+fn register_objc_headers(project: &Entity<Project>, cx: &TestAppContext) {
+    project.read_with(cx, |project, _| {
+        project.languages().register_test_language(LanguageConfig {
+            name: "Objective-C".into(),
+            matcher: LanguageMatcher {
+                path_suffixes: vec!["h".into()],
+                ..Default::default()
+            }
+            .into(),
+            ..Default::default()
+        });
+    });
+}
+
+#[gpui::test]
+async fn ambiguous_headers_preserve_explicit_language_choices(cx: &mut TestAppContext) {
+    let (fs, project, _) = setup(cx).await;
+    register_objc_headers(&project, cx);
+    cx.update(|cx| {
+        SettingsStore::update_global(cx, |store, cx| {
+            store
+                .set_user_settings(r#"{"file_types":{"Objective-C":["pinned.h"]}}"#, cx)
+                .unwrap()
+        })
+    });
+    fs.insert_tree(
+        "/symbols",
+        json!({
+            "pinned.h": "struct Pinned {};",
+            "default.h": "struct DefaultHeader {};",
+            "marked.h": "// -*- mode: Objective-C; -*-\nstruct Marked {};",
+            "cpp.h": "// -*- mode: C++; -*-\nstruct CppHeader {};"
+        }),
+    )
+    .await;
+    cx.run_until_parked();
+    let disk = scheduled_prebuild(&project, cx).await.unwrap();
+    for (file, included) in [
+        ("default.h", true),
+        ("pinned.h", false),
+        ("marked.h", false),
+        ("cpp.h", true),
+    ] {
+        assert_eq!(
+            disk.entries
+                .iter()
+                .any(|(path, _)| path.path.as_unix_str() == file),
+            included,
+            "{file}"
+        );
+    }
+}
+
 #[gpui::test]
 async fn syntax_index_bvss_keeps_unsaved_header_in_query_view(cx: &mut TestAppContext) {
-    let (_fs, project, buffer) = setup(cx).await;
+    let (fs, project, buffer) = setup(cx).await;
+    register_objc_headers(&project, cx);
+    fs.insert_file("/symbols/edit.h", b"struct Editable {};".to_vec())
+        .await;
     let header = project
         .update(cx, |project, cx| {
-            project.open_local_buffer("/symbols/widget.hpp", cx)
+            project.open_local_buffer("/symbols/edit.h", cx)
         })
         .await
         .unwrap();
     header.update(cx, |header, cx| {
-        header.set_text("struct Widget { int edit_only(); };", cx)
+        assert_eq!(header.language().unwrap().name().as_ref(), "Objective-C");
+        header.set_text("struct Editable { int edit_only(); };", cx)
     });
-    let source = "/*😀*/ int use(Widget* widget) { return widget->edit_only(); }";
+    let source = "/*😀*/ int use(Editable* widget) { return widget->edit_only(); }";
     buffer.update(cx, |buffer, cx| buffer.set_text(source, cx));
     let offset = source.find("edit_only").unwrap();
     let store = project.read_with(cx, |project, _| project.lsp_store.clone());

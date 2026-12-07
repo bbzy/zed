@@ -27,10 +27,7 @@ async fn setup_with_index(
     Entity<Buffer>,
     Entity<crate::HeadlessProject>,
 ) {
-    let fs = FakeFs::new(server_cx.executor());
-    fs.insert_tree(
-        "/remote-symbols",
-        json!({
+    setup_with_tree(json!({
             "include": {"widget.hpp": "struct Widget { void reset(); int field; };"},
             "src": {
                 "widget.cpp": "#include \"../include/widget.hpp\"\nvoid Widget::reset() {}",
@@ -38,9 +35,21 @@ async fn setup_with_index(
             },
             ".gitignore": "ignored.hpp\n",
             "ignored.hpp": "struct Ignored {};"
-        }),
-    )
-    .await;
+        }), enabled, cx, server_cx).await
+}
+
+async fn setup_with_tree(
+    files: serde_json::Value,
+    enabled: bool,
+    cx: &mut TestAppContext,
+    server_cx: &mut TestAppContext,
+) -> (
+    Entity<Project>,
+    Entity<Buffer>,
+    Entity<crate::HeadlessProject>,
+) {
+    let fs = FakeFs::new(server_cx.executor());
+    fs.insert_tree("/remote-symbols", files).await;
     let (project, headless) = init_test_with_fs(fs, cx, server_cx).await;
     let language = Arc::new(Language::new(
         LanguageConfig {
@@ -55,6 +64,15 @@ async fn setup_with_index(
         Some(tree_sitter_cpp::LANGUAGE.into()),
     ));
     let server_languages = headless.read_with(server_cx, |project, _| project.languages.clone());
+    server_languages.register_test_language(LanguageConfig {
+        name: "Objective-C".into(),
+        matcher: LanguageMatcher {
+            path_suffixes: vec!["h".into()],
+            ..Default::default()
+        }
+        .into(),
+        ..Default::default()
+    });
     assert!(
         server_languages
             .language_for_name("C++")
@@ -85,6 +103,30 @@ async fn setup_with_index(
         .unwrap();
     cx.run_until_parked();
     (project, buffer, headless)
+}
+
+#[gpui::test]
+async fn syntax_symbols_remote_follows_unique_ptr_through_ambiguous_header(
+    cx: &mut TestAppContext,
+    server_cx: &mut TestAppContext,
+) {
+    let source = "#include \"../include/holder.h\"\nusing namespace App; void Holder::run() { data->model.clear(); }";
+    let (project, buffer, _) = setup_with_tree(json!({
+        "include": {"holder.h": "namespace App { struct Model { void clear(); }; struct Data { Model model; }; struct Holder { std::unique_ptr<Data> data; void run(); }; }"},
+        "src": {"main.cpp": source, "model.cpp": "namespace App { void Model::clear() {} }"}
+    }), true, cx, server_cx).await;
+    let offset = source.find("clear").unwrap();
+    let targets = project
+        .update(cx, |project, cx| project.definitions(&buffer, offset, cx))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(targets.len(), 1);
+    targets[0].target.buffer.read_with(cx, |buffer, _| {
+        assert_eq!(buffer.file().unwrap().path().as_unix_str(), "src/model.cpp");
+        let range = targets[0].target.range.to_offset(&buffer.snapshot());
+        assert_eq!(&buffer.text()[range], "clear");
+    });
 }
 
 #[gpui::test(iterations = 10)]

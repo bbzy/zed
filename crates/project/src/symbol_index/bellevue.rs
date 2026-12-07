@@ -426,19 +426,39 @@ impl Generation {
         }))
     }
 
-    pub fn overlay(&self, files: &[IndexedFile], kind: SymbolLanguage) -> Option<Query> {
-        self.families[usize::from(kind != SymbolLanguage::Cpp)].overlay(files, kind)
+    pub fn overlay(
+        &self,
+        files: &[IndexedFile],
+        kind: SymbolLanguage,
+        excluded: &[ProjectPath],
+    ) -> Option<Query> {
+        self.families[usize::from(kind != SymbolLanguage::Cpp)].overlay(files, kind, excluded)
     }
 }
 
 impl FamilyIndex {
-    fn overlay(&self, files: &[IndexedFile], kind: SymbolLanguage) -> Option<Query> {
+    fn overlay(
+        &self,
+        files: &[IndexedFile],
+        kind: SymbolLanguage,
+        excluded: &[ProjectPath],
+    ) -> Option<Query> {
         let state = self.writer.lock();
         if !Arc::ptr_eq(state.generation.as_ref()?, &self.generation) {
             return None;
         }
         let mut view = state.database.view();
         drop(state);
+        for path in excluded {
+            let key = absolute(&self.roots, path)?;
+            if self
+                .owners
+                .get(&key)
+                .is_some_and(|(owner, _)| owner == path)
+            {
+                view.remove(&key);
+            }
+        }
         let mut paths: HashMap<String, ProjectPath> = HashMap::default();
         let mut source = None;
         // Nested roots can assign different grammars to one filesystem path.
@@ -694,14 +714,16 @@ mod tests {
                 ),
             },
         ];
-        let query = view.overlay(&files, SymbolLanguage::Cpp).unwrap();
+        let query = view.overlay(&files, SymbolLanguage::Cpp, &[]).unwrap();
         assert_eq!(query.snapshot.named("chosen_function").len(), 1);
         assert!(query.snapshot.named("otherRoot").is_empty());
         assert_eq!(query.paths[key], (child, rel_path("source")).into());
         let mut same = files;
         same.swap(0, 1);
         same[1].document = same[0].document.clone();
-        let query = view.overlay(&same, SymbolLanguage::JavaScript).unwrap();
+        let query = view
+            .overlay(&same, SymbolLanguage::JavaScript, &[])
+            .unwrap();
         let matches = query.snapshot.named("otherRoot");
         assert_eq!(matches.len(), 1);
         assert_eq!(matches[0].revision, "wrong-root");

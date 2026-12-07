@@ -42,6 +42,12 @@ pub struct LanguageRegistry {
     lsp_binary_status_tx: ServerStatusSender,
 }
 
+/// The selected language and whether an explicit file type rule selected it.
+pub struct FileLanguageMatch {
+    pub id: LanguageId,
+    pub user_configured: bool,
+}
+
 /// A language to register with [`LanguageRegistry::update_extension_languages`].
 pub struct LanguageRegistration {
     pub name: LanguageName,
@@ -675,9 +681,12 @@ impl LanguageRegistry {
         async move { rx.await? }
     }
 
-    #[cfg(any(test, feature = "test-support"))]
     pub fn language_name_for_id(&self, id: LanguageId) -> Option<LanguageName> {
-        self.state.read().available_languages.name_for_id(id)
+        self.state
+            .read()
+            .available_languages
+            .get_language(id)
+            .map(AvailableLanguage::name)
     }
 
     pub fn language_name_for_extension(self: &Arc<Self>, extension: &str) -> Option<LanguageName> {
@@ -753,6 +762,18 @@ impl LanguageRegistry {
         path_style: PathStyle,
         settings: &crate::language_settings::AllLanguageSettings,
     ) -> Option<LanguageId> {
+        self.file_language_match(filename, paths, content, path_style, settings)
+            .map(|matched| matched.id)
+    }
+
+    pub fn file_language_match(
+        self: &Arc<Self>,
+        filename: Option<&str>,
+        paths: &[&Path],
+        content: Option<&Rope>,
+        path_style: PathStyle,
+        settings: &crate::language_settings::AllLanguageSettings,
+    ) -> Option<FileLanguageMatch> {
         let mut normalized = SmallVec::<[PathBuf; 2]>::new();
         if path_style.is_windows() {
             normalized.extend(paths.iter().filter_map(|path| {
@@ -766,7 +787,17 @@ impl LanguageRegistry {
             .copied()
             .chain(normalized.iter().map(PathBuf::as_path))
             .collect::<SmallVec<[_; 4]>>();
-        self.language_for_file_internal(filename, &paths, content, Some(&settings.file_types))
+        self.state
+            .read()
+            .available_languages
+            .find_for_file(filename, &paths, content, Some(&settings.file_types))
+            .map(|(id, score)| FileLanguageMatch {
+                id,
+                user_configured: matches!(
+                    score,
+                    crate::available_languages::LanguageMatchPrecedence::UserConfigured(_)
+                ),
+            })
     }
 
     pub fn language_for_file_path(self: &Arc<Self>, path: &Path) -> Option<LanguageId> {
@@ -802,12 +833,11 @@ impl LanguageRegistry {
         content: Option<&Rope>,
         user_file_types: Option<&FxHashMap<Arc<str>, (GlobSet, Vec<String>)>>,
     ) -> Option<LanguageId> {
-        self.state.read().available_languages.find_for_file(
-            filename,
-            paths,
-            content,
-            user_file_types,
-        )
+        self.state
+            .read()
+            .available_languages
+            .find_for_file(filename, paths, content, user_file_types)
+            .map(|(id, _)| id)
     }
 
     #[ztracing::instrument(skip_all)]
