@@ -57,6 +57,14 @@ enum LanguageMatchPrecedence {
 }
 
 impl AvailableLanguages {
+    pub(super) fn detection_rules(
+        &self,
+    ) -> impl Iterator<Item = (&LanguageName, &Option<Arc<str>>, &LanguageMatcher)> {
+        self.0
+            .iter()
+            .map(|language| (&language.name, &language.grammar, language.matcher.as_ref()))
+    }
+
     pub(super) fn register(
         &mut self,
         name: LanguageName,

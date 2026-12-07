@@ -576,6 +576,17 @@ impl LanguageRegistry {
         self.state.read().language_settings.clone()
     }
 
+    /// Ordered inputs to path, first-line, and modeline matching across app launches.
+    pub fn file_detection_rules(&self) -> serde_json::Result<Vec<u8>> {
+        let state = self.state.read();
+        serde_json::to_vec(
+            &state
+                .available_languages
+                .detection_rules()
+                .collect::<Vec<_>>(),
+        )
+    }
+
     pub fn language_names(&self) -> Vec<LanguageName> {
         let state = self.state.read();
         let mut result = state.available_languages.unloaded_language_names();

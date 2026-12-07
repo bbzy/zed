@@ -1,5 +1,6 @@
 mod bellevue;
 mod progress;
+mod reopen;
 
 use crate::{
     Completion, CompletionResponse, CompletionSource, LocationLink, LspStore, Project, ProjectPath,
@@ -308,6 +309,7 @@ struct DiskGeneration {
 }
 
 struct DiskIndex {
+    manifest: Option<Arc<reopen::Manifest>>,
     warning: Option<String>,
     watches: sum_tree::TreeMap<ProjectPath, Arc<fs::fs_watcher::DirectoryWatch>>,
     bellevue: Option<bellevue::Generation>,
@@ -323,8 +325,9 @@ struct DiskIndex {
     build_thread: std::thread::ThreadId,
 }
 
-#[derive(Clone)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 struct DiskIndexEntry {
+    stamp: Option<reopen::FileStamp>,
     kind: SymbolLanguage,
     digest: [u8; 32],
 }
@@ -2430,7 +2433,13 @@ async fn build_disk_index(
         }
     }
 
-    let previous_bellevue = previous.and_then(|disk| disk.bellevue.as_ref());
+    let previous_bellevue = previous
+        .and_then(|disk| disk.bellevue.as_ref())
+        .filter(|index| {
+            worktrees
+                .first()
+                .is_some_and(|(tree, _, _)| tree.abs_path() == &index.root)
+        });
     let reusable = previous.filter(|disk| {
         disk.generation.settings == generation.settings
             && disk.generation.languages == generation.languages
@@ -2438,6 +2447,31 @@ async fn build_disk_index(
             && disk.failed_grammars == failed_grammars
             && previous_bellevue.is_some()
     });
+    let writers = worktrees
+        .first()
+        .map(|(tree, _, _)| {
+            bellevue::Writers::open(tree.abs_path(), fs.is_fake(), previous_bellevue)
+        })
+        .transpose();
+    let open_writers = writers.as_ref().ok().and_then(Option::as_ref);
+    let previous_manifest = reusable
+        .and_then(|disk| disk.manifest.as_ref())
+        .filter(|manifest| manifest.matches_roots(worktrees));
+    let manifest = previous_manifest.cloned().or_else(|| {
+        open_writers.filter(|writers| cfg!(unix) && writers.persisted())?;
+        reopen::Manifest::open(worktrees, settings, languages)
+            .log_err()
+            .map(Arc::new)
+    });
+    let saved = if reusable.is_none() && refresh.is_empty() {
+        manifest
+            .as_ref()
+            .zip(open_writers)
+            .and_then(|(manifest, writers)| manifest.load(worktrees, writers).log_err())
+            .unwrap_or_default()
+    } else {
+        HashMap::default()
+    };
     let mut entries = reusable
         .map(|disk| disk.entries.clone())
         .unwrap_or_default();
@@ -2452,6 +2486,7 @@ async fn build_disk_index(
         .map(|grammar| format!("BVSS could not load the {} grammar", grammar.name()));
     let mut retry_needed = false;
     let mut reads = 0;
+    let mut cache_hits = 0;
     // Retain a bounded amount of decoded input to avoid reopening small change batches.
     let mut sources = HashMap::default();
     let mut source_bytes = 0;
@@ -2566,6 +2601,22 @@ async fn build_disk_index(
                     worktree_id: tree.id(),
                     path: file,
                 };
+                let absolute = tree.absolutize(&path.path);
+                let stamp = manifest
+                    .as_ref()
+                    .and_then(|_| reopen::FileStamp::read(&absolute));
+                if let Some(entry) = saved.get(&path)
+                    && stamp.is_some()
+                    && stamp == entry.stamp
+                    && supported
+                        .values()
+                        .any(|language| language.name().as_ref() == entry.kind.name())
+                {
+                    touched.insert(path.clone());
+                    cache_hits += 1;
+                    entries.insert(path, entry.clone());
+                    continue;
+                }
                 reads += 1;
                 match read_disk_document(
                     fs.as_ref(),
@@ -2584,6 +2635,9 @@ async fn build_disk_index(
                         entries.insert(
                             path.clone(),
                             DiskIndexEntry {
+                                stamp: stamp.filter(|before| {
+                                    reopen::FileStamp::read(&absolute).as_ref() == Some(before)
+                                }),
                                 kind: document.kind,
                                 digest,
                             },
@@ -2649,19 +2703,41 @@ async fn build_disk_index(
     if let Some(trace) = trace {
         trace.record("disk_index_ready", format_args!("reads={reads}"));
     }
-    let bellevue = match bellevue::Generation::reconcile(
-        worktrees,
-        &entries,
-        previous_bellevue,
-        reusable.map(|_| &touched),
-        &sources,
-        fs.as_ref(),
-        refresh,
-        obsolete,
-    )
-    .await
-    {
-        Ok(generation) => generation,
+    let synchronized = match writers {
+        Ok(Some(writers)) => {
+            bellevue::Generation::reconcile(
+                &writers,
+                worktrees,
+                &entries,
+                previous_bellevue,
+                reusable.map(|_| &touched),
+                &sources,
+                fs.as_ref(),
+                refresh,
+                obsolete,
+            )
+            .await
+        }
+        Ok(None) => Ok(None),
+        Err(error) => Err(error),
+    };
+    let bellevue = match synchronized {
+        Ok(bellevue) => {
+            let unchanged_manifest =
+                cache_hits > 0 && cache_hits == touched.len() && cache_hits == saved.len();
+            if bellevue.is_some()
+                && generation.languages == languages.language_configuration_version()
+                && !unchanged_manifest
+                && !retry_needed
+                && !obsolete.load(Ordering::Relaxed)
+                && let Some(manifest) = &manifest
+            {
+                manifest
+                    .publish(&entries, previous_manifest.map(|_| &touched))
+                    .log_err();
+            }
+            bellevue
+        }
         Err(error) => {
             warning = Some(format!("BVSS synchronization failed: {error:#}"));
             log::warn!("Preparing BVSS symbol index: {error:#}");
@@ -2670,6 +2746,7 @@ async fn build_disk_index(
         }
     };
     Some(DiskIndex {
+        manifest,
         incomplete,
         warning,
         watches,

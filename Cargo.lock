@@ -14614,6 +14614,7 @@ dependencies = [
  "smol",
  "snippet",
  "snippet_provider",
+ "sqlez",
  "sum_tree",
  "task",
  "tempfile",

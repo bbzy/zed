@@ -13,7 +13,7 @@ use std::{
 use sum_tree::TreeMap;
 use text::{OffsetUtf16, Rope};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub(super) enum SymbolLanguage {
     Cpp,
     JavaScript,
@@ -37,7 +37,7 @@ impl SymbolLanguage {
         Self::ALL.into_iter().find(|kind| kind.name() == name)
     }
 
-    fn grammar(self) -> &'static str {
+    pub(super) fn grammar(self) -> &'static str {
         match self {
             Self::Cpp => "cpp",
             Self::JavaScript => "javascript",
@@ -68,12 +68,16 @@ fn absolute(roots: &Roots, path: &ProjectPath) -> Option<String> {
 }
 
 struct Writer {
-    _lease: Option<std::fs::File>,
     database: bvss::DiskIndex,
+    // Keep the lock until SQLite has closed its exclusive connection.
+    lease: Option<std::fs::File>,
     generation: Option<Arc<()>>,
 }
 
-pub(super) struct Generation([FamilyIndex; 2]);
+pub(super) struct Generation {
+    pub(super) root: Arc<Path>,
+    families: [FamilyIndex; 2],
+}
 
 struct FamilyIndex {
     writer: Arc<Mutex<Writer>>,
@@ -81,6 +85,13 @@ struct FamilyIndex {
     roots: Roots,
     owners: TreeMap<String, (ProjectPath, String)>,
     shadowed: Vec<IndexedFile>,
+}
+
+pub(super) fn cache_path(root: &Path, suffix: &str) -> PathBuf {
+    let key = Sha256::digest(root.as_os_str().as_encoded_bytes());
+    paths::database_dir()
+        .join("bvss")
+        .join(format!("{key:x}-{suffix}"))
 }
 
 fn open_database(path: &Path) -> Result<bvss::DiskIndex> {
@@ -106,8 +117,84 @@ async fn disk_text(
     Ok(text.into())
 }
 
+pub(super) struct Writers([Arc<Mutex<Writer>>; 2]);
+
+impl Writers {
+    pub fn open(root: &Path, in_memory: bool, previous: Option<&Generation>) -> Result<Self> {
+        if let Some(previous) = previous {
+            return Ok(Self(
+                previous
+                    .families
+                    .each_ref()
+                    .map(|index| index.writer.clone()),
+            ));
+        }
+        let open = |cpp: bool| -> Result<Arc<Mutex<Writer>>> {
+            let mut lease = None;
+            let database = if in_memory {
+                open_database(Path::new(":memory:"))?
+            } else {
+                let path = cache_path(root, if cpp { "cpp.sqlite" } else { "js.sqlite" });
+                let cache = (|| -> Result<bvss::DiskIndex> {
+                    let directory = path.parent().context("Missing BVSS cache directory")?;
+                    std::fs::create_dir_all(directory)?;
+                    let lock = std::fs::File::options()
+                        .create(true)
+                        .truncate(false)
+                        .write(true)
+                        .open(path.with_extension("lock"))?;
+                    lock.try_lock()?;
+                    lease = Some(lock);
+                    let filename = path.to_str().context("Non-UTF-8 BVSS cache path")?;
+                    match bvss::DiskIndex::open(filename) {
+                        Ok(index) => Ok(index),
+                        Err(bvss::DiskIndexError::RebuildRequired) => {
+                            let replacement = tempfile::NamedTempFile::new_in(directory)?;
+                            drop(open_database(replacement.path())?);
+                            replacement.persist(&path)?;
+                            open_database(&path)
+                        }
+                        Err(error) => anyhow::bail!("Opening BVSS database: {error:?}"),
+                    }
+                })();
+                match cache {
+                    Ok(database) => database,
+                    Err(error) => {
+                        log::warn!("BVSS disk cache unavailable ({error:#}), indexing in memory");
+                        lease = None;
+                        open_database(Path::new(":memory:"))?
+                    }
+                }
+            };
+            Ok(Arc::new(Mutex::new(Writer {
+                database,
+                generation: None,
+                lease,
+            })))
+        };
+        Ok(Self([open(true)?, open(false)?]))
+    }
+
+    pub fn persisted(&self) -> bool {
+        self.0.iter().all(|writer| writer.lock().lease.is_some())
+    }
+
+    pub fn revisions(&self) -> [HashMap<String, String>; 2] {
+        self.0.each_ref().map(|writer| {
+            writer
+                .lock()
+                .database
+                .entries()
+                .into_iter()
+                .map(|entry| (entry.path, entry.revision))
+                .collect()
+        })
+    }
+}
+
 impl Generation {
     pub async fn reconcile(
+        writers: &Writers,
         worktrees: &[super::SymbolRoot],
         entries: &TreeMap<ProjectPath, DiskIndexEntry>,
         previous: Option<&Self>,
@@ -216,59 +303,7 @@ impl Generation {
                 }
             }
             let generation = Arc::new(());
-            let writer = if let Some(previous) = previous {
-                previous.writer.clone()
-            } else {
-                let mut lease = None;
-                let database = if fs.is_fake() {
-                    open_database(Path::new(":memory:"))?
-                } else {
-                    let root = worktrees
-                        .first()
-                        .context("Missing BVSS project root")?
-                        .0
-                        .abs_path();
-                    let key = Sha256::digest(root.as_os_str().as_encoded_bytes());
-                    let directory = paths::database_dir().join("bvss");
-                    let path = directory
-                        .join(format!("{key:x}-{}.sqlite", if cpp { "cpp" } else { "js" }));
-                    let cache = (|| -> Result<bvss::DiskIndex> {
-                        std::fs::create_dir_all(&directory)?;
-                        let lock = std::fs::File::options()
-                            .create(true)
-                            .truncate(false)
-                            .write(true)
-                            .open(path.with_extension("lock"))?;
-                        lock.try_lock()?;
-                        lease = Some(lock);
-                        let filename = path.to_str().context("Non-UTF-8 BVSS cache path")?;
-                        match bvss::DiskIndex::open(filename) {
-                            Ok(index) => Ok(index),
-                            Err(bvss::DiskIndexError::RebuildRequired) => {
-                                let replacement = tempfile::NamedTempFile::new_in(&directory)?;
-                                drop(open_database(replacement.path())?);
-                                replacement.persist(&path)?;
-                                open_database(&path)
-                            }
-                            Err(error) => anyhow::bail!("Opening BVSS database: {error:?}"),
-                        }
-                    })();
-                    match cache {
-                        Ok(database) => database,
-                        Err(error) => {
-                            log::warn!(
-                                "BVSS disk cache unavailable ({error:#}), indexing in memory"
-                            );
-                            open_database(Path::new(":memory:"))?
-                        }
-                    }
-                };
-                Arc::new(Mutex::new(Writer {
-                    database,
-                    generation: None,
-                    _lease: lease,
-                }))
-            };
+            let writer = writers.0[usize::from(!cpp)].clone();
             writer.lock().generation = None;
             let mut remaining: HashMap<_, _> = if touched.is_some() {
                 prior_rows
@@ -323,14 +358,17 @@ impl Generation {
                 shadowed,
             })
         };
-        Ok(Some(Self([
-            build(true, previous.map(|p| &p.0[0])).await?,
-            build(false, previous.map(|p| &p.0[1])).await?,
-        ])))
+        Ok(Some(Self {
+            root: worktrees[0].0.abs_path().clone(),
+            families: [
+                build(true, previous.map(|p| &p.families[0])).await?,
+                build(false, previous.map(|p| &p.families[1])).await?,
+            ],
+        }))
     }
 
     pub fn overlay(&self, files: &[IndexedFile], kind: SymbolLanguage) -> Option<Query> {
-        self.0[usize::from(kind != SymbolLanguage::Cpp)].overlay(files, kind)
+        self.families[usize::from(kind != SymbolLanguage::Cpp)].overlay(files, kind)
     }
 }
 
@@ -576,7 +614,7 @@ mod tests {
             writer: Arc::new(Mutex::new(Writer {
                 database,
                 generation: Some(generation),
-                _lease: None,
+                lease: None,
             })),
         };
         let files = [

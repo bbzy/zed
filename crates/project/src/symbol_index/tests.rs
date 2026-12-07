@@ -859,6 +859,7 @@ async fn syntax_index_keeps_clean_overlays_and_avoids_navigation_from_an_incompl
         let mut jobs = store.symbol_index.jobs.lock();
         let disk = jobs.disk.as_ref().unwrap();
         jobs.disk = Some(Arc::new(DiskIndex {
+            manifest: None,
             incomplete: false,
             warning: None,
             watches: Default::default(),
@@ -1435,4 +1436,158 @@ async fn syntax_index_bvss_keeps_unsaved_header_in_query_view(cx: &mut TestAppCo
         .unwrap();
     assert_eq!(links.len(), 1);
     assert_eq!(links[0].target.buffer, header);
+}
+
+#[cfg(unix)]
+#[gpui::test]
+async fn syntax_index_reopens_persisted_project(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    cx.update(|cx| {
+        let settings = SettingsStore::test(cx);
+        cx.set_global(settings);
+        release_channel::init(semver::Version::new(0, 0, 0), cx);
+    });
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().canonicalize().unwrap();
+    let main = root.join("main.cpp");
+    let target = root.join("target.cpp");
+    let source = "void call() { old_target(); new_target(); }";
+    std::fs::write(&main, source).unwrap();
+    std::fs::write(&target, "void old_target() {}").unwrap();
+    std::fs::write(root.join("deleted.cpp"), "void removed() {}").unwrap();
+    std::fs::write(root.join("before.cpp"), "void renamed() {}").unwrap();
+    let manifest = bellevue::cache_path(&root, "files.sqlite");
+    for stage in [
+        "cold",
+        "unchanged",
+        "legacy",
+        "corrupt",
+        "missing_database",
+        "settings",
+        "changed",
+    ] {
+        match stage {
+            "settings" => cx.update(|cx| {
+                SettingsStore::update_global(cx, |store, cx| {
+                    store
+                        .set_user_settings(r#"{"modeline_lines":0}"#, cx)
+                        .unwrap();
+                })
+            }),
+            "legacy" => std::fs::remove_file(&manifest).unwrap(),
+            "corrupt" => std::fs::write(&manifest, b"broken manifest").unwrap(),
+            "missing_database" => {
+                std::fs::remove_file(bellevue::cache_path(&root, "cpp.sqlite")).unwrap()
+            }
+            _ => {}
+        }
+        if stage == "changed" {
+            let mtime = target.metadata().unwrap().modified().unwrap();
+            std::fs::write(&target, "void new_target() {}").unwrap();
+            std::fs::File::options()
+                .write(true)
+                .open(&target)
+                .unwrap()
+                .set_modified(mtime)
+                .unwrap();
+            std::fs::remove_file(root.join("deleted.cpp")).unwrap();
+            std::fs::rename(root.join("before.cpp"), root.join("after.cpp")).unwrap();
+            std::fs::write(root.join("added.cpp"), "void added() {}").unwrap();
+        }
+        let project = Project::test(fs::RealFs::new(cx.executor()), [root.as_path()], cx).await;
+        cx.executor().advance_clock(Duration::from_millis(250));
+        cx.run_until_parked();
+        set_tree_sitter(&project, true, cx);
+        project.read_with(cx, |project, _| project.languages().add(cpp_language()));
+        let disk = scheduled_prebuild(&project, cx).await.unwrap();
+        assert_eq!(disk.warning, None);
+        let buffer = project
+            .update(cx, |project, cx| project.open_local_buffer(&main, cx))
+            .await
+            .unwrap();
+        let name = if stage == "changed" {
+            "new_target"
+        } else {
+            "old_target"
+        };
+        let result = project
+            .update(cx, |project, cx| {
+                project.definitions(&buffer, source.find(name).unwrap(), cx)
+            })
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(result.len(), 1);
+        if stage == "changed" {
+            let stale = project
+                .update(cx, |project, cx| {
+                    project.definitions(&buffer, source.find("old_target").unwrap(), cx)
+                })
+                .await
+                .unwrap();
+            assert!(stale.is_none_or(|links| links.is_empty()));
+        }
+        let names: Vec<_> = disk
+            .entries
+            .iter()
+            .map(|(path, _)| path.path.as_unix_str())
+            .collect();
+        assert_eq!(names.contains(&"deleted.cpp"), stage != "changed");
+        assert_eq!(names.contains(&"before.cpp"), stage != "changed");
+        assert_eq!(names.contains(&"after.cpp"), stage == "changed");
+        assert_eq!(names.contains(&"added.cpp"), stage == "changed");
+        let expected = match stage {
+            "cold" | "legacy" | "corrupt" | "missing_database" | "settings" => 4,
+            "unchanged" => 0,
+            _ => 3,
+        };
+        assert_eq!(disk.source_reads, expected);
+        let weak = Arc::downgrade(&disk);
+        drop((result, buffer, disk, project));
+        cx.update(|_| {});
+        cx.run_until_parked();
+        assert!(
+            weak.upgrade().is_none(),
+            "closed project retained its disk snapshot"
+        );
+        for family in ["cpp", "js"] {
+            let lock = std::fs::OpenOptions::new()
+                .write(true)
+                .open(bellevue::cache_path(&root, &format!("{family}.lock")))
+                .unwrap();
+            lock.try_lock()
+                .expect("closed project retained its BVSS writer");
+        }
+    }
+    // The fixture uses the real index directory. Remove only this project's cache.
+    for suffix in [
+        "cpp.sqlite",
+        "js.sqlite",
+        "cpp.lock",
+        "js.lock",
+        "files.sqlite",
+    ] {
+        std::fs::remove_file(bellevue::cache_path(&root, suffix)).unwrap();
+    }
+}
+
+#[gpui::test]
+async fn syntax_index_close_cancels_waiting_build_and_query(cx: &mut TestAppContext) {
+    let (_, project, buffer) = setup(cx).await;
+    let store = project.read_with(cx, |project, _| project.lsp_store());
+    let lock = store.read_with(cx, |store, _| store.syntax_index_build_lock_for_test());
+    let guard = lock.lock().await;
+    set_tree_sitter(&project, false, cx);
+    set_tree_sitter(&project, true, cx);
+    let pending = scheduled_prebuild(&project, cx);
+    let query = project.update(cx, |project, cx| {
+        let offset = buffer.read(cx).text().find("reset").unwrap();
+        project.declarations(&buffer, offset, cx)
+    });
+    cx.run_until_parked();
+    drop((query, buffer, project, store));
+    cx.update(|_| {});
+    cx.run_until_parked();
+    drop(guard);
+    assert!(pending.await.is_err());
 }

@@ -760,3 +760,27 @@ async fn syntax_symbols_remote_disconnect_during_sync_keeps_diagnostics_clear(
             .is_empty()
     );
 }
+
+#[gpui::test]
+async fn syntax_symbols_remote_releases_host_store_after_last_project_owner(
+    cx: &mut TestAppContext,
+    server_cx: &mut TestAppContext,
+) {
+    let (first, buffer, headless) = setup(cx, server_cx).await;
+    let store = headless.read_with(server_cx, |project, _| project.lsp_store.downgrade());
+    let second = first.clone();
+    drop((first, headless));
+    let offset = buffer.read_with(cx, |buffer, _| buffer.text().rfind("reset").unwrap());
+    let definitions = second
+        .update(cx, |project, cx| project.definitions(&buffer, offset, cx))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(definitions.len(), 1);
+    drop((definitions, buffer, second));
+    cx.update(|_| {});
+    cx.run_until_parked();
+    server_cx.update(|_| {});
+    server_cx.run_until_parked();
+    store.assert_released();
+}
