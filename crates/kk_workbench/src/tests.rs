@@ -783,6 +783,44 @@ fn history_navigation_loads_branch_context_in_order_and_retains_targets() -> Res
             assert!(!more.has_more);
         }
 
+        fixture.run(&["config", "set", "--repo", "revsets.log", "all()"])?;
+        for priority in [None, Some(target.full_commit_id.as_str())] {
+            if let Some(priority) = priority {
+                fixture.run(&[
+                    "config",
+                    "set",
+                    "--repo",
+                    "revsets.log-graph-prioritize",
+                    priority,
+                ])?;
+            }
+            let repository = fixture.repository().await?;
+            let snapshot = repository.snapshot(false).await?;
+            let template = r#""ID=" ++ commit_id ++ "\n""#;
+            let graph = fixture.run(&["log", "-T", template])?;
+            let expected = graph
+                .lines()
+                .filter_map(|line| line.split_once("ID=").map(|(_, id)| id.to_owned()))
+                .collect::<Vec<_>>();
+            if priority.is_some() {
+                let flat = fixture.run(&["log", "--no-graph", "-T", template])?;
+                assert_ne!(
+                    flat.lines()
+                        .filter_map(|line| line.strip_prefix("ID="))
+                        .collect::<Vec<_>>(),
+                    expected
+                );
+            }
+            for limit in [50, 100] {
+                let page = snapshot.history(HistoryMode::Log, limit).await?;
+                assert_eq!(
+                    revision_ids(&page.revisions),
+                    expected[..limit.min(expected.len())]
+                );
+                assert_eq!(page.has_more, expected.len() > limit);
+            }
+        }
+
         fixture.run(&[
             "config",
             "set",

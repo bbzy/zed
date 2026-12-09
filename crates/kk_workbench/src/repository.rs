@@ -815,6 +815,37 @@ impl Snapshot {
         self.read(&arguments).await
     }
 
+    async fn history_revisions(
+        &self,
+        mode: HistoryMode,
+        revset: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<Revision>> {
+        if mode == HistoryMode::Lineage {
+            return self.revisions(revset, limit).await;
+        }
+
+        let mut args = vec![
+            "log".into(),
+            "--config".into(),
+            "ui.log-word-wrap=false".into(),
+            "--limit".into(),
+            limit.to_string(),
+            "-T".into(),
+            LOG_TEMPLATE.into(),
+        ];
+        if let Some(revset) = revset {
+            args.extend(["-r".into(), revset.into()]);
+        }
+
+        let output = self.read(&args).await?;
+        std::str::from_utf8(&output)?
+            .lines()
+            .filter_map(|line| line.split_once('\u{1e}'))
+            .map(|(_, record)| serde_json::from_str(record).context("Invalid structured KK output"))
+            .collect()
+    }
+
     pub(crate) async fn history_uncached(
         &self,
         mode: HistoryMode,
@@ -835,7 +866,7 @@ impl Snapshot {
         let visible_limit = visible_limit.max(HISTORY_PAGE_SIZE);
         let revset = (mode == HistoryMode::Lineage).then_some("first_ancestors(@)");
         let mut revisions = self
-            .revisions(revset, visible_limit.saturating_add(1))
+            .history_revisions(mode, revset, visible_limit.saturating_add(1))
             .await?;
         let has_more = revisions.len() > visible_limit;
         revisions.truncate(visible_limit);
@@ -999,7 +1030,7 @@ impl Snapshot {
 
         loop {
             let mut revisions = self
-                .revisions(Some(&revset), limit.saturating_add(1))
+                .history_revisions(mode, Some(&revset), limit.saturating_add(1))
                 .await?;
             let has_more = revisions.len() > limit;
             revisions.truncate(limit);
