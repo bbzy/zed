@@ -17,7 +17,7 @@ use kk_workbench::{
     ConflictChoice, ConflictDraft, ConflictEdit, ConflictEditReason, ConflictInput, ConflictRole,
     FileConflict, Snapshot,
 };
-use language::{Buffer, Capability};
+use language::{Buffer, BufferEvent, Capability};
 use multi_buffer::{MultiBuffer, MultiBufferOffset, ToOffset as _};
 use picker::{Picker, PickerDelegate};
 use project::{
@@ -53,6 +53,7 @@ pub(super) struct KkConflict {
     saved_draft: ConflictDraft,
     saved_version: u64,
     synchronized_version: clock::Global,
+    diff_update: Task<()>,
     snapshot: Option<Snapshot>,
     operation: String,
     editor: Entity<Editor>,
@@ -372,7 +373,17 @@ impl KkConflict {
                 }
                 view.update(cx, |view, cx| {
                     view.refresh_blocks(window, cx);
-                    view.navigate(true, window, cx);
+                    if activate && let Some(first) = view.draft.conflicts.first() {
+                        let start = MultiBufferOffset(first.range.start);
+                        view.editor.update(cx, |editor, cx| {
+                            editor.change_selections(
+                                Some(Autoscroll::fit()).into(),
+                                window,
+                                cx,
+                                |selection| selection.select_ranges([start..start]),
+                            )
+                        });
+                    }
                     view.apply_completed(window, cx);
                 });
             })?;
@@ -392,6 +403,32 @@ impl KkConflict {
         cx: &mut Context<Self>,
     ) -> Self {
         let multibuffer = cx.new(|cx| MultiBuffer::singleton(buffer.clone(), cx));
+        let base = draft
+            .conflict
+            .inputs
+            .iter()
+            .find(|input| input.role == ConflictRole::Base && input.index == 0)
+            .and_then(|input| std::str::from_utf8(&input.bytes).ok())
+            .map(Arc::<str>::from);
+        let diff = cx.new(|cx| {
+            BufferDiff::new(
+                &buffer.read(cx).text_snapshot(),
+                buffer.read(cx).language().cloned(),
+                buffer.read(cx).language_registry(),
+                cx,
+            )
+        });
+        let diff_update = diff.update(cx, |diff, cx| {
+            diff.set_base_text(base.clone(), buffer.read(cx).text_snapshot(), cx)
+        });
+        multibuffer.update(cx, |multi, cx| multi.add_diff(diff.clone(), cx));
+        let diff_subscription = cx.subscribe(&buffer, move |this: &mut Self, buffer, event, cx| {
+            if matches!(event, BufferEvent::Edited { .. }) {
+                this.diff_update = diff.update(cx, |diff, cx| {
+                    diff.set_base_text(base.clone(), buffer.read(cx).text_snapshot(), cx)
+                });
+            }
+        });
         let editor = cx.new(|cx| {
             Editor::new(
                 EditorMode::full(),
@@ -477,7 +514,8 @@ impl KkConflict {
             metadata_pending: false,
             history_changed: false,
             error: None,
-            _subscriptions: vec![subscription],
+            diff_update,
+            _subscriptions: vec![subscription, diff_subscription],
         }
     }
 
@@ -899,10 +937,15 @@ impl KkConflict {
             (!self.draft.conflicts.is_empty()).then(|| self.draft.line_numbers().into());
         let mut blocks = Vec::new();
         let mut highlights = Vec::new();
+        let mut conflicts = Vec::new();
         let text = self.editor.read(cx).buffer().read(cx).read(cx);
         let disabled = self.applying || self.draft.applied_digest.is_some();
         for conflict in &self.draft.conflicts {
             let start = conflict.range.start;
+            conflicts.push(
+                text.anchor_before(MultiBufferOffset(start))
+                    ..text.anchor_after(MultiBufferOffset(conflict.range.end)),
+            );
             let mut sides = conflict
                 .sections
                 .iter()
@@ -1110,6 +1153,7 @@ impl KkConflict {
 
         drop(text);
         self.editor.update(cx, |editor, cx| {
+            editor.set_conflict_scrollbar_ranges(conflicts, cx);
             editor.clear_row_highlights::<BaseHighlight>();
             editor.clear_row_highlights::<FirstSideHighlight>();
             editor.clear_row_highlights::<OtherSideHighlight>();
@@ -1175,11 +1219,12 @@ impl KkConflict {
                 .conflicts
                 .iter()
                 .rev()
-                .find(|conflict| conflict.range.start < offset)
+                .find(|conflict| conflict.range.start < offset && conflict.range.end <= offset)
                 .or_else(|| self.draft.conflicts.last())
         };
         if let Some(conflict) = next {
             let start = conflict.range.start;
+            self.editor.focus_handle(cx).focus(window, cx);
             self.editor.update(cx, |editor, cx| {
                 editor.change_selections(Some(Autoscroll::fit()).into(), window, cx, |selection| {
                     selection.select_ranges([MultiBufferOffset(start)..MultiBufferOffset(start)])
@@ -1518,12 +1563,20 @@ impl Render for KkConflict {
                             cx.listener(|this, _, window, cx| this.choose_comparison(window, cx)),
                         ),
                     )
-                    .child(Button::new("previous-conflict", "Previous").on_click(
-                        cx.listener(|this, _, window, cx| this.navigate(false, window, cx)),
-                    ))
-                    .child(Button::new("next-conflict", "Next").on_click(
-                        cx.listener(|this, _, window, cx| this.navigate(true, window, cx)),
-                    ))
+                    .child(
+                        Button::new("previous-conflict", "Previous Conflict")
+                            .disabled(self.draft.conflicts.is_empty())
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.navigate(false, window, cx)),
+                            ),
+                    )
+                    .child(
+                        Button::new("next-conflict", "Next Conflict")
+                            .disabled(self.draft.conflicts.is_empty())
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.navigate(true, window, cx)),
+                            ),
+                    )
                     .child(
                         Button::new("apply-conflict", "Apply Resolution")
                             .disabled(
@@ -3527,6 +3580,153 @@ mod tests {
                 }
             });
         }
+    }
+
+    #[gpui::test]
+    async fn kk_conflict_navigation_skips_current_hunk_and_resolved_ranges(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(|cx| {
+            let settings = SettingsStore::test(cx);
+            cx.set_global(settings);
+            theme_settings::init(theme::LoadThemes::JustBase, cx);
+            editor::init(cx);
+            cx.bind_keys([gpui::KeyBinding::new(
+                "cmd-z",
+                editor::actions::Undo,
+                Some("Editor"),
+            )]);
+        });
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree("/repository", serde_json::json!({})).await;
+        let project = Project::test(fs, [Path::new("/repository")], cx).await;
+        let (multi_workspace, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let workspace = multi_workspace.read_with(cx, |workspace, _| workspace.workspace().clone());
+
+        let context = "context\n".repeat(60);
+        let marker = "<<<<<<< conflict 1\n+++++++ left\nleft\n------- base\nbase\n+++++++ right\nright\n>>>>>>> conflict 1\n";
+        let draft = ConflictDraft::open(FileConflict {
+            repository_root: "/repository".into(),
+            path: "long.txt".into(),
+            change_id: "change".into(),
+            commit_id: "commit".into(),
+            immutable: true,
+            inputs: [
+                (ConflictRole::Base, 0, "base"),
+                (ConflictRole::Side, 0, "left"),
+                (ConflictRole::Side, 1, "right"),
+            ]
+            .into_iter()
+            .map(|(role, index, line)| ConflictInput {
+                role,
+                index,
+                id: None,
+                executable: false,
+                bytes: format!("{context}{line}\n").repeat(3).into_bytes(),
+                source: None,
+            })
+            .collect(),
+            materialized: format!(
+                "{}ordinary addition\n",
+                format!("{context}{marker}").repeat(3)
+            )
+            .into_bytes(),
+            marker_length: 7,
+            binary: false,
+        })
+        .unwrap();
+        let starts: Vec<_> = draft
+            .conflicts
+            .iter()
+            .map(|hunk| hunk.range.start)
+            .collect();
+        assert_eq!(starts.len(), 3);
+        let buffer = cx.new(|cx| Buffer::local(draft.editor_text(), cx));
+        let view = cx.new_window_entity(|window, cx| {
+            KkConflict::new(
+                None,
+                draft,
+                "navigation".into(),
+                buffer,
+                project,
+                workspace.downgrade(),
+                None,
+                window,
+                cx,
+            )
+        });
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.add_item_to_active_pane(Box::new(view.clone()), None, true, window, cx);
+        });
+        cx.run_until_parked();
+        view.update_in(cx, |view, window, cx| {
+            view.refresh_blocks(window, cx);
+            view.editor.update(cx, |editor, cx| {
+                let pos = MultiBufferOffset(starts[1] + 1);
+                editor.change_selections(editor::SelectionEffects::no_scroll(), window, cx, |s| {
+                    s.select_ranges([pos..pos])
+                });
+                assert_eq!(editor.conflict_scrollbar_ranges().len(), 3);
+                assert!(editor.buffer().read(cx).snapshot(cx).has_diff_hunks());
+            });
+            for (forward, expected) in [
+                (false, starts[0]),
+                (false, starts[2]),
+                (true, starts[0]),
+                (true, starts[1]),
+            ] {
+                view.navigate(forward, window, cx);
+                let editor = view.editor.read(cx);
+                assert_eq!(
+                    editor
+                        .selections
+                        .newest_anchor()
+                        .head()
+                        .to_offset(&editor.buffer().read(cx).read(cx))
+                        .0,
+                    expected
+                );
+            }
+            view.accept(
+                vec![starts[1]],
+                ConflictChoice::Input(ConflictRole::Side, 0),
+                window,
+                cx,
+            );
+            assert_eq!(view.editor.read(cx).conflict_scrollbar_ranges().len(), 2);
+            view.navigate(true, window, cx);
+            let editor = view.editor.read(cx);
+            assert_eq!(
+                editor
+                    .selections
+                    .newest_anchor()
+                    .head()
+                    .to_offset(&editor.buffer().read(cx).read(cx))
+                    .0,
+                view.draft.conflicts[1].range.start
+            );
+        });
+        cx.simulate_keystrokes("cmd-z");
+        cx.run_until_parked();
+        view.update_in(cx, |view, window, cx| {
+            assert_eq!(view.editor.read(cx).conflict_scrollbar_ranges().len(), 3);
+            view.accept(
+                starts,
+                ConflictChoice::Input(ConflictRole::Base, 0),
+                window,
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |view, cx| {
+            let editor = view.editor.read(cx);
+            assert!(editor.conflict_scrollbar_ranges().is_empty());
+            assert_eq!(
+                editor.buffer().read(cx).snapshot(cx).diff_hunks().count(),
+                1
+            );
+        });
     }
 
     #[gpui::test]

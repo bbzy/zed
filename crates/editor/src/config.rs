@@ -220,6 +220,20 @@ impl Editor {
         }
     }
 
+    pub fn conflict_scrollbar_ranges(&self) -> &[Range<Anchor>] {
+        &self.conflict_scrollbar_ranges
+    }
+
+    pub fn set_conflict_scrollbar_ranges(
+        &mut self,
+        ranges: Vec<Range<Anchor>>,
+        cx: &mut Context<Self>,
+    ) {
+        self.conflict_scrollbar_ranges = ranges.into();
+        self.scrollbar_marker_state.invalidate();
+        cx.notify();
+    }
+
     pub fn diff_scrollbar_markers_enabled(&self, cx: &App) -> bool {
         EditorSettings::get_global(cx).scrollbar.diff
             && (self.allow_diff_scrollbar_markers

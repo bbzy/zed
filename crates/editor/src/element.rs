@@ -1519,7 +1519,7 @@ impl EditorElement {
                 let editor = self.editor.read(cx);
                 let is_singleton = editor.buffer_kind(cx) == ItemBufferKind::Singleton;
                 // Git
-                (editor.diff_scrollbar_markers_enabled(cx) && snapshot.buffer_snapshot().has_diff_hunks())
+                (editor.diff_scrollbar_markers_enabled(cx) && (snapshot.buffer_snapshot().has_diff_hunks() || !editor.conflict_scrollbar_ranges().is_empty()))
                 ||
                 // Buffer Search Results
                 (is_singleton && scrollbar_settings.search_results && editor.has_background_highlights(HighlightKey::BufferSearchHighlights))
@@ -6211,6 +6211,7 @@ impl EditorElement {
             }
 
             let scrollbar_layout = scrollbar_layout.clone();
+            let conflict_ranges = editor.conflict_scrollbar_ranges.clone();
             let background_highlights = editor.background_highlights.clone();
             let selected_text_highlights =
                 selected_text_highlights.map(|(display, ranges)| (display.clone(), ranges));
@@ -6259,6 +6260,26 @@ impl EditorElement {
                                 marker_quads.extend(
                                     scrollbar_layout
                                         .marker_quads_for_ranges(marker_row_ranges, Some(0)),
+                                );
+                                let conflicts = conflict_ranges.iter().map(|range| {
+                                    let start = range
+                                        .start
+                                        .to_display_point(&snapshot.display_snapshot)
+                                        .row();
+                                    let end =
+                                        range.end.to_display_point(&snapshot.display_snapshot);
+                                    let mut last = end.row();
+                                    if last > start && end.column() == 0 {
+                                        last.0 -= 1;
+                                    }
+                                    ColoredRange {
+                                        start,
+                                        end: last,
+                                        color: theme.status().conflict,
+                                    }
+                                });
+                                marker_quads.extend(
+                                    scrollbar_layout.marker_quads_for_ranges(conflicts, Some(0)),
                                 );
                             }
 

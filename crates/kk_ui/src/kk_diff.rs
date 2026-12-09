@@ -4246,7 +4246,9 @@ mod tests {
                     snapshot
                         .display_snapshot
                         .row_infos(DisplayRow(0))
-                        .any(|row| row.diff_status.is_some_and(|status| status.is_added()))
+                        .any(|row| row.diff_status.is_some_and(
+                            |status| status.kind == buffer_diff::DiffHunkStatusKind::Added
+                        ))
                 );
                 let first_change = snapshot
                     .buffer_snapshot()
@@ -4317,7 +4319,10 @@ mod tests {
                     .row_infos(DisplayRow(0))
                     .filter_map(|row| row.diff_status)
                     .collect::<Vec<_>>();
-                assert!(rows.iter().any(|status| status.is_added()));
+                assert!(
+                    rows.iter()
+                        .any(|status| status.kind == buffer_diff::DiffHunkStatusKind::Added)
+                );
                 assert!(rows.iter().any(|status| status.is_deleted()));
                 let deleted = snapshot
                     .buffer_snapshot()
